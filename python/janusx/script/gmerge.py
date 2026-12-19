@@ -62,14 +62,19 @@ from ._common.pathcheck import (
     format_path_for_display,
     safe_expanduser,
 )
-from ._common.progress import CliStatus, ProgressAdapter, log_success, stdout_is_tty
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
+)
 from janusx.gfreader import (
     SiteInfo,
     inspect_genotype_file,
     load_genotype_chunks,
     prepare_cli_input_cache,
-    save_genotype_streaming,
 )
+from janusx.gfreader.gfreader import PlinkStreamWriter, _to_i8_snp_major
 from janusx.gfreader.gmerge import merge
 
 
@@ -392,11 +397,38 @@ def _read_fam_sample_names(prefix: str) -> list[str]:
     return out
 
 
+def _write_plink_streaming_quiet(
+    out_prefix: str,
+    sample_ids: Sequence[str],
+    chunks,
+    *,
+    flush_every_chunks: int = 20,
+) -> int:
+    sids = [str(s) for s in sample_ids]
+    if not sids:
+        raise ValueError("sample_ids is empty")
+    writer = PlinkStreamWriter(str(out_prefix), sids, None)
+    written = 0
+    chunk_idx = 0
+    try:
+        for geno_chunk, sites in chunks:
+            gi8 = _to_i8_snp_major(geno_chunk)
+            sites_list = list(sites)
+            writer.write_chunk(gi8, sites_list)
+            written += len(sites_list)
+            chunk_idx += 1
+            if flush_every_chunks > 0 and (chunk_idx % flush_every_chunks == 0):
+                writer.flush()
+    finally:
+        writer.close()
+    return written
+
+
 def _prepare_file_inputs(
     file_inputs: Sequence[str],
     cache_dir: str,
     logger,
-    status_enabled: bool,
+    reporter: RunReporter | None = None,
 ) -> list[PreparedInput]:
     def _plink_prefix_complete(prefix: str) -> bool:
         return all(Path(f"{prefix}.{ext}").is_file() for ext in ("bed", "bim", "fam"))
@@ -423,6 +455,8 @@ def _prepare_file_inputs(
 
     prepared: list[PreparedInput] = []
     for idx, src in enumerate(file_inputs, start=1):
+        if reporter is not None:
+            reporter.prep_stage(f"Preparing FILE input {idx}/{len(file_inputs)}")
         logger.info(f"Preparing -file input {idx}/{len(file_inputs)}: {src}")
         file_source = _build_file_source(src)
         _matrix_kind, matrix_path, prefixes = _discover_file_matrix(src)
@@ -447,11 +481,6 @@ def _prepare_file_inputs(
         cache_fresh = cache_ready and min(os.path.getmtime(path) for path in cache_files) >= source_mtime
 
         if cache_fresh:
-            with CliStatus(
-                f"Preparing FILE input {idx}/{len(file_inputs)}...",
-                enabled=status_enabled,
-            ) as task:
-                task.complete(f"Preparing FILE input {idx}/{len(file_inputs)} ...Finished")
             logger.info(
                 "Reusing FILE PLINK cache: "
                 f"{format_path_for_display(src)} -> {format_path_for_display(cache_prefix)}"
@@ -464,13 +493,12 @@ def _prepare_file_inputs(
                 )
                 _remove_plink_prefix(cache_prefix)
             desc = f"Caching FILE input {idx}/{len(file_inputs)} as PLINK"
-            save_genotype_streaming(
+            if reporter is not None:
+                reporter.prep_stage(desc)
+            _write_plink_streaming_quiet(
                 cache_prefix,
                 file_source.sample_ids,
                 file_source.iter_selected_chunks(50_000),
-                fmt="plink",
-                total_snps=int(file_source.n_sites),
-                desc=desc,
             )
             logger.info(f"{desc} finished.")
         prepared.append(
@@ -491,26 +519,22 @@ def _prepare_cache_backed_inputs(
     label: str,
     threads: int,
     logger,
-    status_enabled: bool,
+    reporter: RunReporter | None = None,
 ) -> list[PreparedInput]:
     prepared: list[PreparedInput] = []
     for idx, src in enumerate(inputs, start=1):
         desc = f"Preparing {label} input {idx}/{len(inputs)}"
-        with CliStatus(f"{desc}...", enabled=status_enabled) as task:
-            try:
-                cache_prefix = str(
-                    prepare_cli_input_cache(
-                        src,
-                        force_kind=force_kind,
-                        snps_only=False,
-                        threads=int(max(0, threads)),
-                    )
-                )
-                _, n_sites = inspect_genotype_file(cache_prefix)
-            except Exception:
-                task.fail(f"{desc} ...Failed")
-                raise
-            task.complete(f"{desc} ...Finished")
+        if reporter is not None:
+            reporter.prep_stage(desc)
+        cache_prefix = str(
+            prepare_cli_input_cache(
+                src,
+                force_kind=force_kind,
+                snps_only=False,
+                threads=int(max(0, threads)),
+            )
+        )
+        _, n_sites = inspect_genotype_file(cache_prefix)
         logger.info(
             f"{label} input normalized to PLINK cache: "
             f"{format_path_for_display(src)} -> {format_path_for_display(cache_prefix)}"
@@ -545,7 +569,7 @@ def _merge_progress_every(total_sites: int) -> int:
     return int(max(1, max(1, int(total_sites)) // 200))
 
 
-def _run_merge_with_progress(
+def _run_merge_with_task(
     *,
     merge_inputs: Sequence[str],
     merge_out: str,
@@ -553,76 +577,52 @@ def _run_merge_with_progress(
     sample_prefix: bool,
     maf: float,
     geno: float,
-    status_enabled: bool,
+    task,
     progress_total: int,
 ):
-    if (not status_enabled) or progress_total <= 0:
-        with CliStatus("Merging genotype datasets...", enabled=status_enabled) as task:
-            try:
-                stats, d = merge(
-                    inputs=merge_inputs,
-                    out=merge_out,
-                    out_fmt=merge_fmt,
-                    sample_prefix=bool(sample_prefix),
-                    maf=float(maf),
-                    geno=float(geno),
-                    check_exists=True,
-                    return_dict=True,
-                )
-            except Exception:
-                task.fail("Merging genotype datasets ...Failed")
-                raise
-            task.complete("Merging genotype datasets ...Finished")
-        return stats, d
-
-    pbar = ProgressAdapter(
-        total=max(1, int(progress_total)),
-        desc="Merging genotype datasets",
-        force_animate=True,
-        keep_display=False,
-        show_remaining=True,
-        emit_done=False,
-        log_unit="site",
-    )
-    merge_done = 0
-    merge_total = max(1, int(progress_total))
-
-    def _on_merge_progress(done: int, total: int) -> None:
-        nonlocal merge_done, merge_total
-        try:
-            d = int(done)
-            t = int(total)
-        except Exception:
-            return
-        if t > 0 and t != merge_total and merge_done == 0:
-            merge_total = max(1, t)
-            pbar.set_total(merge_total)
-        d = max(0, d)
-        d = min(d, merge_total)
-        if d > merge_done:
-            pbar.update(d - merge_done)
-            merge_done = d
-
-    try:
-        stats, d = merge(
+    if progress_total <= 0:
+        task.begin_stage("Merging")
+        return merge(
             inputs=merge_inputs,
             out=merge_out,
             out_fmt=merge_fmt,
             sample_prefix=bool(sample_prefix),
             maf=float(maf),
             geno=float(geno),
-            progress_callback=_on_merge_progress,
-            progress_total=int(progress_total),
-            progress_every=_merge_progress_every(progress_total),
             check_exists=True,
             return_dict=True,
         )
-        if merge_done < merge_total:
-            pbar.update(merge_total - merge_done)
-        pbar.finish()
-        return stats, d
-    finally:
-        pbar.close()
+
+    merge_total = max(1, int(progress_total))
+    task.progress(0, merge_total, stage="Merging", kind="determinate")
+
+    def _on_merge_progress(done: int, total: int) -> None:
+        nonlocal merge_total
+        try:
+            d = int(done)
+            t = int(total)
+        except Exception:
+            return
+        if t > 0:
+            merge_total = max(1, t)
+        d = max(0, min(d, merge_total))
+        task.progress(d, merge_total, stage="Merging", kind="determinate")
+
+    stats, d = merge(
+        inputs=merge_inputs,
+        out=merge_out,
+        out_fmt=merge_fmt,
+        sample_prefix=bool(sample_prefix),
+        maf=float(maf),
+        geno=float(geno),
+        progress_callback=_on_merge_progress,
+        progress_total=int(progress_total),
+        progress_every=_merge_progress_every(progress_total),
+        check_exists=True,
+        return_dict=True,
+    )
+    task.progress(merge_total, merge_total, stage="Merging", kind="determinate")
+    return stats, d
 
 
 def build_parser() -> CliArgumentParser:
@@ -735,9 +735,8 @@ def _validate_gmerge_args(args: argparse.Namespace) -> None:
         raise ValueError("--geno must be within [0, 1.0].")
 
 
-def main(log: bool = True) -> None:
-    t_start = time.time()
-    use_spinner = stdout_is_tty()
+def main(log: bool = True) -> int:
+    t_wall_start = time.monotonic()
     parser = build_parser()
     args = parser.parse_args()
     resolve_common_runtime(args, parser, apply_device=False)
@@ -792,8 +791,6 @@ def main(log: bool = True) -> None:
                     "General",
                     [
                         ("Format", final_format),
-                        ("Output dir", outdir),
-                        ("Prefix", prefix),
                         ("Sample prefix", bool(args.sample_prefix)),
                         ("MAF", args.maf),
                         ("GENO", args.geno),
@@ -808,87 +805,171 @@ def main(log: bool = True) -> None:
             line_max_chars=60,
         )
 
-    checks: list[bool] = []
-    for src in vcf_inputs:
-        checks.append(ensure_file_exists(logger, src, "Input VCF file"))
-    for src in hmp_inputs:
-        checks.append(ensure_file_exists(logger, src, "Input HMP file"))
-    for src in bfile_inputs:
-        checks.append(ensure_plink_prefix_exists(logger, src, "Input PLINK prefix"))
-    for src in file_inputs:
-        checks.append(_check_file_input_resolvable(logger, src))
-    if not ensure_all_true(checks):
-        raise SystemExit(1)
-
-    needs_tmpdir = final_format in {"txt", "npy"}
-    tmp_ctx = (
-        tempfile.TemporaryDirectory(prefix=f".janusx_gmerge_{prefix}_", dir=outdir)
-        if needs_tmpdir
-        else nullcontext(None)
+    columns = [
+        Column("task", "Task", align="left", min_width=14, max_width=24),
+        Column("samples", "Samples", align="right", fmt="int", min_width=8, optional=True),
+        Column("sites", "Sites", align="right", fmt="int", min_width=8, optional=True),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=7, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+    total_tasks = 2 if final_format in {"txt", "npy"} else 1
+    reporter = RunReporter(
+        module="gmerge",
+        logger=logger,
+        columns=columns,
+        total_tasks=total_tasks,
+        output_dir=outdir,
+        output_prefix=outprefix,
+        log_path=log_path,
+        task_unit="step",
+        suppress_legacy_file_info=True,
+        run_start_ts=t_wall_start,
+        progress_mode=getattr(args, "progress", None),
     )
 
-    with tmp_ctx as tmpdir:
-        prepared_inputs: list[PreparedInput] = []
-        prepared_inputs.extend(
-            _prepare_cache_backed_inputs(
-                vcf_inputs,
-                force_kind="vcf",
-                label="VCF",
-                threads=threads,
-                logger=logger,
-                status_enabled=use_spinner,
+    peak_rss_bytes: int | None = None
+
+    def _sample_rss_bytes() -> int | None:
+        nonlocal peak_rss_bytes
+        cur, _peak = get_process_rss_bytes()
+        if cur is not None:
+            peak_rss_bytes = cur if peak_rss_bytes is None else max(peak_rss_bytes, cur)
+        return cur
+
+    run_status = "SUCCESS"
+    run_error: str | None = None
+    exit_code = 0
+
+    try:
+        reporter.prep_stage("Validating inputs")
+        checks: list[bool] = []
+        for src in vcf_inputs:
+            checks.append(ensure_file_exists(logger, src, "Input VCF file"))
+        for src in hmp_inputs:
+            checks.append(ensure_file_exists(logger, src, "Input HMP file"))
+        for src in bfile_inputs:
+            checks.append(ensure_plink_prefix_exists(logger, src, "Input PLINK prefix"))
+        for src in file_inputs:
+            checks.append(_check_file_input_resolvable(logger, src))
+        if not ensure_all_true(checks):
+            raise FileNotFoundError("One or more input genotype files are missing or invalid.")
+
+        needs_tmpdir = final_format in {"txt", "npy"}
+        tmp_ctx = (
+            tempfile.TemporaryDirectory(prefix=f".janusx_gmerge_{prefix}_", dir=outdir)
+            if needs_tmpdir
+            else nullcontext(None)
+        )
+
+        with tmp_ctx as tmpdir:
+            prepared_inputs: list[PreparedInput] = []
+            prepared_inputs.extend(
+                _prepare_cache_backed_inputs(
+                    vcf_inputs,
+                    force_kind="vcf",
+                    label="VCF",
+                    threads=threads,
+                    logger=logger,
+                    reporter=reporter,
+                )
             )
-        )
-        prepared_inputs.extend(
-            _prepare_cache_backed_inputs(
-                hmp_inputs,
-                force_kind="hmp",
-                label="HMP",
-                threads=threads,
-                logger=logger,
-                status_enabled=use_spinner,
+            prepared_inputs.extend(
+                _prepare_cache_backed_inputs(
+                    hmp_inputs,
+                    force_kind="hmp",
+                    label="HMP",
+                    threads=threads,
+                    logger=logger,
+                    reporter=reporter,
+                )
             )
-        )
-        prepared_inputs.extend(
-            _prepare_bfile_inputs(bfile_inputs)
-        )
-        prepared_inputs.extend(
-            _prepare_file_inputs(
-                file_inputs,
-                outdir,
-                logger,
-                use_spinner,
+            if bfile_inputs:
+                reporter.prep_stage(f"Inspecting {len(bfile_inputs)} PLINK input(s)")
+            prepared_inputs.extend(_prepare_bfile_inputs(bfile_inputs))
+            prepared_inputs.extend(
+                _prepare_file_inputs(
+                    file_inputs,
+                    outdir,
+                    logger,
+                    reporter=reporter,
+                )
             )
-        )
 
-        merge_inputs = [item.merge_path for item in prepared_inputs]
-        merge_progress_total = int(sum(int(item.n_sites) for item in prepared_inputs))
+            merge_inputs = [item.merge_path for item in prepared_inputs]
+            merge_progress_total = int(sum(int(item.n_sites) for item in prepared_inputs))
 
-        merge_out = final_output
-        merge_fmt = final_format
-        postconvert_source: str | None = None
-        if final_format in {"txt", "npy"}:
-            if tmpdir is None:
-                raise RuntimeError("Temporary directory is required for text/npy merge output.")
-            merge_out = os.path.join(tmpdir, "merged_tmp")
-            merge_fmt = "plink"
-            postconvert_source = merge_out
+            reporter.prep(f"Inputs: {len(prepared_inputs)} dataset(s), {merge_progress_total:,} total sites")
+            reporter.prep(f"Output: {final_format} ({format_path_for_display(final_output)})")
+            reporter.begin_tasks()
 
-        stats, d = _run_merge_with_progress(
-            merge_inputs=merge_inputs,
-            merge_out=merge_out,
-            merge_fmt=merge_fmt,
-            sample_prefix=bool(args.sample_prefix),
-            maf=float(args.maf),
-            geno=float(args.geno),
-            status_enabled=use_spinner,
-            progress_total=merge_progress_total,
-        )
+            merge_out = final_output
+            merge_fmt = final_format
+            postconvert_source: str | None = None
+            if final_format in {"txt", "npy"}:
+                if tmpdir is None:
+                    raise RuntimeError("Temporary directory is required for text/npy merge output.")
+                merge_out = os.path.join(tmpdir, "merged_tmp")
+                merge_fmt = "plink"
+                postconvert_source = merge_out
 
-        if final_format == "txt":
-            sample_ids = _read_fam_sample_names(postconvert_source)
-            with CliStatus("Writing merged text matrix...", enabled=use_spinner) as task:
-                try:
+            with reporter.task("Merge genotypes") as task:
+                t0 = time.monotonic()
+                stats, d = _run_merge_with_task(
+                    merge_inputs=merge_inputs,
+                    merge_out=merge_out,
+                    merge_fmt=merge_fmt,
+                    sample_prefix=bool(args.sample_prefix),
+                    maf=float(args.maf),
+                    geno=float(args.geno),
+                    task=task,
+                    progress_total=merge_progress_total,
+                )
+                rss = _sample_rss_bytes()
+                elapsed = max(time.monotonic() - t0, 0.0)
+                n_samples_total = int(d.get("n_samples_total", 0) or 0)
+                n_sites_written = int(d.get("n_sites_written", 0) or 0)
+                task.diagnostic_section(
+                    "Merge Summary",
+                    [
+                        ("Final output", format_path_for_display(final_output)),
+                        ("Final format", final_format),
+                        ("Total inputs", len(prepared_inputs)),
+                        ("Sample counts per input", d.get("sample_counts")),
+                        ("Total samples", n_samples_total),
+                        ("Sites written", n_sites_written),
+                        ("Union sites seen", d.get("n_sites_union_seen")),
+                        ("Dropped multiallelic", d.get("n_sites_dropped_multiallelic")),
+                        ("Dropped non-SNP", d.get("n_sites_dropped_non_snp")),
+                        ("Dropped by MAF", d.get("n_sites_dropped_maf")),
+                        ("Dropped by GENO", d.get("n_sites_dropped_geno")),
+                        ("Per-input present sites", d.get("per_input_present_sites")),
+                        ("Per-input unaligned sites", d.get("per_input_unaligned_sites")),
+                        ("Per-input absent sites", d.get("per_input_absent_sites")),
+                    ],
+                )
+                if final_format == "plink":
+                    for ext in ("bed", "bim", "fam"):
+                        p = f"{final_output}.{ext}"
+                        if os.path.exists(p):
+                            task.artifact(p, kind="genotype")
+                elif final_format == "vcf":
+                    if os.path.exists(final_output):
+                        task.artifact(final_output, kind="genotype")
+                task.result(
+                    status="SUCCESS",
+                    task="Merge genotypes",
+                    samples=n_samples_total,
+                    sites=n_sites_written,
+                    time_s=elapsed,
+                    rss_bytes=rss,
+                )
+
+            if final_format in {"txt", "npy"}:
+                export_label = f"Export {final_format.upper()}"
+                with reporter.task(export_label) as task:
+                    t0 = time.monotonic()
+                    task.begin_stage(f"Writing {final_format}")
+                    sample_ids = _read_fam_sample_names(postconvert_source)
                     _, n_sites = inspect_genotype_file(postconvert_source)
                     chunks = load_genotype_chunks(
                         postconvert_source,
@@ -897,100 +978,57 @@ def main(log: bool = True) -> None:
                         missing_rate=1.0,
                         impute=False,
                     )
-                    write_text_output(
-                        final_output,
-                        sample_ids,
-                        chunks,
-                        total_sites=int(n_sites),
+                    if final_format == "txt":
+                        write_text_output(
+                            final_output,
+                            sample_ids,
+                            chunks,
+                            total_sites=int(n_sites),
+                        )
+                    else:
+                        write_npy_output(
+                            final_output,
+                            sample_ids,
+                            chunks,
+                            total_sites=int(n_sites),
+                        )
+                    rss = _sample_rss_bytes()
+                    elapsed = max(time.monotonic() - t0, 0.0)
+                    base = strip_known_suffix(final_output)
+                    for p in (final_output, f"{base}.id", f"{base}.site"):
+                        if os.path.exists(p):
+                            task.artifact(p, kind="genotype")
+                    task.result(
+                        status="SUCCESS",
+                        task=export_label,
+                        samples=len(sample_ids),
+                        sites=int(n_sites),
+                        time_s=elapsed,
+                        rss_bytes=rss,
                     )
-                except Exception:
-                    task.fail("Writing merged text matrix ...Failed")
-                    raise
-                task.complete("Writing merged text matrix ...Finished")
-        elif final_format == "npy":
-            sample_ids = _read_fam_sample_names(postconvert_source)
-            with CliStatus("Writing merged npy matrix...", enabled=use_spinner) as task:
-                try:
-                    _, n_sites = inspect_genotype_file(postconvert_source)
-                    chunks = load_genotype_chunks(
-                        postconvert_source,
-                        chunk_size=50_000,
-                        maf=0.0,
-                        missing_rate=1.0,
-                        impute=False,
-                    )
-                    write_npy_output(
-                        final_output,
-                        sample_ids,
-                        chunks,
-                        total_sites=int(n_sites),
-                    )
-                except Exception:
-                    task.fail("Writing merged npy matrix ...Failed")
-                    raise
-                task.complete("Writing merged npy matrix ...Finished")
+    except KeyboardInterrupt:
+        run_status = "CANCELLED"
+        run_error = "Interrupted by user (Ctrl+C)."
+        exit_code = 130
+    except Exception as exc:
+        run_status = "FAILED"
+        run_error = str(exc)
+        exit_code = 1
+    finally:
+        reporter.finish(
+            status=run_status,
+            error=run_error,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+        )
 
-        logger.info("*" * 60)
-        logger.info("GMERGE SUMMARY")
-        logger.info("*" * 60)
-        logger.info(f"Final output: {format_path_for_display(final_output)}")
-        logger.info(f"Final format: {final_format}")
-        logger.info(f"Total inputs: {len(prepared_inputs)}")
-        logger.info(f"Sample counts per input: {d.get('sample_counts')}")
-        logger.info(f"Total samples: {d.get('n_samples_total')}")
-        logger.info(f"Sites written: {d.get('n_sites_written')}")
-        logger.info(f"Union sites seen: {d.get('n_sites_union_seen')}")
-        logger.info(f"Dropped multiallelic: {d.get('n_sites_dropped_multiallelic')}")
-        logger.info(f"Dropped non-SNP: {d.get('n_sites_dropped_non_snp')}")
-        logger.info(f"Dropped by MAF: {d.get('n_sites_dropped_maf')}")
-        logger.info(f"Dropped by GENO: {d.get('n_sites_dropped_geno')}")
-        logger.info(f"Per-input present sites: {d.get('per_input_present_sites')}")
-        logger.info(f"Per-input unaligned sites: {d.get('per_input_unaligned_sites')}")
-        logger.info(f"Per-input absent sites: {d.get('per_input_absent_sites')}")
-        logger.info("*" * 60)
-
-        if final_format == "plink":
-            log_success(
-                logger,
-                "Merged PLINK files saved:\n"
-                f"  {format_path_for_display(f'{final_output}.bed')}\n"
-                f"  {format_path_for_display(f'{final_output}.bim')}\n"
-                f"  {format_path_for_display(f'{final_output}.fam')}",
-            )
-        elif final_format == "vcf":
-            log_success(logger, f"Merged VCF saved:\n  {format_path_for_display(final_output)}")
-        elif final_format == "txt":
-            log_success(
-                logger,
-                "Merged text matrix saved:\n"
-                f"  {format_path_for_display(final_output)}\n"
-                f"  {format_path_for_display(f'{strip_known_suffix(final_output)}.id')}\n"
-                f"  {format_path_for_display(f'{strip_known_suffix(final_output)}.site')}",
-            )
-        elif final_format == "npy":
-            log_success(
-                logger,
-                "Merged npy matrix saved:\n"
-                f"  {format_path_for_display(final_output)}\n"
-                f"  {format_path_for_display(f'{strip_known_suffix(final_output)}.id')}\n"
-                f"  {format_path_for_display(f'{strip_known_suffix(final_output)}.site')}",
-            )
-
-    lt = time.localtime()
-    log_success(
-        logger,
-        "\nFinished. Total wall time: "
-        f"{max(time.time() - t_start, 0.0):.2f} seconds\n"
-        f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-        f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}",
-    )
+    return exit_code
 
 
 if __name__ == "__main__":
     from janusx.script._common.interrupt import force_exit, install_interrupt_handlers
     install_interrupt_handlers()
     try:
-        main()
+        rc = main()
     except BrokenPipeError:
         raise SystemExit(1)
     except KeyboardInterrupt:
@@ -998,3 +1036,4 @@ if __name__ == "__main__":
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(1)
+    raise SystemExit(rc)

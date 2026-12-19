@@ -53,7 +53,6 @@ from janusx.gfreader import (
     load_genotype_chunks,
     prepare_bed_logic_keep_mask,
     prepare_bed_logic_meta_selected,
-    save_genotype_streaming,
     SiteInfo,
 )
 from janusx.janusx import (
@@ -65,7 +64,16 @@ from janusx.janusx import (
 )
 from ._common.outprefix import apply_output_prefix_compat
 from janusx._plink import normalize_plink_prefix
-from janusx.gfreader.gfreader import _is_pgen_prefix, _resolve_input
+from janusx.gfreader.gfreader import (
+    HmpStreamWriter,
+    PgenStreamWriter,
+    PlinkStreamWriter,
+    VcfStreamWriter,
+    _infer_format_from_out,
+    _is_pgen_prefix,
+    _resolve_input,
+    _to_i8_snp_major,
+)
 
 try:
     from janusx.janusx import bed_packed_ld_prune_maf_priority as _bed_packed_ld_prune_maf_priority
@@ -120,8 +128,9 @@ from ._common.genoio import (
     determine_genotype_source_from_args as determine_genotype_source,
     discover_id_sidecar_path,
     discover_site_path,
-    write_npy_output,
-    write_text_output,
+    output_prefix_from_path,
+    write_id_file,
+    write_site_file,
 )
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.log import setup_logging
@@ -133,13 +142,12 @@ from ._common.pathcheck import (
     format_path_for_display,
     ensure_plink_prefix_exists,
 )
-from ._common.progress import (
-    CliStatus,
-    ProgressAdapter,
-    _emit_to_file_handlers,
-    build_rich_progress,
-    log_success,
-    stdout_is_tty,
+from ._common.progress import _emit_to_file_handlers
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
 )
 from ._common.genocache import configure_genotype_cache_from_out
 from ._common.threads import (
@@ -325,110 +333,222 @@ def _log_status_file_only(logger, message: str) -> None:
         logger.info(str(message))
 
 
-class _ChromPruneProgress:
-    def __init__(self, max_visible: int) -> None:
-        self.max_visible = int(max(1, min(5, int(max_visible))))
+class _ChromPruneTaskBridge:
+    """Thread-safe aggregator mapping per-chromosome LD prune callbacks to a single RunReporter task."""
+
+    def __init__(self, task, total_hint: int | None = None) -> None:
+        self._task = task
         self._lock = Lock()
-        self._progress = None
-        self._states: dict[int, tuple[str, int, int, bool]] = {}
-        self._visible: dict[int, object] = {}
-        self._pending: list[int] = []
-        if stdout_is_tty():
-            self._progress = build_rich_progress(
-                description_template="[green]{task.description}",
-                show_spinner=False,
-                show_bar=True,
-                show_percentage=True,
-                show_elapsed=True,
-                show_remaining=True,
-                field_templates=["{task.fields[postfix]}"],
-                transient=True,
-            )
-            if self._progress is not None:
-                self._progress.start()
+        self._states: dict[int, tuple[int, int]] = {}
+        self._total_hint = int(total_hint) if (total_hint is not None and int(total_hint) > 0) else 0
 
     @staticmethod
     def _label(chrom: str) -> str:
-        c = str(chrom)
+        c = str(chrom).strip()
+        if not c:
+            return "LD prune"
         if c.lower().startswith("chr"):
-            return f"LD prune {c}"
-        return f"LD prune chr{c}"
+            return f"LD prune ({c})"
+        return f"LD prune (chr{c})"
 
-    def _remember_pending(self, block_idx: int) -> None:
-        if block_idx not in self._pending:
-            self._pending.append(block_idx)
-
-    def _show_locked(self, block_idx: int) -> None:
-        if self._progress is None or block_idx in self._visible:
-            return
-        chrom, done, total, finished = self._states.get(block_idx, ("?", 0, 1, False))
-        if finished:
-            return
-        task_id = self._progress.add_task(
-            self._label(chrom),
-            total=max(1, int(total)),
-            completed=max(0, min(int(done), max(1, int(total)))),
-            postfix=f"{int(done)}/{int(total)}",
-        )
-        self._visible[block_idx] = task_id
-
-    def _promote_locked(self) -> None:
-        while len(self._visible) < self.max_visible and self._pending:
-            idx = self._pending.pop(0)
-            state = self._states.get(idx)
-            if state is None or state[3] or idx in self._visible:
-                continue
-            self._show_locked(idx)
-
-    def update(self, block_idx: int, chrom: str, done: int, total: int, finished: bool) -> None:
-        if self._progress is None:
-            return
-        idx = int(block_idx)
-        total_i = int(max(1, int(total)))
-        done_i = int(max(0, min(int(done), total_i)))
-        finished_b = bool(finished)
+    def update(
+        self,
+        block_idx: int,
+        chrom: str,
+        done: int,
+        total: int,
+        finished: bool,
+    ) -> None:
+        bidx = int(block_idx)
+        tot = int(max(1, total))
+        d = int(tot if finished else min(max(0, done), tot))
         with self._lock:
-            self._states[idx] = (str(chrom), done_i, total_i, finished_b)
-            if idx not in self._visible and not finished_b:
-                self._remember_pending(idx)
-            if idx in self._visible:
-                task_id = self._visible[idx]
-                self._progress.update(
-                    task_id,
-                    total=total_i,
-                    completed=done_i,
-                    postfix=f"{done_i}/{total_i}",
+            self._states[bidx] = (d, tot)
+            sum_done = sum(v[0] for v in self._states.values())
+            sum_tot = max(self._total_hint, sum(v[1] for v in self._states.values()), 1)
+            self._task.progress(
+                min(sum_done, sum_tot),
+                sum_tot,
+                stage=self._label(chrom),
+                kind="determinate",
+            )
+
+
+def _save_genotype_streaming_reported(
+    out: str,
+    sample_ids: Sequence[str],
+    chunks,
+    *,
+    fmt: str = "auto",
+    flush_every_chunks: int = 20,
+    total_snps: int | None = None,
+    task=None,
+    stage: str = "Writing",
+) -> int:
+    if fmt not in ("auto", "vcf", "hmp", "plink", "pgen"):
+        raise ValueError("fmt must be one of: auto, vcf, hmp, plink, pgen")
+    sids = [str(s) for s in sample_ids]
+    if not sids:
+        raise ValueError("sample_ids is empty")
+    eff_fmt = _infer_format_from_out(out) if fmt == "auto" else fmt
+    if eff_fmt == "plink":
+        writer = PlinkStreamWriter(str(out), sids, None)
+    elif eff_fmt == "pgen":
+        writer = PgenStreamWriter(str(out), sids)
+    elif eff_fmt == "hmp":
+        writer = HmpStreamWriter(str(out), sids)
+    else:
+        writer = VcfStreamWriter(str(out), sids)
+
+    written = 0
+    chunk_idx = 0
+    if task is not None:
+        if total_snps is not None and int(total_snps) > 0:
+            task.progress(0, int(total_snps), stage=stage, kind="determinate")
+        else:
+            task.begin_stage(stage)
+    try:
+        for geno_chunk, sites in chunks:
+            gi8 = _to_i8_snp_major(geno_chunk)
+            sites_list = list(sites)
+            writer.write_chunk(gi8, sites_list)
+            written += len(sites_list)
+            if task is not None and total_snps is not None and int(total_snps) > 0:
+                task.progress(
+                    min(written, int(total_snps)),
+                    int(total_snps),
+                    stage=stage,
+                    kind="determinate",
                 )
-            elif not finished_b and len(self._visible) < self.max_visible:
-                if idx in self._pending:
-                    self._pending.remove(idx)
-                self._show_locked(idx)
+            chunk_idx += 1
+            if flush_every_chunks > 0 and (chunk_idx % flush_every_chunks == 0):
+                writer.flush()
+    finally:
+        writer.close()
+    return written
 
-            if finished_b:
-                if idx in self._pending:
-                    self._pending.remove(idx)
-                task_id = self._visible.pop(idx, None)
-                if task_id is not None:
-                    try:
-                        self._progress.update(
-                            task_id,
-                            total=total_i,
-                            completed=total_i,
-                            postfix=f"{total_i}/{total_i}",
-                        )
-                        self._progress.remove_task(task_id)
-                    except Exception:
-                        pass
-                self._promote_locked()
 
-    def close(self) -> None:
-        with self._lock:
-            progress = self._progress
-            self._progress = None
-            self._visible.clear()
-            self._pending.clear()
-        if progress is not None:
-            progress.stop()
+def _write_text_output_reported(
+    out_path: str,
+    sample_ids: Sequence[str],
+    chunks: Iterator[tuple[np.ndarray, Sequence[SiteInfo]]],
+    *,
+    total_sites: int | None,
+    task=None,
+    reporter=None,
+) -> int:
+    prefix = output_prefix_from_path(out_path)
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    write_id_file(f"{prefix}.id", sample_ids)
+    written = 0
+    if task is not None:
+        if total_sites is not None and int(total_sites) > 0:
+            task.progress(0, int(total_sites), stage="Writing TXT", kind="determinate")
+        else:
+            task.begin_stage("Writing TXT")
+    with open(out_path, "w", encoding="utf-8") as fw, open(
+        f"{prefix}.site", "w", encoding="utf-8"
+    ) as fsite:
+        for block, sites in chunks:
+            arr = np.asarray(block, dtype=np.float32)
+            np.savetxt(fw, arr, fmt="%.6g", delimiter="\t")
+            write_site_file(fsite, sites)
+            written += int(arr.shape[0])
+            if task is not None and total_sites is not None and int(total_sites) > 0:
+                task.progress(
+                    min(written, int(total_sites)),
+                    int(total_sites),
+                    stage="Writing TXT",
+                    kind="determinate",
+                )
+    if total_sites is not None and written != int(total_sites) and reporter is not None:
+        reporter.warn(
+            f"Written site count mismatch for text output: {written} vs {total_sites}. "
+            f"Kept written rows={written}."
+        )
+    return written
+
+
+def _write_npy_output_reported(
+    out_path: str,
+    sample_ids: Sequence[str],
+    chunks: Iterable[tuple[np.ndarray, Sequence[SiteInfo]]],
+    *,
+    total_sites: int,
+    task=None,
+    reporter=None,
+) -> int:
+    prefix = output_prefix_from_path(out_path)
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    out_mm = np.lib.format.open_memmap(
+        out_path,
+        mode="w+",
+        dtype=np.float32,
+        shape=(int(total_sites), len(sample_ids)),
+    )
+    offset = 0
+    write_id_file(f"{prefix}.id", sample_ids)
+    if task is not None:
+        if int(total_sites) > 0:
+            task.progress(0, int(total_sites), stage="Writing NPY", kind="determinate")
+        else:
+            task.begin_stage("Writing NPY")
+    with open(f"{prefix}.site", "w", encoding="utf-8") as fsite:
+        for block, sites in chunks:
+            arr = np.asarray(block, dtype=np.float32)
+            n_rows = int(arr.shape[0])
+            out_mm[offset : offset + n_rows, :] = arr
+            write_site_file(fsite, sites)
+            offset += n_rows
+            if task is not None and int(total_sites) > 0:
+                task.progress(
+                    min(offset, int(total_sites)),
+                    int(total_sites),
+                    stage="Writing NPY",
+                    kind="determinate",
+                )
+    out_mm.flush()
+    expected = int(total_sites)
+    if offset != expected:
+        if offset < expected:
+            if reporter is not None:
+                reporter.warn(
+                    f"Written site count mismatch for npy output: {offset} vs {total_sites}. "
+                    f"Adjusting output shape to written rows={offset}."
+                )
+            tmp_out = f"{out_path}.tmp"
+            fixed_mm = np.lib.format.open_memmap(
+                tmp_out,
+                mode="w+",
+                dtype=np.float32,
+                shape=(int(offset), len(sample_ids)),
+            )
+            if offset > 0:
+                fixed_mm[:, :] = out_mm[:offset, :]
+            fixed_mm.flush()
+            del fixed_mm
+            del out_mm
+            os.replace(tmp_out, out_path)
+        else:
+            raise RuntimeError(
+                f"Written site count exceeded allocated NPY shape: {offset} > {expected}"
+            )
+    return offset
+
+
+def _register_gformat_artifacts(task, out_fmt: str, out_prefix: str, out_path: str) -> None:
+    if out_fmt == "bfile":
+        paths = [f"{out_prefix}.bed", f"{out_prefix}.bim", f"{out_prefix}.fam"]
+    elif out_fmt == "pfile":
+        paths = [f"{out_prefix}.pgen", f"{out_prefix}.pvar", f"{out_prefix}.psam"]
+    elif out_fmt in {"vcf", "hmp"}:
+        paths = [out_path]
+    else:
+        base = output_prefix_from_path(out_path)
+        paths = [out_path, f"{base}.id", f"{base}.site"]
+    for p in paths:
+        if os.path.exists(p):
+            task.artifact(p, kind="genotype")
 
 
 def _parse_int_token(token: str, name: str) -> int:
@@ -1553,7 +1673,7 @@ def _ld_prune_with_mask_first_streaming_pipeline(
         raise RuntimeError(
             "Rust mask-stream prune backend is unavailable. Rebuild JanusX extension."
         )
-    t0 = time.time()
+    t0 = time.monotonic()
     mmap_window_mb = _resolve_prune_mask_mmap_window_mb()
     site_keep_raw, _n_samples, total_sites = prepare_bed_logic_keep_mask(
         str(src_prefix),
@@ -1619,7 +1739,7 @@ def _ld_prune_with_mask_first_streaming_pipeline(
             "All variants were filtered out by LD prune; "
             "try a looser --prune r^2 threshold or larger window."
         )
-    return keep_n, pre_n, float(time.time() - t0)
+    return keep_n, pre_n, float(time.monotonic() - t0)
 
 
 def _ld_prune_with_selected_first_streaming_pipeline(
@@ -1645,7 +1765,7 @@ def _ld_prune_with_selected_first_streaming_pipeline(
         raise RuntimeError(
             "Rust selected-stream prune backend is unavailable. Rebuild JanusX extension."
         )
-    t0 = time.time()
+    t0 = time.monotonic()
     selected_snp_indices = _resolve_plink_selected_snp_indices_for_prune(
         src_prefix=str(src_prefix),
         maf_threshold=float(maf_threshold),
@@ -1691,7 +1811,7 @@ def _ld_prune_with_selected_first_streaming_pipeline(
             "All variants were filtered out by LD prune; "
             "try a looser --prune r^2 threshold or larger window."
         )
-    return keep_n, pre_n, float(time.time() - t0)
+    return keep_n, pre_n, float(time.monotonic() - t0)
 
 
 def _copy_prune_fam_with_source_pedigree(
@@ -1767,7 +1887,7 @@ def _ld_prune_with_rust_filtered_pipeline(
         )
 
     tmp_prefix = (
-        f"{str(out_prefix)}.jxpruneflt_tmp_{int(os.getpid())}_{int(time.time() * 1000)}"
+        f"{str(out_prefix)}.jxpruneflt_tmp_{int(os.getpid())}_{int(time.monotonic_ns() // 1_000_000)}"
     )
     keep_tmp = _env_truthy("JX_KEEP_RUST_TMP", "0")
     tmp_paths = [
@@ -1775,7 +1895,7 @@ def _ld_prune_with_rust_filtered_pipeline(
         f"{tmp_prefix}.bim",
         f"{tmp_prefix}.fam",
     ]
-    t0 = time.time()
+    t0 = time.monotonic()
     try:
         filter_args = dict(
             src_prefix=str(src_prefix),
@@ -1875,7 +1995,7 @@ def _ld_prune_with_rust_filtered_pipeline(
                 "Rust prune total mismatch after filtered stage: "
                 f"filter_kept={filt_keep}, prune_total={total_n}"
             )
-        return keep_n, total_n, filt_keep, float(time.time() - t0), out_n
+        return keep_n, total_n, filt_keep, float(time.monotonic() - t0), out_n
     finally:
         if not keep_tmp:
             for p in tmp_paths:
@@ -2537,7 +2657,7 @@ def build_parser() -> CliArgumentParser:
     return parser
 
 
-def main() -> None:
+def main() -> int:
     t_wall_start = time.monotonic()
     parser = build_parser()
     args, extras = parser.parse_known_args()
@@ -2589,13 +2709,8 @@ def main() -> None:
             f"Requested threads={requested_threads} exceeds detected available={detected_threads}; "
             f"using {int(args.thread)}."
         )
-    status_enabled = stdout_is_tty()
     extract_mode, extract_file = _parse_extract_arg(args.extract)
     chr_keys = _expand_chr_selector(args.chr_filter)
-    if args.from_bp is not None and args.to_bp is not None and int(args.from_bp) > int(args.to_bp):
-        raise ValueError("--from-bp cannot be greater than --to-bp.")
-    if (args.from_bp is not None or args.to_bp is not None) and len(chr_keys) != 1:
-        raise ValueError("--from-bp/--to-bp requires a single chromosome in --chr.")
 
     emit_cli_config_and_log(
         logger,
@@ -2647,175 +2762,220 @@ def main() -> None:
         line_max_chars=60,
     )
 
-    checks: list[bool] = []
-    if args.bfile or args.pfile:
-        checks.append(ensure_plink_prefix_exists(logger, gfile, "Genotype PLINK prefix"))
-    elif args.file:
-        checks.append(ensure_file_input_exists(logger, gfile, "Genotype FILE input"))
-    else:
-        checks.append(ensure_file_exists(logger, gfile, "Genotype file"))
-    if args.keep:
-        checks.append(ensure_file_exists(logger, str(args.keep), "--keep file"))
-    if extract_file:
-        checks.append(ensure_file_exists(logger, str(extract_file), "--extract file"))
-    if not ensure_all_true(checks):
-        raise SystemExit(1)
-
-    if args.file and out_fmt in {"vcf", "hmp", "bfile", "pfile"} and (not _has_real_file_sites(gfile)):
-        raise ValueError(
-            f"{out_fmt.upper()} output from -file input requires real site metadata. "
-            "Please provide a matching prefix.bsite/prefix.site or prefix.bim sidecar."
-        )
-    if snp_name_template is not None and out_fmt in {"txt", "npy"}:
-        logger.warning(
-            "--snp-name only affects outputs carrying SNP IDs (PLINK/VCF/HMP); "
-            "it has no effect for %s output.",
-            out_fmt.upper(),
-        )
-
-    source_force_kind = "pgen" if pgen_input else None
-    source_kind, _source_prefix, source_path = _resolve_input(
-        gfile,
-        force_kind=source_force_kind,
+    columns = [
+        Column("task", "Task", align="left", min_width=14, max_width=24),
+        Column("samples", "Samples", align="right", fmt="int", min_width=8, optional=True),
+        Column("kept", "Kept", align="right", fmt="int", min_width=7, optional=True),
+        Column("dropped", "Dropped", align="right", fmt="int", min_width=7, optional=True),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=7, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+    reporter = RunReporter(
+        module="gformat",
+        logger=logger,
+        columns=columns,
+        total_tasks=1,
+        output_dir=str(out_dir),
+        output_prefix=str(out_prefix),
+        log_path=log_path,
+        task_unit="step",
+        suppress_legacy_file_info=True,
+        run_start_ts=t_wall_start,
+        progress_mode=getattr(args, "progress", None),
     )
-    source_is_pgen = bool(
-        source_kind == "plink"
-        and (pgen_input or _is_pgen_prefix(str(_source_prefix)))
-    )
-    source_reader_input = (
-        f"{_source_prefix}.pgen"
-        if source_is_pgen and not str(_source_prefix).lower().endswith(".pgen")
-        else str(_source_prefix)
-    )
-    use_direct_no_cache = bool(source_kind in {"vcf", "hmp", "txt"})
-    txt_matrix_path: str | None = None
-    txt_id_path: str | None = None
-    txt_site_path: str | None = None
 
-    extract_sites: list[tuple[str, int]] | None = None
-    extract_ranges: list[tuple[str, int, int]] | None = None
-    if extract_mode == "sites":
-        extract_sites = _read_extract_sites(str(extract_file))
-    elif extract_mode == "range":
-        extract_ranges = _read_extract_ranges(str(extract_file))
+    peak_rss_bytes: int | None = None
+    run_status = "SUCCESS"
+    run_error: str | None = None
+    exit_code = 0
+    prep_ended = False
 
-    # Reader-side pushdown filters when possible.
-    push_snp_sites: list[tuple[str, int]] | None = None
-    push_bim_range: tuple[str, int, int] | None = None
-    post_filter = SiteFilterSpec()
+    def _ensure_prep_ended() -> None:
+        nonlocal prep_ended
+        if not prep_ended:
+            reporter.begin_tasks()
+            prep_ended = True
 
-    if chr_keys:
-        post_filter.chr_keys = set(chr_keys)
-    if args.from_bp is not None:
-        post_filter.bp_min = int(args.from_bp)
-    if args.to_bp is not None:
-        post_filter.bp_max = int(args.to_bp)
+    def _track_rss() -> int | None:
+        nonlocal peak_rss_bytes
+        cur, _peak = get_process_rss_bytes()
+        if cur is not None:
+            peak_rss_bytes = cur if peak_rss_bytes is None else max(peak_rss_bytes, cur)
+        return cur
 
-    if extract_sites:
-        push_snp_sites = extract_sites
-    if extract_ranges:
-        if len(extract_ranges) == 1 and not post_filter.active():
-            push_bim_range = extract_ranges[0]
+    def _run_body() -> None:
+        if args.from_bp is not None and args.to_bp is not None and int(args.from_bp) > int(args.to_bp):
+            raise ValueError("--from-bp cannot be greater than --to-bp.")
+        if (args.from_bp is not None or args.to_bp is not None) and len(chr_keys) != 1:
+            raise ValueError("--from-bp/--to-bp requires a single chromosome in --chr.")
+
+        reporter.prep_stage("Validating inputs")
+        checks: list[bool] = []
+        if args.bfile or args.pfile:
+            checks.append(ensure_plink_prefix_exists(logger, gfile, "Genotype PLINK prefix"))
+        elif args.file:
+            checks.append(ensure_file_input_exists(logger, gfile, "Genotype FILE input"))
         else:
-            post_filter.ranges = extract_ranges
+            checks.append(ensure_file_exists(logger, gfile, "Genotype file"))
+        if args.keep:
+            checks.append(ensure_file_exists(logger, str(args.keep), "--keep file"))
+        if extract_file:
+            checks.append(ensure_file_exists(logger, str(extract_file), "--extract file"))
+        if not ensure_all_true(checks):
+            raise FileNotFoundError("Required input file(s) not found; see log for details.")
 
-    # Optimize simple --chr + --from-bp/--to-bp into a direct bim_range pushdown.
-    if (
-        push_snp_sites is None
-        and push_bim_range is None
-        and extract_ranges is None
-        and post_filter.chr_keys
-        and len(post_filter.chr_keys) == 1
-        and (post_filter.bp_min is not None or post_filter.bp_max is not None)
-    ):
-        c = next(iter(post_filter.chr_keys))
-        start = int(post_filter.bp_min) if post_filter.bp_min is not None else 0
-        end = int(post_filter.bp_max) if post_filter.bp_max is not None else 2_147_483_647
-        push_bim_range = (c, start, end)
+        if args.file and out_fmt in {"vcf", "hmp", "bfile", "pfile"} and (not _has_real_file_sites(gfile)):
+            raise ValueError(
+                f"{out_fmt.upper()} output from -file input requires real site metadata. "
+                "Please provide a matching prefix.bsite/prefix.site or prefix.bim sidecar."
+            )
+        if snp_name_template is not None and out_fmt in {"txt", "npy"}:
+            reporter.warn(
+                f"--snp-name only affects outputs carrying SNP IDs (PLINK/VCF/HMP); "
+                f"it has no effect for {out_fmt.upper()} output."
+            )
+
+        source_force_kind = "pgen" if pgen_input else None
+        source_kind, _source_prefix, source_path = _resolve_input(
+            gfile,
+            force_kind=source_force_kind,
+        )
+        source_is_pgen = bool(
+            source_kind == "plink"
+            and (pgen_input or _is_pgen_prefix(str(_source_prefix)))
+        )
+        source_reader_input = (
+            f"{_source_prefix}.pgen"
+            if source_is_pgen and not str(_source_prefix).lower().endswith(".pgen")
+            else str(_source_prefix)
+        )
+        use_direct_no_cache = bool(source_kind in {"vcf", "hmp", "txt"})
+        txt_matrix_path: str | None = None
+        txt_id_path: str | None = None
+        txt_site_path: str | None = None
+
+        extract_sites: list[tuple[str, int]] | None = None
+        extract_ranges: list[tuple[str, int, int]] | None = None
+        if extract_mode == "sites":
+            extract_sites = _read_extract_sites(str(extract_file))
+        elif extract_mode == "range":
+            extract_ranges = _read_extract_ranges(str(extract_file))
+
+        # Reader-side pushdown filters when possible.
+        push_snp_sites: list[tuple[str, int]] | None = None
+        push_bim_range: tuple[str, int, int] | None = None
         post_filter = SiteFilterSpec()
 
-    reader_model = "add"
-    reader_het = float(args.het)
-    reader_maf = float(args.maf)
-    reader_missing = float(args.geno)
-    reader_het_for_input = reader_het
-    site_type_snps_only = _simple_snp_only_requested(
-        snps_only=bool(args.snps_only),
-        biallelic_only=bool(args.biallelic_only),
-    )
+        if chr_keys:
+            post_filter.chr_keys = set(chr_keys)
+        if args.from_bp is not None:
+            post_filter.bp_min = int(args.from_bp)
+        if args.to_bp is not None:
+            post_filter.bp_max = int(args.to_bp)
 
-    # Direct Rust packed path for PLINK -> PLINK conversion with all non-prune filters.
-    # This keeps Python-side object construction minimal and sinks filtering/writing into Rust.
-    if (
-        prune_spec is None
-        and source_kind == "plink"
-        and (not source_is_pgen)
-        and out_fmt == "bfile"
-        and (not bool(args.snps_only))
-        and (not bool(args.biallelic_only))
-        and _bed_filter_to_plink_rust is not None
-    ):
-        direct_keep_sample_ids: list[str] | None = None
-        if args.keep:
-            direct_keep_sample_ids = _select_keep_samples_from_fam(
-                str(gfile),
-                str(args.keep),
-            )
+        if extract_sites:
+            push_snp_sites = extract_sites
+        if extract_ranges:
+            if len(extract_ranges) == 1 and not post_filter.active():
+                push_bim_range = extract_ranges[0]
+            else:
+                post_filter.ranges = extract_ranges
 
-        filter_desc = "Applying filters/slices..."
-        if not status_enabled:
-            _log_status_file_only(logger, filter_desc)
-        call_args = dict(
-            src_prefix=str(gfile),
-            out_prefix=str(out_prefix),
-            maf_threshold=float(args.maf),
-            max_missing_rate=float(args.geno),
-            fill_missing=False,
-            model=reader_model,
-            het_threshold=reader_het,
-            sample_ids=direct_keep_sample_ids,
-            snp_sites=push_snp_sites,
-            bim_range=push_bim_range,
-            chr_keys=(
-                sorted(list(post_filter.chr_keys))
-                if post_filter.chr_keys
-                else None
-            ),
-            bp_min=(int(post_filter.bp_min) if post_filter.bp_min is not None else None),
-            bp_max=(int(post_filter.bp_max) if post_filter.bp_max is not None else None),
-            ranges=post_filter.ranges,
-            max_output_sites=output_site_limit,
+        # Optimize simple --chr + --from-bp/--to-bp into a direct bim_range pushdown.
+        if (
+            push_snp_sites is None
+            and push_bim_range is None
+            and extract_ranges is None
+            and post_filter.chr_keys
+            and len(post_filter.chr_keys) == 1
+            and (post_filter.bp_min is not None or post_filter.bp_max is not None)
+        ):
+            c = next(iter(post_filter.chr_keys))
+            start = int(post_filter.bp_min) if post_filter.bp_min is not None else 0
+            end = int(post_filter.bp_max) if post_filter.bp_max is not None else 2_147_483_647
+            push_bim_range = (c, start, end)
+            post_filter = SiteFilterSpec()
+
+        reader_model = "add"
+        reader_het = float(args.het)
+        reader_maf = float(args.maf)
+        reader_missing = float(args.geno)
+        reader_het_for_input = reader_het
+        site_type_snps_only = _simple_snp_only_requested(
+            snps_only=bool(args.snps_only),
+            biallelic_only=bool(args.biallelic_only),
         )
-        if status_enabled:
-            pbar = ProgressAdapter(
-                total=1,
-                desc="Applying filters/slices",
-                force_animate=True,
-                keep_display=False,
-                show_remaining=True,
-                emit_done=False,
+
+        # Direct Rust packed path for PLINK -> PLINK conversion with all non-prune filters.
+        # This keeps Python-side object construction minimal and sinks filtering/writing into Rust.
+        if (
+            prune_spec is None
+            and source_kind == "plink"
+            and (not source_is_pgen)
+            and out_fmt == "bfile"
+            and (not bool(args.snps_only))
+            and (not bool(args.biallelic_only))
+            and _bed_filter_to_plink_rust is not None
+        ):
+            direct_keep_sample_ids: list[str] | None = None
+            if args.keep:
+                direct_keep_sample_ids = _select_keep_samples_from_fam(
+                    str(gfile),
+                    str(args.keep),
+                )
+
+            reporter.prep(f"Genotype source: {format_path_for_display(gfile)}")
+            reporter.prep(f"Output format: {out_fmt.upper()}")
+            _ensure_prep_ended()
+
+            call_args = dict(
+                src_prefix=str(gfile),
+                out_prefix=str(out_prefix),
+                maf_threshold=float(args.maf),
+                max_missing_rate=float(args.geno),
+                fill_missing=False,
+                model=reader_model,
+                het_threshold=reader_het,
+                sample_ids=direct_keep_sample_ids,
+                snp_sites=push_snp_sites,
+                bim_range=push_bim_range,
+                chr_keys=(
+                    sorted(list(post_filter.chr_keys))
+                    if post_filter.chr_keys
+                    else None
+                ),
+                bp_min=(int(post_filter.bp_min) if post_filter.bp_min is not None else None),
+                bp_max=(int(post_filter.bp_max) if post_filter.bp_max is not None else None),
+                ranges=post_filter.ranges,
+                max_output_sites=output_site_limit,
             )
-            direct_done = 0
-            direct_total = 1
 
-            def _on_direct_filter_progress(done: int, total: int) -> None:
-                nonlocal direct_done, direct_total
-                try:
-                    d = int(done)
-                    t = int(total)
-                except Exception:
-                    return
-                if t > 0 and t != direct_total and direct_done == 0:
-                    direct_total = t
-                    pbar.set_total(int(max(1, direct_total)))
-                d = int(max(0, d))
-                d = int(min(d, max(1, direct_total)))
-                if d > direct_done:
-                    pbar.update(d - direct_done)
-                    direct_done = d
+            with reporter.task("Filter & export") as task:
+                direct_done = 0
+                direct_total = 0
+                task.begin_stage("Filtering")
 
-            try:
-                t_direct = time.time()
+                def _on_direct_filter_progress(done: int, total: int) -> None:
+                    nonlocal direct_done, direct_total
+                    try:
+                        d = int(done)
+                        t = int(total)
+                    except Exception:
+                        return
+                    if t > 0:
+                        direct_total = max(direct_total, t)
+                    if direct_total > 0:
+                        d = max(0, min(d, direct_total))
+                        if d >= direct_done:
+                            direct_done = d
+                            task.progress(
+                                direct_done,
+                                direct_total,
+                                stage="Filtering",
+                                kind="determinate",
+                            )
+
+                t_direct = time.monotonic()
                 try:
                     keep_n, scanned_n, out_n = _bed_filter_to_plink_rust(
                         **call_args,
@@ -2830,205 +2990,172 @@ def main() -> None:
                     legacy_call_args.pop("max_output_sites", None)
                     keep_n, scanned_n, out_n = _bed_filter_to_plink_rust(**legacy_call_args)
                 scanned_n = int(scanned_n)
-                if scanned_n > 0 and direct_done < scanned_n:
-                    pbar.set_total(scanned_n)
-                    pbar.update(scanned_n - direct_done)
-                    direct_done = scanned_n
                 if scanned_n > 0:
-                    pbar.finish()
-            finally:
-                pbar.close()
-        else:
-            t_direct = time.time()
-            try:
-                keep_n, scanned_n, out_n = _bed_filter_to_plink_rust(**call_args)
-            except TypeError as ex:
-                emsg = str(ex).lower()
-                if ("keyword" not in emsg) and ("argument" not in emsg) and ("positional" not in emsg):
-                    raise
-                legacy_call_args = dict(call_args)
-                legacy_call_args.pop("max_output_sites", None)
-                keep_n, scanned_n, out_n = _bed_filter_to_plink_rust(**legacy_call_args)
-        rust_filter_direct_wall = float(time.time() - t_direct)
-        selected_n_sites = int(keep_n)
-        dropped_n = int(max(0, int(scanned_n) - int(keep_n)))
-        if not status_enabled:
-            _log_status_file_only(
-                logger,
-                "Applying filters/slices ...Finished "
-                f"(backend=rust-packed-io, kept={int(keep_n)}, dropped={dropped_n})",
-            )
-        if selected_n_sites <= 0:
-            raise ValueError(
-                "All variants were filtered out by filters (-extract/-chr/-from-bp/-to-bp/-maf/-geno/-het)."
-            )
-        _rewrite_plink_bim_snp_names(str(out_prefix), snp_name_template)
-        print(f"Genotype source: {format_path_for_display(gfile)}")
-        print(f"Samples: {int(out_n)}, sites: {selected_n_sites}")
-        log_success(logger, f"Output written: {output_display}")
-        from ._common.config_render import format_cli_finished_message
-        log_success(logger, format_cli_finished_message(time.monotonic() - t_wall_start))
-        return
-
-    inspect_desc = "Inspecting genotype metadata..."
-    if not status_enabled:
-        _log_status_file_only(logger, inspect_desc)
-    n_sites: int | None = None
-    with CliStatus(
-        inspect_desc,
-        enabled=status_enabled,
-    ) as task:
-        try:
-            if use_direct_no_cache and source_kind == "vcf":
-                if source_path is None:
-                    raise ValueError(f"VCF source path not found: {gfile}")
-                vcf_reader = VcfChunkReader(
-                    str(source_path),
-                    0.0,
-                    1.0,
-                    False,
-                    None,
-                    None,
-                    "add",
-                    0.02,
-                )
-                sample_ids = [str(x) for x in vcf_reader.sample_ids]
-                # Avoid redundant full-file decompression/line-count pre-scan for
-                # VCF/VCF.GZ; streaming conversion counts sites in a single pass.
-                n_sites = None
-            elif use_direct_no_cache and source_kind == "hmp":
-                if source_path is None:
-                    raise ValueError(f"HMP source path not found: {gfile}")
-                hmp_reader = HmpChunkReader(
-                    str(source_path),
-                    0.0,
-                    1.0,
-                    False,
-                    None,
-                    None,
-                    "add",
-                    0.02,
-                )
-                sample_ids = [str(x) for x in hmp_reader.sample_ids]
-                # Avoid redundant full-file decompression/line-count pre-scan for
-                # HMP/HMP.GZ; streaming conversion counts sites in a single pass.
-                n_sites = None
-            elif use_direct_no_cache and source_kind == "txt":
-                txt_arg = str(args.file or gfile)
-                txt_matrix_path, txt_id_path, txt_site_path = _resolve_txt_direct_paths(txt_arg)
-                # Keep explicit direct TXT paths for streaming later, but reuse
-                # the same reader stack used by conversion to avoid inspect/write
-                # count divergence on non-dosage numeric matrices.
-                _ = (txt_matrix_path, txt_id_path, txt_site_path)
-                sample_ids, n_sites = inspect_genotype_file(gfile)
-            elif source_kind == "plink":
-                if source_is_pgen:
-                    sample_ids, n_sites = inspect_genotype_file(
-                        source_reader_input,
-                        force_kind="pgen",
+                    task.progress(
+                        scanned_n,
+                        scanned_n,
+                        stage="Filtering",
+                        kind="determinate",
                     )
-                else:
-                    sample_ids, n_sites = _inspect_plink_prefix_light(str(_source_prefix))
+                selected_n_sites = int(keep_n)
+                dropped_n = int(max(0, scanned_n - selected_n_sites))
+                if selected_n_sites <= 0:
+                    raise ValueError(
+                        "All variants were filtered out by filters (-extract/-chr/-from-bp/-to-bp/-maf/-geno/-het)."
+                    )
+                _rewrite_plink_bim_snp_names(str(out_prefix), snp_name_template)
+                rss = _track_rss()
+                elapsed = max(time.monotonic() - t_direct, 0.0)
+                _register_gformat_artifacts(task, out_fmt, str(out_prefix), str(out_path))
+                task.result(
+                    status="SUCCESS",
+                    task="Filter & export",
+                    samples=int(out_n),
+                    kept=selected_n_sites,
+                    dropped=dropped_n,
+                    time_s=elapsed,
+                    rss_bytes=rss,
+                )
+            return
+
+        reporter.prep_stage("Inspecting genotype metadata")
+        n_sites: int | None = None
+        if use_direct_no_cache and source_kind == "vcf":
+            if source_path is None:
+                raise ValueError(f"VCF source path not found: {gfile}")
+            vcf_reader = VcfChunkReader(
+                str(source_path),
+                0.0,
+                1.0,
+                False,
+                None,
+                None,
+                "add",
+                0.02,
+            )
+            sample_ids = [str(x) for x in vcf_reader.sample_ids]
+            # Avoid redundant full-file decompression/line-count pre-scan for
+            # VCF/VCF.GZ; streaming conversion counts sites in a single pass.
+            n_sites = None
+        elif use_direct_no_cache and source_kind == "hmp":
+            if source_path is None:
+                raise ValueError(f"HMP source path not found: {gfile}")
+            hmp_reader = HmpChunkReader(
+                str(source_path),
+                0.0,
+                1.0,
+                False,
+                None,
+                None,
+                "add",
+                0.02,
+            )
+            sample_ids = [str(x) for x in hmp_reader.sample_ids]
+            # Avoid redundant full-file decompression/line-count pre-scan for
+            # HMP/HMP.GZ; streaming conversion counts sites in a single pass.
+            n_sites = None
+        elif use_direct_no_cache and source_kind == "txt":
+            txt_arg = str(args.file or gfile)
+            txt_matrix_path, txt_id_path, txt_site_path = _resolve_txt_direct_paths(txt_arg)
+            _ = (txt_matrix_path, txt_id_path, txt_site_path)
+            sample_ids, n_sites = inspect_genotype_file(gfile)
+        elif source_kind == "plink":
+            if source_is_pgen:
+                sample_ids, n_sites = inspect_genotype_file(
+                    source_reader_input,
+                    force_kind="pgen",
+                )
             else:
-                sample_ids, n_sites = inspect_genotype_file(gfile)
-        except Exception:
-            task.fail("Inspecting genotype metadata ...Failed")
-            raise
-        if n_sites is not None:
-            inspect_done_msg = (
-                f"Inspecting genotype metadata ...Finished (n={len(sample_ids)}, nSNP={int(n_sites)})"
-            )
+                sample_ids, n_sites = _inspect_plink_prefix_light(str(_source_prefix))
         else:
-            inspect_done_msg = (
-                f"Inspecting genotype metadata ...Finished (n={len(sample_ids)}, nSNP=streaming)"
+            sample_ids, n_sites = inspect_genotype_file(gfile)
+
+        keep_sample_ids: list[str] | None = None
+        if args.keep:
+            keep_list = _read_keep_samples(str(args.keep))
+            keep_set = set(keep_list)
+            keep_sample_ids = [str(s) for s in sample_ids if str(s) in keep_set]
+            if len(keep_sample_ids) == 0:
+                miss_preview = ", ".join(keep_list[:10])
+                raise ValueError(f"--keep selected 0 samples. Missing examples: {miss_preview}")
+
+        reporter.prep(f"Genotype source: {format_path_for_display(gfile)}")
+        if keep_sample_ids is not None:
+            reporter.prep(f"Samples: {len(keep_sample_ids):,} (kept from {len(sample_ids):,})")
+        else:
+            reporter.prep(f"Samples: {len(sample_ids):,}")
+        reporter.prep(f"Input sites: {int(n_sites):,}" if n_sites is not None else "Input sites: streaming")
+        reporter.prep(f"Output format: {out_fmt.upper()}")
+        _track_rss()
+
+        decode_chunk_size = 50_000
+
+        use_rust_convert_direct = bool(
+            _rust_convert_fastpath_enabled()
+            and prune_spec is None
+            and source_kind in {"plink", "vcf", "hmp"}
+            and out_fmt in {"bfile", "pfile", "vcf", "hmp"}
+            and push_snp_sites is None
+            and push_bim_range is None
+            and (not post_filter.active())
+            and output_site_limit is None
+        )
+        if use_rust_convert_direct:
+            direct_input = str(
+                source_reader_input
+                if source_is_pgen
+                else (gfile if source_kind == "plink" else (source_path or gfile))
             )
-        task.complete(inspect_done_msg)
-    if not status_enabled:
-        _log_status_file_only(logger, inspect_done_msg)
-    keep_sample_ids: list[str] | None = None
-    if args.keep:
-        keep_list = _read_keep_samples(str(args.keep))
-        keep_set = set(keep_list)
-        keep_sample_ids = [str(s) for s in sample_ids if str(s) in keep_set]
-        if len(keep_sample_ids) == 0:
-            miss_preview = ", ".join(keep_list[:10])
-            raise ValueError(f"--keep selected 0 samples. Missing examples: {miss_preview}")
-
-
-    decode_chunk_size = 50_000
-
-    use_rust_convert_direct = bool(
-        _rust_convert_fastpath_enabled()
-        and prune_spec is None
-        and source_kind in {"plink", "vcf", "hmp"}
-        and out_fmt in {"bfile", "pfile", "vcf", "hmp"}
-        and push_snp_sites is None
-        and push_bim_range is None
-        and (not post_filter.active())
-        and output_site_limit is None
-    )
-    if use_rust_convert_direct:
-        direct_input = str(
-            source_reader_input
-            if source_is_pgen
-            else (gfile if source_kind == "plink" else (source_path or gfile))
-        )
-        direct_output = str(
-            out_prefix if out_fmt in {"bfile", "pfile"} else out_path
-        )
-        direct_out_fmt = (
-            "plink"
-            if out_fmt == "bfile"
-            else ("pgen" if out_fmt == "pfile" else str(out_fmt))
-        )
-        out_n = int(len(keep_sample_ids) if keep_sample_ids is not None else len(sample_ids))
-        known_total_sites = int(n_sites) if n_sites is not None else None
-        progress_every = (
-            max(1000, int(max(1, known_total_sites) // 200))
-            if known_total_sites is not None
-            else 10_000
-        )
-        convert_stats = None
-        backend = "rust-direct-io"
-
-        if status_enabled:
-            pbar = ProgressAdapter(
-                total=(max(1, known_total_sites) if known_total_sites is not None else None),
-                desc="Converting formats",
-                force_animate=True,
-                keep_display=False,
-                show_remaining=(known_total_sites is not None),
-                emit_done=False,
+            direct_output = str(
+                out_prefix if out_fmt in {"bfile", "pfile"} else out_path
             )
-            convert_done = 0
-            convert_total: int | None = (
-                max(1, known_total_sites) if known_total_sites is not None else None
+            direct_out_fmt = (
+                "plink"
+                if out_fmt == "bfile"
+                else ("pgen" if out_fmt == "pfile" else str(out_fmt))
             )
+            out_n = int(len(keep_sample_ids) if keep_sample_ids is not None else len(sample_ids))
+            known_total_sites = int(n_sites) if n_sites is not None else None
+            progress_every = (
+                max(1000, int(max(1, known_total_sites) // 200))
+                if known_total_sites is not None
+                else 10_000
+            )
+            _ensure_prep_ended()
 
-            def _on_convert_progress(done: int, total: int) -> None:
-                nonlocal convert_done, convert_total
-                try:
-                    d = int(done)
-                    t = int(total)
-                except Exception:
-                    return
-                d = int(max(0, d))
-                if convert_total is None:
+            with reporter.task("Convert formats") as task:
+                convert_done = 0
+                convert_total: int | None = (
+                    max(1, known_total_sites) if known_total_sites is not None else None
+                )
+                if convert_total is not None:
+                    task.progress(0, convert_total, stage="Converting", kind="determinate")
+                else:
+                    task.begin_stage("Converting")
+
+                def _on_convert_progress(done: int, total: int) -> None:
+                    nonlocal convert_done, convert_total
+                    try:
+                        d = int(done)
+                        t = int(total)
+                    except Exception:
+                        return
+                    d = int(max(0, d))
+                    if convert_total is None:
+                        if t > 0:
+                            convert_total = t
+                            d = min(d, convert_total)
+                            convert_done = d
+                            task.progress(convert_done, convert_total, stage="Converting", kind="determinate")
+                        return
+                    if t > 0 and t != convert_total and convert_done == 0:
+                        convert_total = t
+                    d = int(min(d, max(1, convert_total)))
                     if d > convert_done:
-                        pbar.update(d - convert_done)
-                        pbar.set_postfix_str(f"{d:,} sites")
                         convert_done = d
-                    return
-                if t > 0 and t != convert_total and convert_done == 0:
-                    convert_total = t
-                    pbar.set_total(int(max(1, convert_total)))
-                d = int(min(d, max(1, convert_total)))
-                if d > convert_done:
-                    pbar.update(d - convert_done)
-                    convert_done = d
+                        task.progress(convert_done, convert_total, stage="Converting", kind="determinate")
 
-            try:
-                t_direct = time.time()
+                t_direct = time.monotonic()
                 convert_stats = convert_genotypes(
                     direct_input,
                     direct_output,
@@ -3045,379 +3172,93 @@ def main() -> None:
                     sample_ids=keep_sample_ids,
                     snp_name_template=snp_name_template,
                 )
+                kept_n = int(getattr(convert_stats, "n_sites_written", 0))
                 seen_n = int(getattr(convert_stats, "n_sites_seen", 0))
-                if seen_n > 0:
-                    if convert_total is not None:
-                        if convert_done < seen_n:
-                            pbar.set_total(int(max(1, max(convert_total, seen_n))))
-                            pbar.update(seen_n - convert_done)
-                            convert_done = seen_n
-                    elif seen_n > convert_done:
-                        pbar.update(seen_n - convert_done)
-                        pbar.set_postfix_str(f"{seen_n:,} sites")
-                        convert_done = seen_n
-                    pbar.finish()
-            finally:
-                pbar.close()
-        else:
-            t_direct = time.time()
-            convert_stats = convert_genotypes(
-                direct_input,
-                direct_output,
-                out_fmt=direct_out_fmt,
-                threads=int(args.thread),
-                snps_only=bool(site_type_snps_only),
-                maf=float(args.maf),
-                geno=float(args.geno),
-                impute=False,
-                model=reader_model,
-                het=reader_het,
-                sample_ids=keep_sample_ids,
-                snp_name_template=snp_name_template,
-            )
-
-        kept_n = int(getattr(convert_stats, "n_sites_written", 0))
-        seen_n = int(getattr(convert_stats, "n_sites_seen", 0))
-        dropped_n = int(max(0, seen_n - kept_n))
-        if not status_enabled:
-            _log_status_file_only(
-                logger,
-                "Converting formats ...Finished "
-                f"(backend={backend}, kept={kept_n}, dropped={dropped_n})",
-            )
-        print(f"Genotype source: {format_path_for_display(gfile)}")
-        print(f"Samples: {out_n}, sites: {kept_n}")
-        log_success(logger, f"Output written: {output_display}")
-        from ._common.config_render import format_cli_finished_message
-        log_success(logger, format_cli_finished_message(time.monotonic() - t_wall_start))
-        return
-
-    def _make_chunks() -> Iterator[tuple[np.ndarray, list[SiteInfo]]]:
-        if use_direct_no_cache and source_kind == "vcf":
-            if source_path is None:
-                raise ValueError(f"VCF source path not found: {gfile}")
-            c = _iter_vcf_direct_chunks(
-                str(source_path),
-                chunk_size=decode_chunk_size,
-                sample_ids=keep_sample_ids,
-                maf_threshold=reader_maf,
-                max_missing_rate=reader_missing,
-                model=reader_model,
-                het_threshold=reader_het_for_input,
-                snp_sites=push_snp_sites,
-                bim_range=push_bim_range,
-                chr_keys=post_filter.chr_keys,
-                bp_min=post_filter.bp_min,
-                bp_max=post_filter.bp_max,
-                ranges=post_filter.ranges,
-            )
-        elif use_direct_no_cache and source_kind == "hmp":
-            if source_path is None:
-                raise ValueError(f"HMP source path not found: {gfile}")
-            c = _iter_hmp_direct_chunks(
-                str(source_path),
-                chunk_size=decode_chunk_size,
-                sample_ids=keep_sample_ids,
-                maf_threshold=reader_maf,
-                max_missing_rate=reader_missing,
-                model=reader_model,
-                het_threshold=reader_het_for_input,
-                snp_sites=push_snp_sites,
-                bim_range=push_bim_range,
-                chr_keys=post_filter.chr_keys,
-                bp_min=post_filter.bp_min,
-                bp_max=post_filter.bp_max,
-                ranges=post_filter.ranges,
-            )
-        elif use_direct_no_cache and source_kind == "txt":
-            if txt_matrix_path is None or txt_id_path is None:
-                raise ValueError("Internal error: text input paths are unresolved.")
-            c = _iter_txt_direct_chunks(
-                str(txt_matrix_path),
-                id_path=str(txt_id_path),
-                site_path=txt_site_path,
-                chunk_size=decode_chunk_size,
-                sample_ids=keep_sample_ids,
-                maf_threshold=reader_maf,
-                max_missing_rate=reader_missing,
-                model=reader_model,
-                het_threshold=reader_het_for_input,
-                snp_sites=push_snp_sites,
-                bim_range=push_bim_range,
-                chr_keys=post_filter.chr_keys,
-                bp_min=post_filter.bp_min,
-                bp_max=post_filter.bp_max,
-                ranges=post_filter.ranges,
-            )
-        else:
-            c = load_genotype_chunks(
-                source_reader_input if source_is_pgen else gfile,
-                chunk_size=decode_chunk_size,
-                maf=reader_maf,
-                missing_rate=reader_missing,
-                impute=False,
-                model=reader_model,
-                het=reader_het_for_input,
-                snps_only=bool(site_type_snps_only),
-                sample_ids=keep_sample_ids,
-                snp_sites=push_snp_sites,
-                bim_range=push_bim_range,
-                chr_keys=(
-                    sorted(list(post_filter.chr_keys))
-                    if post_filter.chr_keys
-                    else None
-                ),
-                bp_min=(int(post_filter.bp_min) if post_filter.bp_min is not None else None),
-                bp_max=(int(post_filter.bp_max) if post_filter.bp_max is not None else None),
-                ranges=(
-                    [(str(c), int(s), int(e)) for c, s, e in post_filter.ranges]
-                    if post_filter.ranges
-                    else None
-                ),
-                force_kind=("pgen" if source_is_pgen else None),
-            )
-        for geno, sites in c:
-            filtered_geno, filtered_sites = _apply_site_type_filters(
-                geno,
-                sites,
-                snps_only=bool(args.snps_only),
-                biallelic_only=bool(args.biallelic_only),
-            )
-            if len(filtered_sites) == 0:
-                continue
-            yield filtered_geno, filtered_sites
-
-    need_selected_count = (
-        bool(push_snp_sites)
-        or (push_bim_range is not None)
-        or post_filter.active()
-        or bool(args.snps_only)
-        or bool(args.biallelic_only)
-        or (float(args.maf) > 0.0)
-        or (float(args.geno) < 1.0)
-        or (float(args.het) < 1.0)
-        or (use_direct_no_cache and out_fmt in {"npy", "txt"})
-        or (prune_spec is not None)
-    )
-    selected_n_sites: int | None = int(n_sites) if n_sites is not None else None
-    pruned_geno: np.ndarray | None = None
-    pruned_sites: list[SiteInfo] | None = None
-    packed_prune_keep_mask: np.ndarray | None = None
-    packed_prune_packed: np.ndarray | None = None
-    packed_prune_source_prefix: str | None = None
-    rust_prune_direct_done = False
-    rust_prune_direct_wall = 0.0
-    prune_direct_backend: str | None = None
-
-    if prune_spec is not None:
-        prune_desc = "Applying LD prune..."
-        prune_pre_sites = 0
-        has_prune_prefilters = bool(
-            keep_sample_ids is not None
-            or push_snp_sites is not None
-            or push_bim_range is not None
-            or post_filter.active()
-            or bool(site_type_snps_only)
-            or float(args.maf) > 0.0
-            or float(args.geno) < 1.0
-            or float(args.het) < 1.0
-        )
-        use_packed_prune_fastpath = bool(
-            source_kind == "plink"
-            and (not source_is_pgen)
-            and out_fmt == "bfile"
-            and _bed_packed_ld_prune_maf_priority is not None
-            and keep_sample_ids is None
-            and push_snp_sites is None
-            and push_bim_range is None
-            and (not post_filter.active())
-            and (not bool(site_type_snps_only))
-            and float(args.maf) <= 0.0
-            and float(args.geno) >= 1.0
-            and float(args.het) >= 1.0
-        )
-        use_selected_stream_prune_direct = bool(
-            source_kind == "plink"
-            and (not source_is_pgen)
-            and out_fmt == "bfile"
-            and keep_sample_ids is None
-            and has_prune_prefilters
-            and _bed_prune_selected_to_plink_rust is not None
-            and prune_streaming_io
-        )
-        use_masked_stream_prune_direct = bool(
-            source_kind == "plink"
-            and (not source_is_pgen)
-            and out_fmt == "bfile"
-            and keep_sample_ids is None
-            and has_prune_prefilters
-            and (not use_selected_stream_prune_direct)
-            and _bed_prune_mask_to_plink_rust is not None
-            and prune_streaming_io
-        )
-        if (
-            use_packed_prune_fastpath
-            and _packed_prune_kernel_stats is not None
-        ):
-            try:
-                _packed_prune_kernel_stats(reset=True)
-            except Exception:
-                pass
-        use_rust_prune_direct = bool(
-            use_packed_prune_fastpath
-            and out_fmt == "bfile"
-            and keep_sample_ids is None
-            and _bed_prune_to_plink_rust is not None
-            and prune_streaming_io
-        )
-        use_rust_prune_filtered_direct = bool(
-            source_kind == "plink"
-            and (not source_is_pgen)
-            and out_fmt == "bfile"
-            and has_prune_prefilters
-            and (not bool(site_type_snps_only))
-            and (
-                keep_sample_ids is not None
-                or (
-                    (not use_selected_stream_prune_direct)
-                    and (not use_masked_stream_prune_direct)
+                dropped_n = int(max(0, seen_n - kept_n))
+                if seen_n > 0 and convert_total is not None:
+                    final_tot = max(convert_total, seen_n)
+                    task.progress(seen_n, final_tot, stage="Converting", kind="determinate")
+                rss = _track_rss()
+                elapsed = max(time.monotonic() - t_direct, 0.0)
+                _register_gformat_artifacts(task, out_fmt, str(out_prefix), str(out_path))
+                task.result(
+                    status="SUCCESS",
+                    task="Convert formats",
+                    samples=out_n,
+                    kept=kept_n,
+                    dropped=dropped_n,
+                    time_s=elapsed,
+                    rss_bytes=rss,
                 )
-            )
-            and _bed_filter_to_plink_rust is not None
-            and _bed_prune_to_plink_rust is not None
-        )
-        if not status_enabled:
-            _log_status_file_only(logger, prune_desc)
-        if use_rust_prune_direct and status_enabled:
-            chrom_progress = _ChromPruneProgress(max_visible=min(5, int(args.thread)))
-            prune_success_msg: str | None = None
+            return
 
-            def _on_chrom_prune_progress(
-                block_idx: int,
-                chrom: str,
-                done: int,
-                total: int,
-                finished: bool,
-            ) -> None:
-                chrom_progress.update(block_idx, chrom, done, total, finished)
-
-            try:
-                t_direct = time.time()
-                call_args = dict(
-                    src_prefix=str(gfile),
-                    out_prefix=str(out_prefix),
-                    window_bp=(
-                        int(prune_spec.window_bp)
-                        if prune_spec.window_bp is not None
-                        else None
-                    ),
-                    window_variants=(
-                        int(prune_spec.window_variants)
-                        if prune_spec.window_variants is not None
-                        else None
-                    ),
-                    step_variants=int(prune_spec.step_variants),
-                    r2_threshold=float(prune_spec.r2_threshold),
-                    threads=int(args.thread),
-                    max_output_sites=output_site_limit,
-                )
-                try:
-                    keep_n, total_n = _bed_prune_to_plink_rust(
-                        **call_args,
-                        chrom_progress_callback=_on_chrom_prune_progress,
-                        progress_every=0,
-                    )
-                except TypeError as ex:
-                    emsg = str(ex).lower()
-                    if ("keyword" not in emsg) and ("argument" not in emsg) and ("positional" not in emsg):
-                        raise
-                    # Backward-compatible fallback for older extension without chromosome callback args.
-                    legacy_call_args = dict(call_args)
-                    legacy_call_args.pop("max_output_sites", None)
-                    keep_n, total_n = _bed_prune_to_plink_rust(**legacy_call_args)
-                total_n = int(total_n)
-                keep_n = int(keep_n)
-                rust_prune_direct_wall = float(time.time() - t_direct)
-                prune_pre_sites = int(total_n)
-                selected_n_sites = int(keep_n)
-                rust_prune_direct_done = True
-                prune_direct_backend = "rust-stream-io"
-                if keep_n <= 0:
-                    raise ValueError(
-                        "All variants were filtered out by LD prune; "
-                        "try a looser --prune r^2 threshold or larger window."
-                    )
-                prune_success_msg = (
-                    "Applying LD prune ...Finished "
-                    f"(backend={prune_direct_backend}, kept={keep_n}, dropped={int(prune_pre_sites - keep_n)})"
-                )
-            finally:
-                chrom_progress.close()
-            if prune_success_msg is not None:
-                log_success(logger, prune_success_msg)
-        elif use_rust_prune_filtered_direct and status_enabled:
-            pbar = ProgressAdapter(
-                total=max(1, int(n_sites)),
-                desc="Applying LD prune",
-                force_animate=True,
-                keep_display=False,
-                show_remaining=True,
-                emit_done=False,
-            )
-            filter_done = 0
-            filter_total = max(1, int(n_sites))
-            prune_done = 0
-            prune_total = 0
-            phase_offset = 0
-            prune_success_msg: str | None = None
-
-            def _on_filter_progress(done: int, total: int) -> None:
-                nonlocal filter_done, filter_total
-                try:
-                    d = int(done)
-                    t = int(total)
-                except Exception:
-                    return
-                t = int(max(1, t))
-                if filter_done == 0 and t != filter_total:
-                    filter_total = t
-                    pbar.set_total(filter_total)
-                d = int(max(0, min(d, filter_total)))
-                if d > filter_done:
-                    pbar.update(d - filter_done)
-                    filter_done = d
-
-            def _on_prune_progress(done: int, total: int) -> None:
-                nonlocal filter_done, prune_done, prune_total, phase_offset
-                try:
-                    d = int(done)
-                    t = int(total)
-                except Exception:
-                    return
-                if phase_offset <= 0:
-                    if filter_done < filter_total:
-                        pbar.update(filter_total - filter_done)
-                        filter_done = filter_total
-                    phase_offset = int(max(filter_done, filter_total))
-                prune_total = int(max(1, t))
-                pbar.set_total(int(max(1, phase_offset + prune_total)))
-                d = int(max(0, min(d, prune_total)))
-                combined_done = phase_offset + d
-                current_done = phase_offset + prune_done
-                if combined_done > current_done:
-                    pbar.update(combined_done - current_done)
-                    prune_done = d
-
-            try:
-                keep_n, total_n, pre_n, wall, out_n = _ld_prune_with_rust_filtered_pipeline(
-                    src_prefix=str(gfile),
-                    out_prefix=str(out_prefix),
-                    spec=prune_spec,
-                    threads=int(args.thread),
-                    maf_threshold=float(args.maf),
-                    max_missing_rate=float(args.geno),
+        def _make_chunks() -> Iterator[tuple[np.ndarray, list[SiteInfo]]]:
+            if use_direct_no_cache and source_kind == "vcf":
+                if source_path is None:
+                    raise ValueError(f"VCF source path not found: {gfile}")
+                c = _iter_vcf_direct_chunks(
+                    str(source_path),
+                    chunk_size=decode_chunk_size,
+                    sample_ids=keep_sample_ids,
+                    maf_threshold=reader_maf,
+                    max_missing_rate=reader_missing,
                     model=reader_model,
-                    het_threshold=reader_het,
+                    het_threshold=reader_het_for_input,
+                    snp_sites=push_snp_sites,
+                    bim_range=push_bim_range,
+                    chr_keys=post_filter.chr_keys,
+                    bp_min=post_filter.bp_min,
+                    bp_max=post_filter.bp_max,
+                    ranges=post_filter.ranges,
+                )
+            elif use_direct_no_cache and source_kind == "hmp":
+                if source_path is None:
+                    raise ValueError(f"HMP source path not found: {gfile}")
+                c = _iter_hmp_direct_chunks(
+                    str(source_path),
+                    chunk_size=decode_chunk_size,
+                    sample_ids=keep_sample_ids,
+                    maf_threshold=reader_maf,
+                    max_missing_rate=reader_missing,
+                    model=reader_model,
+                    het_threshold=reader_het_for_input,
+                    snp_sites=push_snp_sites,
+                    bim_range=push_bim_range,
+                    chr_keys=post_filter.chr_keys,
+                    bp_min=post_filter.bp_min,
+                    bp_max=post_filter.bp_max,
+                    ranges=post_filter.ranges,
+                )
+            elif use_direct_no_cache and source_kind == "txt":
+                if txt_matrix_path is None or txt_id_path is None:
+                    raise ValueError("Internal error: text input paths are unresolved.")
+                c = _iter_txt_direct_chunks(
+                    str(txt_matrix_path),
+                    id_path=str(txt_id_path),
+                    site_path=txt_site_path,
+                    chunk_size=decode_chunk_size,
+                    sample_ids=keep_sample_ids,
+                    maf_threshold=reader_maf,
+                    max_missing_rate=reader_missing,
+                    model=reader_model,
+                    het_threshold=reader_het_for_input,
+                    snp_sites=push_snp_sites,
+                    bim_range=push_bim_range,
+                    chr_keys=post_filter.chr_keys,
+                    bp_min=post_filter.bp_min,
+                    bp_max=post_filter.bp_max,
+                    ranges=post_filter.ranges,
+                )
+            else:
+                c = load_genotype_chunks(
+                    source_reader_input if source_is_pgen else gfile,
+                    chunk_size=decode_chunk_size,
+                    maf=reader_maf,
+                    missing_rate=reader_missing,
+                    impute=False,
+                    model=reader_model,
+                    het=reader_het_for_input,
+                    snps_only=bool(site_type_snps_only),
                     sample_ids=keep_sample_ids,
                     snp_sites=push_snp_sites,
                     bim_range=push_bim_range,
@@ -3428,212 +3269,346 @@ def main() -> None:
                     ),
                     bp_min=(int(post_filter.bp_min) if post_filter.bp_min is not None else None),
                     bp_max=(int(post_filter.bp_max) if post_filter.bp_max is not None else None),
-                    ranges=post_filter.ranges,
-                    logger=logger,
-                    filter_progress_callback=_on_filter_progress,
-                    filter_progress_every=0,
-                    prune_progress_callback=_on_prune_progress,
-                    prune_progress_every=max(1000, int(max(1, int(n_sites) // 200))),
-                    max_output_sites=output_site_limit,
+                    ranges=(
+                        [(str(c), int(s), int(e)) for c, s, e in post_filter.ranges]
+                        if post_filter.ranges
+                        else None
+                    ),
+                    force_kind=("pgen" if source_is_pgen else None),
                 )
-                rust_prune_direct_wall = float(wall)
-                prune_pre_sites = int(pre_n)
-                selected_n_sites = int(keep_n)
-                rust_prune_direct_done = True
-                prune_direct_backend = "rust-filter+stream-io"
-                if keep_sample_ids is not None and int(out_n) != int(len(keep_sample_ids)):
-                    logger.warning(
-                        "Rust filtered-prune sample count mismatch: "
-                        f"writer={int(out_n)}, expected={int(len(keep_sample_ids))}"
+            for geno, sites in c:
+                filtered_geno, filtered_sites = _apply_site_type_filters(
+                    geno,
+                    sites,
+                    snps_only=bool(args.snps_only),
+                    biallelic_only=bool(args.biallelic_only),
+                )
+                if len(filtered_sites) == 0:
+                    continue
+                yield filtered_geno, filtered_sites
+
+        need_selected_count = (
+            bool(push_snp_sites)
+            or (push_bim_range is not None)
+            or post_filter.active()
+            or bool(args.snps_only)
+            or bool(args.biallelic_only)
+            or (float(args.maf) > 0.0)
+            or (float(args.geno) < 1.0)
+            or (float(args.het) < 1.0)
+            or (use_direct_no_cache and out_fmt in {"npy", "txt"})
+            or (prune_spec is not None)
+        )
+        selected_n_sites: int | None = int(n_sites) if n_sites is not None else None
+        pruned_geno: np.ndarray | None = None
+        pruned_sites: list[SiteInfo] | None = None
+        packed_prune_keep_mask: np.ndarray | None = None
+        packed_prune_packed: np.ndarray | None = None
+        packed_prune_source_prefix: str | None = None
+        rust_prune_direct_done = False
+        out_sample_ids = keep_sample_ids if keep_sample_ids is not None else [str(s) for s in sample_ids]
+
+        if prune_spec is not None:
+            prune_pre_sites = 0
+            has_prune_prefilters = bool(
+                keep_sample_ids is not None
+                or push_snp_sites is not None
+                or push_bim_range is not None
+                or post_filter.active()
+                or bool(site_type_snps_only)
+                or float(args.maf) > 0.0
+                or float(args.geno) < 1.0
+                or float(args.het) < 1.0
+            )
+            use_packed_prune_fastpath = bool(
+                source_kind == "plink"
+                and (not source_is_pgen)
+                and out_fmt == "bfile"
+                and _bed_packed_ld_prune_maf_priority is not None
+                and keep_sample_ids is None
+                and push_snp_sites is None
+                and push_bim_range is None
+                and (not post_filter.active())
+                and (not bool(site_type_snps_only))
+                and float(args.maf) <= 0.0
+                and float(args.geno) >= 1.0
+                and float(args.het) >= 1.0
+            )
+            use_selected_stream_prune_direct = bool(
+                source_kind == "plink"
+                and (not source_is_pgen)
+                and out_fmt == "bfile"
+                and keep_sample_ids is None
+                and has_prune_prefilters
+                and _bed_prune_selected_to_plink_rust is not None
+                and prune_streaming_io
+            )
+            use_masked_stream_prune_direct = bool(
+                source_kind == "plink"
+                and (not source_is_pgen)
+                and out_fmt == "bfile"
+                and keep_sample_ids is None
+                and has_prune_prefilters
+                and (not use_selected_stream_prune_direct)
+                and _bed_prune_mask_to_plink_rust is not None
+                and prune_streaming_io
+            )
+            if (
+                use_packed_prune_fastpath
+                and _packed_prune_kernel_stats is not None
+            ):
+                try:
+                    _packed_prune_kernel_stats(reset=True)
+                except Exception:
+                    pass
+            use_rust_prune_direct = bool(
+                use_packed_prune_fastpath
+                and out_fmt == "bfile"
+                and keep_sample_ids is None
+                and _bed_prune_to_plink_rust is not None
+                and prune_streaming_io
+            )
+            use_rust_prune_filtered_direct = bool(
+                source_kind == "plink"
+                and (not source_is_pgen)
+                and out_fmt == "bfile"
+                and has_prune_prefilters
+                and (not bool(site_type_snps_only))
+                and (
+                    keep_sample_ids is not None
+                    or (
+                        (not use_selected_stream_prune_direct)
+                        and (not use_masked_stream_prune_direct)
                     )
-                if filter_done < filter_total:
-                    pbar.update(filter_total - filter_done)
-                    filter_done = filter_total
-                phase_offset = int(max(filter_done, filter_total))
-                prune_total = int(max(1, int(total_n)))
-                pbar.set_total(int(max(1, phase_offset + prune_total)))
-                combined_done = phase_offset + int(total_n)
-                current_done = phase_offset + prune_done
-                if combined_done > current_done:
-                    pbar.update(combined_done - current_done)
-                    prune_done = int(total_n)
-                pbar.finish()
-                if keep_n <= 0:
+                )
+                and _bed_filter_to_plink_rust is not None
+                and _bed_prune_to_plink_rust is not None
+            )
+
+            will_direct_write = bool(
+                use_rust_prune_direct
+                or use_rust_prune_filtered_direct
+                or use_selected_stream_prune_direct
+                or use_masked_stream_prune_direct
+            )
+            reporter.total_tasks = 1 if will_direct_write else 2
+            _ensure_prep_ended()
+
+            prune_label = "LD prune & export" if will_direct_write else "LD prune"
+            with reporter.task(prune_label) as task:
+                t_prune = time.monotonic()
+                if use_rust_prune_direct:
+                    chrom_bridge = _ChromPruneTaskBridge(task, total_hint=n_sites)
+                    task.begin_stage("LD pruning")
+                    call_args = dict(
+                        src_prefix=str(gfile),
+                        out_prefix=str(out_prefix),
+                        window_bp=(
+                            int(prune_spec.window_bp)
+                            if prune_spec.window_bp is not None
+                            else None
+                        ),
+                        window_variants=(
+                            int(prune_spec.window_variants)
+                            if prune_spec.window_variants is not None
+                            else None
+                        ),
+                        step_variants=int(prune_spec.step_variants),
+                        r2_threshold=float(prune_spec.r2_threshold),
+                        threads=int(args.thread),
+                        max_output_sites=output_site_limit,
+                    )
+                    try:
+                        keep_n, total_n = _bed_prune_to_plink_rust(
+                            **call_args,
+                            chrom_progress_callback=chrom_bridge.update,
+                            progress_every=0,
+                        )
+                    except TypeError as ex:
+                        emsg = str(ex).lower()
+                        if ("keyword" not in emsg) and ("argument" not in emsg) and ("positional" not in emsg):
+                            raise
+                        legacy_call_args = dict(call_args)
+                        legacy_call_args.pop("max_output_sites", None)
+                        keep_n, total_n = _bed_prune_to_plink_rust(**legacy_call_args)
+                    total_n = int(total_n)
+                    keep_n = int(keep_n)
+                    prune_pre_sites = total_n
+                    selected_n_sites = keep_n
+                    rust_prune_direct_done = True
+                elif use_rust_prune_filtered_direct:
+                    filter_done = 0
+                    filter_total = max(1, int(n_sites or 1))
+                    prune_done = 0
+                    prune_total = 0
+                    phase_offset = 0
+                    task.progress(0, filter_total, stage="Filtering", kind="determinate")
+
+                    def _on_filter_progress(done: int, total: int) -> None:
+                        nonlocal filter_done, filter_total
+                        try:
+                            d = int(done)
+                            t = int(total)
+                        except Exception:
+                            return
+                        t = int(max(1, t))
+                        if filter_done == 0 and t != filter_total:
+                            filter_total = t
+                        d = int(max(0, min(d, filter_total)))
+                        if d > filter_done:
+                            filter_done = d
+                            task.progress(filter_done, filter_total, stage="Filtering", kind="determinate")
+
+                    def _on_prune_progress(done: int, total: int) -> None:
+                        nonlocal filter_done, prune_done, prune_total, phase_offset
+                        try:
+                            d = int(done)
+                            t = int(total)
+                        except Exception:
+                            return
+                        if phase_offset <= 0:
+                            filter_done = max(filter_done, filter_total)
+                            phase_offset = int(filter_done)
+                        prune_total = int(max(1, t))
+                        d = int(max(0, min(d, prune_total)))
+                        if d >= prune_done:
+                            prune_done = d
+                            task.progress(
+                                phase_offset + prune_done,
+                                phase_offset + prune_total,
+                                stage="LD pruning",
+                                kind="determinate",
+                            )
+
+                    keep_n, total_n, pre_n, _wall, out_n = _ld_prune_with_rust_filtered_pipeline(
+                        src_prefix=str(gfile),
+                        out_prefix=str(out_prefix),
+                        spec=prune_spec,
+                        threads=int(args.thread),
+                        maf_threshold=float(args.maf),
+                        max_missing_rate=float(args.geno),
+                        model=reader_model,
+                        het_threshold=reader_het,
+                        sample_ids=keep_sample_ids,
+                        snp_sites=push_snp_sites,
+                        bim_range=push_bim_range,
+                        chr_keys=(
+                            sorted(list(post_filter.chr_keys))
+                            if post_filter.chr_keys
+                            else None
+                        ),
+                        bp_min=(int(post_filter.bp_min) if post_filter.bp_min is not None else None),
+                        bp_max=(int(post_filter.bp_max) if post_filter.bp_max is not None else None),
+                        ranges=post_filter.ranges,
+                        logger=logger,
+                        filter_progress_callback=_on_filter_progress,
+                        filter_progress_every=0,
+                        prune_progress_callback=_on_prune_progress,
+                        prune_progress_every=max(1000, int(max(1, int(n_sites or 1) // 200))),
+                        max_output_sites=output_site_limit,
+                    )
+                    prune_pre_sites = int(pre_n)
+                    selected_n_sites = int(keep_n)
+                    rust_prune_direct_done = True
+                    if keep_sample_ids is not None and int(out_n) != int(len(keep_sample_ids)):
+                        reporter.warn(
+                            f"Rust filtered-prune sample count mismatch: "
+                            f"writer={int(out_n)}, expected={int(len(keep_sample_ids))}"
+                        )
+                    final_tot = max(1, phase_offset + max(1, int(total_n)))
+                    task.progress(final_tot, final_tot, stage="LD pruning", kind="determinate")
+                elif use_selected_stream_prune_direct:
+                    task.begin_stage("LD pruning")
+                    keep_n, pre_n, _wall = _ld_prune_with_selected_first_streaming_pipeline(
+                        src_prefix=str(gfile),
+                        out_prefix=str(out_prefix),
+                        spec=prune_spec,
+                        threads=int(args.thread),
+                        maf_threshold=float(args.maf),
+                        max_missing_rate=float(args.geno),
+                        het_threshold=float(args.het),
+                        snps_only=bool(args.snps_only),
+                        biallelic_only=bool(args.biallelic_only),
+                        snp_sites=push_snp_sites,
+                        bim_range=push_bim_range,
+                        chr_keys=(
+                            sorted(list(post_filter.chr_keys))
+                            if post_filter.chr_keys
+                            else None
+                        ),
+                        bp_min=(int(post_filter.bp_min) if post_filter.bp_min is not None else None),
+                        bp_max=(int(post_filter.bp_max) if post_filter.bp_max is not None else None),
+                        ranges=post_filter.ranges,
+                        max_output_sites=output_site_limit,
+                    )
+                    prune_pre_sites = int(pre_n)
+                    selected_n_sites = int(keep_n)
+                    rust_prune_direct_done = True
+                elif use_masked_stream_prune_direct:
+                    task.begin_stage("LD pruning")
+                    keep_n, pre_n, _wall = _ld_prune_with_mask_first_streaming_pipeline(
+                        src_prefix=str(gfile),
+                        out_prefix=str(out_prefix),
+                        spec=prune_spec,
+                        threads=int(args.thread),
+                        maf_threshold=float(args.maf),
+                        max_missing_rate=float(args.geno),
+                        het_threshold=float(args.het),
+                        snps_only=bool(args.snps_only),
+                        biallelic_only=bool(args.biallelic_only),
+                        snp_sites=push_snp_sites,
+                        bim_range=push_bim_range,
+                        chr_keys=(
+                            sorted(list(post_filter.chr_keys))
+                            if post_filter.chr_keys
+                            else None
+                        ),
+                        bp_min=(int(post_filter.bp_min) if post_filter.bp_min is not None else None),
+                        bp_max=(int(post_filter.bp_max) if post_filter.bp_max is not None else None),
+                        ranges=post_filter.ranges,
+                        max_output_sites=output_site_limit,
+                    )
+                    prune_pre_sites = int(pre_n)
+                    selected_n_sites = int(keep_n)
+                    rust_prune_direct_done = True
+                elif use_packed_prune_fastpath:
+                    task.begin_stage("LD pruning")
+                    keep_mask, sites_all, packed_raw, _packed_n = _ld_prune_with_maf_priority_packed_plink(
+                        gfile,
+                        prune_spec,
+                        threads=int(args.thread),
+                    )
+                    packed_prune_keep_mask = np.asarray(keep_mask, dtype=bool).reshape(-1)
+                    packed_prune_packed = np.ascontiguousarray(
+                        np.asarray(packed_raw, dtype=np.uint8)
+                    )
+                    packed_prune_source_prefix = str(gfile)
+                    prune_pre_sites = int(len(sites_all))
+                    keep_n = int(np.sum(keep_mask))
+                else:
+                    task.begin_stage("LD pruning")
+                    geno_all, sites_all = _stack_chunks(_make_chunks())
+                    if geno_all.shape[0] <= 0 or len(sites_all) == 0:
+                        raise ValueError(
+                            "All variants were filtered out before LD prune "
+                            "(-extract/-chr/-from-bp/-to-bp/-maf/-geno/-het)."
+                        )
+                    keep_mask = _ld_prune_with_maf_priority(
+                        geno_all,
+                        sites_all,
+                        prune_spec,
+                    )
+                    prune_pre_sites = int(len(sites_all))
+                    keep_n = int(np.sum(keep_mask))
+
+                if int(keep_n) <= 0:
                     raise ValueError(
                         "All variants were filtered out by LD prune; "
                         "try a looser --prune r^2 threshold or larger window."
                     )
-                prune_success_msg = (
-                    "Applying LD prune ...Finished "
-                    f"(backend={prune_direct_backend}, kept={keep_n}, dropped={int(prune_pre_sites - keep_n)})"
-                )
-            finally:
-                pbar.close()
-            if prune_success_msg is not None:
-                log_success(logger, prune_success_msg)
-        else:
-            with CliStatus(prune_desc, enabled=status_enabled) as task:
-                try:
-                    if use_selected_stream_prune_direct:
-                        keep_n, pre_n, wall = _ld_prune_with_selected_first_streaming_pipeline(
-                            src_prefix=str(gfile),
-                            out_prefix=str(out_prefix),
-                            spec=prune_spec,
-                            threads=int(args.thread),
-                            maf_threshold=float(args.maf),
-                            max_missing_rate=float(args.geno),
-                            het_threshold=float(args.het),
-                            snps_only=bool(args.snps_only),
-                            biallelic_only=bool(args.biallelic_only),
-                            snp_sites=push_snp_sites,
-                            bim_range=push_bim_range,
-                            chr_keys=(
-                                sorted(list(post_filter.chr_keys))
-                                if post_filter.chr_keys
-                                else None
-                            ),
-                            bp_min=(int(post_filter.bp_min) if post_filter.bp_min is not None else None),
-                            bp_max=(int(post_filter.bp_max) if post_filter.bp_max is not None else None),
-                            ranges=post_filter.ranges,
-                            max_output_sites=output_site_limit,
-                        )
-                        rust_prune_direct_wall = float(wall)
-                        prune_pre_sites = int(pre_n)
-                        selected_n_sites = int(keep_n)
-                        rust_prune_direct_done = True
-                        prune_direct_backend = "rust-selected+stream-io"
-                    elif use_masked_stream_prune_direct:
-                        keep_n, pre_n, wall = _ld_prune_with_mask_first_streaming_pipeline(
-                            src_prefix=str(gfile),
-                            out_prefix=str(out_prefix),
-                            spec=prune_spec,
-                            threads=int(args.thread),
-                            maf_threshold=float(args.maf),
-                            max_missing_rate=float(args.geno),
-                            het_threshold=float(args.het),
-                            snps_only=bool(args.snps_only),
-                            biallelic_only=bool(args.biallelic_only),
-                            snp_sites=push_snp_sites,
-                            bim_range=push_bim_range,
-                            chr_keys=(
-                                sorted(list(post_filter.chr_keys))
-                                if post_filter.chr_keys
-                                else None
-                            ),
-                            bp_min=(int(post_filter.bp_min) if post_filter.bp_min is not None else None),
-                            bp_max=(int(post_filter.bp_max) if post_filter.bp_max is not None else None),
-                            ranges=post_filter.ranges,
-                            max_output_sites=output_site_limit,
-                        )
-                        rust_prune_direct_wall = float(wall)
-                        prune_pre_sites = int(pre_n)
-                        selected_n_sites = int(keep_n)
-                        rust_prune_direct_done = True
-                        prune_direct_backend = "rust-mask+stream-io"
-                    elif use_rust_prune_filtered_direct:
-                        keep_n, total_n, pre_n, wall, out_n = _ld_prune_with_rust_filtered_pipeline(
-                            src_prefix=str(gfile),
-                            out_prefix=str(out_prefix),
-                            spec=prune_spec,
-                            threads=int(args.thread),
-                            maf_threshold=float(args.maf),
-                            max_missing_rate=float(args.geno),
-                            model=reader_model,
-                            het_threshold=reader_het,
-                            sample_ids=keep_sample_ids,
-                            snp_sites=push_snp_sites,
-                            bim_range=push_bim_range,
-                            chr_keys=(
-                                sorted(list(post_filter.chr_keys))
-                                if post_filter.chr_keys
-                                else None
-                            ),
-                            bp_min=(int(post_filter.bp_min) if post_filter.bp_min is not None else None),
-                            bp_max=(int(post_filter.bp_max) if post_filter.bp_max is not None else None),
-                            ranges=post_filter.ranges,
-                            logger=logger,
-                            max_output_sites=output_site_limit,
-                        )
-                        rust_prune_direct_wall = float(wall)
-                        prune_pre_sites = int(pre_n)
-                        selected_n_sites = int(keep_n)
-                        rust_prune_direct_done = True
-                        prune_direct_backend = "rust-filter+temp-stream-io"
-                        if keep_sample_ids is not None and int(out_n) != int(len(keep_sample_ids)):
-                            logger.warning(
-                                "Rust filtered-prune sample count mismatch: "
-                                f"writer={int(out_n)}, expected={int(len(keep_sample_ids))}"
-                            )
-                    elif use_rust_prune_direct:
-                        t_direct = time.time()
-                        call_args = dict(
-                            src_prefix=str(gfile),
-                            out_prefix=str(out_prefix),
-                            window_bp=(
-                                int(prune_spec.window_bp)
-                                if prune_spec.window_bp is not None
-                                else None
-                            ),
-                            window_variants=(
-                                int(prune_spec.window_variants)
-                                if prune_spec.window_variants is not None
-                                else None
-                            ),
-                            step_variants=int(prune_spec.step_variants),
-                            r2_threshold=float(prune_spec.r2_threshold),
-                            threads=int(args.thread),
-                            max_output_sites=output_site_limit,
-                        )
-                        try:
-                            keep_n, total_n = _bed_prune_to_plink_rust(**call_args)
-                        except TypeError as ex:
-                            emsg = str(ex).lower()
-                            if ("keyword" not in emsg) and ("argument" not in emsg) and ("positional" not in emsg):
-                                raise
-                            legacy_call_args = dict(call_args)
-                            legacy_call_args.pop("max_output_sites", None)
-                            keep_n, total_n = _bed_prune_to_plink_rust(**legacy_call_args)
-                        rust_prune_direct_wall = float(time.time() - t_direct)
-                        prune_pre_sites = int(total_n)
-                        selected_n_sites = int(keep_n)
-                        rust_prune_direct_done = True
-                        prune_direct_backend = "rust-stream-io"
-                    elif use_packed_prune_fastpath:
-                        keep_mask, sites_all, packed_raw, _packed_n = _ld_prune_with_maf_priority_packed_plink(
-                            gfile,
-                            prune_spec,
-                            threads=int(args.thread),
-                        )
-                        packed_prune_keep_mask = np.asarray(keep_mask, dtype=bool).reshape(-1)
-                        packed_prune_packed = np.ascontiguousarray(
-                            np.asarray(packed_raw, dtype=np.uint8)
-                        )
-                        packed_prune_source_prefix = str(gfile)
-                    else:
-                        geno_all, sites_all = _stack_chunks(_make_chunks())
-                        if geno_all.shape[0] <= 0 or len(sites_all) == 0:
-                            raise ValueError(
-                                "All variants were filtered out before LD prune "
-                                "(-extract/-chr/-from-bp/-to-bp/-maf/-geno/-het)."
-                            )
-                        keep_mask = _ld_prune_with_maf_priority(
-                            geno_all,
-                            sites_all,
-                            prune_spec,
-                        )
-                    if not rust_prune_direct_done:
-                        prune_pre_sites = int(len(sites_all))
-                        keep_n = int(np.sum(keep_mask))
-                    else:
-                        keep_n = int(selected_n_sites)
-                    if keep_n <= 0:
-                        raise ValueError(
-                            "All variants were filtered out by LD prune; "
-                            "try a looser --prune r^2 threshold or larger window."
-                        )
-                    if rust_prune_direct_done:
-                        pass
-                    elif use_packed_prune_fastpath:
+
+                if not rust_prune_direct_done:
+                    if use_packed_prune_fastpath:
                         kept_sites = [sites_all[i] for i in np.flatnonzero(keep_mask)]
                         push_snp_sites = [(str(s.chrom), int(s.pos)) for s in kept_sites]
                         pruned_geno = None
@@ -3642,197 +3617,226 @@ def main() -> None:
                         pruned_geno = np.asarray(geno_all[keep_mask, :], dtype=np.float32)
                         pruned_sites = [sites_all[i] for i in np.flatnonzero(keep_mask)]
                     selected_n_sites = int(keep_n)
-                    if rust_prune_direct_done:
-                        backend = str(prune_direct_backend or "rust-stream-io")
-                    else:
-                        backend = "rust-packed" if use_packed_prune_fastpath else "python-dense"
-                    task.complete(
-                        "Applying LD prune ...Finished "
-                        f"(backend={backend}, kept={keep_n}, dropped={int(prune_pre_sites - keep_n)})"
-                    )
-                except Exception:
-                    task.fail("Applying LD prune ...Failed")
-                    raise
-            if not status_enabled:
+
+                if (
+                    use_packed_prune_fastpath
+                    and _packed_prune_kernel_stats is not None
+                ):
+                    try:
+                        (
+                            k_backend,
+                            avx2_available,
+                            neon_available,
+                            force_scalar,
+                            total_calls,
+                            avx2_calls,
+                            neon_calls,
+                            scalar_calls,
+                            avx2_hit_rate,
+                        ) = _packed_prune_kernel_stats(reset=False)
+                        stats_msg = (
+                            "Prune kernel stats: "
+                            f"backend={k_backend}, "
+                            f"avx2_available={int(bool(avx2_available))}, "
+                            f"neon_available={int(bool(neon_available))}, "
+                            f"force_scalar={int(bool(force_scalar))}, "
+                            f"dot_calls={int(total_calls)}, "
+                            f"avx2_calls={int(avx2_calls)}, "
+                            f"neon_calls={int(neon_calls)}, "
+                            f"scalar_calls={int(scalar_calls)}, "
+                            f"avx2_hit_rate={float(avx2_hit_rate):.4f}"
+                        )
+                        if print_prune_kernel_stats:
+                            logger.info(stats_msg)
+                        else:
+                            _log_status_file_only(logger, stats_msg)
+                    except Exception:
+                        pass
+
+                dropped_n = int(max(0, int(prune_pre_sites) - int(selected_n_sites or 0)))
                 if rust_prune_direct_done:
-                    backend = str(prune_direct_backend or "rust-stream-io")
-                else:
-                    backend = "rust-packed" if use_packed_prune_fastpath else "python-dense"
-                _log_status_file_only(
-                    logger,
-                    "Applying LD prune ...Finished "
-                    f"(backend={backend}, kept={selected_n_sites}, dropped={int(prune_pre_sites - selected_n_sites)})",
+                    _rewrite_plink_bim_snp_names(str(out_prefix), snp_name_template)
+                    _register_gformat_artifacts(task, out_fmt, str(out_prefix), str(out_path))
+                rss = _track_rss()
+                elapsed = max(time.monotonic() - t_prune, 0.0)
+                task.result(
+                    status="SUCCESS",
+                    task=prune_label,
+                    samples=len(out_sample_ids),
+                    kept=int(selected_n_sites or 0),
+                    dropped=dropped_n,
+                    time_s=elapsed,
+                    rss_bytes=rss,
                 )
-        if (
-            use_packed_prune_fastpath
-            and _packed_prune_kernel_stats is not None
-        ):
-            try:
-                (
-                    k_backend,
-                    avx2_available,
-                    neon_available,
-                    force_scalar,
-                    total_calls,
-                    avx2_calls,
-                    neon_calls,
-                    scalar_calls,
-                    avx2_hit_rate,
-                ) = _packed_prune_kernel_stats(reset=False)
-                stats_msg = (
-                    "Prune kernel stats: "
-                    f"backend={k_backend}, "
-                    f"avx2_available={int(bool(avx2_available))}, "
-                    f"neon_available={int(bool(neon_available))}, "
-                    f"force_scalar={int(bool(force_scalar))}, "
-                    f"dot_calls={int(total_calls)}, "
-                    f"avx2_calls={int(avx2_calls)}, "
-                    f"neon_calls={int(neon_calls)}, "
-                    f"scalar_calls={int(scalar_calls)}, "
-                    f"avx2_hit_rate={float(avx2_hit_rate):.4f}"
+            if rust_prune_direct_done:
+                return
+        elif need_selected_count and out_fmt == "npy":
+            # NPY memmap requires known target shape; keep pre-count only for this path.
+            reporter.prep_stage("Counting filtered sites for NPY")
+            selected_n_sites = _count_sites_from_chunks(_make_chunks())
+            if selected_n_sites <= 0:
+                raise ValueError("All variants were filtered out by filters (-extract/-chr/-from-bp/-to-bp/-maf/-geno/-het).")
+        elif need_selected_count:
+            # Single-pass mode: write and count simultaneously, then backfill site count.
+            selected_n_sites = None
+
+        _ensure_prep_ended()
+
+        def _make_output_chunks() -> Iterator[tuple[np.ndarray, list[SiteInfo]]]:
+            if pruned_geno is not None and pruned_sites is not None:
+                return _iter_snp_named_chunks(
+                    _iter_chunks_from_matrix(
+                        pruned_geno,
+                        pruned_sites,
+                        chunk_size=decode_chunk_size,
+                    ),
+                    snp_name_template,
                 )
-                if print_prune_kernel_stats:
-                    logger.info(stats_msg)
+            return _iter_snp_named_chunks(_make_chunks(), snp_name_template)
+
+        write_label = f"Write {out_fmt.upper()}"
+        with reporter.task(write_label) as task:
+            t_write = time.monotonic()
+            # Fast path for PLINK->PLINK when prune was done on packed BED:
+            # avoid decode/re-encode by writing BED subset directly.
+            if (
+                out_fmt == "bfile"
+                and packed_prune_keep_mask is not None
+                and packed_prune_packed is not None
+                and packed_prune_source_prefix is not None
+                and keep_sample_ids is None
+            ):
+                task.begin_stage("Writing PLINK")
+                _write_plink_subset_from_packed(
+                    src_prefix=str(packed_prune_source_prefix),
+                    out_prefix=str(out_prefix),
+                    packed=np.asarray(packed_prune_packed, dtype=np.uint8),
+                    keep_mask=np.asarray(packed_prune_keep_mask, dtype=bool),
+                    max_output_sites=output_site_limit,
+                )
+                _rewrite_plink_bim_snp_names(str(out_prefix), snp_name_template)
+                written_sites = int(selected_n_sites or int(np.sum(packed_prune_keep_mask)))
+            else:
+                write_counted_sites = [0]
+                output_chunks: Iterator[tuple[np.ndarray, list[SiteInfo]]] = _make_output_chunks()
+                if selected_n_sites is None:
+                    first_chunk, output_chunks = _peek_chunk_iterator(output_chunks)
+                    if first_chunk is None:
+                        raise ValueError("All variants were filtered out by filters (-extract/-chr/-from-bp/-to-bp/-maf/-geno/-het).")
+                    output_chunks = _iter_counted_chunks(output_chunks, write_counted_sites)
+
+                if out_fmt == "vcf":
+                    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+                    written_sites = _save_genotype_streaming_reported(
+                        out_path,
+                        out_sample_ids,
+                        output_chunks,
+                        fmt="vcf",
+                        total_snps=(int(selected_n_sites) if selected_n_sites is not None else None),
+                        task=task,
+                        stage="Writing VCF",
+                    )
+                elif out_fmt == "hmp":
+                    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+                    written_sites = _save_genotype_streaming_reported(
+                        out_path,
+                        out_sample_ids,
+                        output_chunks,
+                        fmt="hmp",
+                        total_snps=(int(selected_n_sites) if selected_n_sites is not None else None),
+                        task=task,
+                        stage="Writing HMP",
+                    )
+                elif out_fmt == "bfile":
+                    Path(out_prefix).parent.mkdir(parents=True, exist_ok=True)
+                    written_sites = _save_genotype_streaming_reported(
+                        out_prefix,
+                        out_sample_ids,
+                        output_chunks,
+                        fmt="plink",
+                        total_snps=(int(selected_n_sites) if selected_n_sites is not None else None),
+                        task=task,
+                        stage="Writing PLINK",
+                    )
+                elif out_fmt == "pfile":
+                    Path(out_prefix).parent.mkdir(parents=True, exist_ok=True)
+                    written_sites = _save_genotype_streaming_reported(
+                        out_prefix,
+                        out_sample_ids,
+                        output_chunks,
+                        fmt="pgen",
+                        total_snps=(int(selected_n_sites) if selected_n_sites is not None else None),
+                        task=task,
+                        stage="Writing PGEN",
+                    )
+                elif out_fmt == "txt":
+                    written_sites = _write_text_output_reported(
+                        out_path,
+                        out_sample_ids,
+                        output_chunks,
+                        total_sites=(int(selected_n_sites) if selected_n_sites is not None else None),
+                        task=task,
+                        reporter=reporter,
+                    )
                 else:
-                    _log_status_file_only(logger, stats_msg)
-            except Exception:
-                pass
-    elif need_selected_count and out_fmt == "npy":
-        # NPY memmap requires known target shape; keep pre-count only for this path.
-        selected_n_sites = _count_sites_from_chunks(_make_chunks())
-        if selected_n_sites <= 0:
-            raise ValueError("All variants were filtered out by filters (-extract/-chr/-from-bp/-to-bp/-maf/-geno/-het).")
-    elif need_selected_count:
-        # Single-pass mode: write and count simultaneously, then backfill site count.
-        selected_n_sites = None
+                    if selected_n_sites is None:
+                        raise RuntimeError("Internal error: selected_n_sites must be known for NPY output.")
+                    written_sites = _write_npy_output_reported(
+                        out_path,
+                        out_sample_ids,
+                        output_chunks,
+                        total_sites=int(selected_n_sites),
+                        task=task,
+                        reporter=reporter,
+                    )
 
-    out_sample_ids = keep_sample_ids if keep_sample_ids is not None else [str(s) for s in sample_ids]
-    print(f"Genotype source: {format_path_for_display(gfile)}")
-    if selected_n_sites is not None:
-        print(f"Samples: {len(out_sample_ids)}, sites: {int(selected_n_sites)}")
-    else:
-        print(f"Samples: {len(out_sample_ids)}, sites: calculating...")
+                if selected_n_sites is None:
+                    selected_n_sites = int(write_counted_sites[0] or written_sites)
+                    if selected_n_sites <= 0:
+                        raise ValueError("All variants were filtered out by filters (-extract/-chr/-from-bp/-to-bp/-maf/-geno/-het).")
+                else:
+                    written_sites = int(written_sites or selected_n_sites)
 
-    def _make_output_chunks() -> Iterator[tuple[np.ndarray, list[SiteInfo]]]:
-        if pruned_geno is not None and pruned_sites is not None:
-            return _iter_snp_named_chunks(
-                _iter_chunks_from_matrix(
-                    pruned_geno,
-                    pruned_sites,
-                    chunk_size=decode_chunk_size,
-                ),
-                snp_name_template,
+            rss = _track_rss()
+            elapsed = max(time.monotonic() - t_write, 0.0)
+            _register_gformat_artifacts(task, out_fmt, str(out_prefix), str(out_path))
+            task.result(
+                status="SUCCESS",
+                task=write_label,
+                samples=len(out_sample_ids),
+                kept=int(written_sites),
+                dropped=None,
+                time_s=elapsed,
+                rss_bytes=rss,
             )
-        return _iter_snp_named_chunks(_make_chunks(), snp_name_template)
 
-    if rust_prune_direct_done:
-        _rewrite_plink_bim_snp_names(str(out_prefix), snp_name_template)
-        log_success(logger, f"Output written: {output_display}")
-        from ._common.config_render import format_cli_finished_message
-        log_success(logger, format_cli_finished_message(time.monotonic() - t_wall_start))
-        return
-
-    # Fast path for PLINK->PLINK when prune was done on packed BED:
-    # avoid decode/re-encode by writing BED subset directly.
-    if (
-        out_fmt == "bfile"
-        and packed_prune_keep_mask is not None
-        and packed_prune_packed is not None
-        and packed_prune_source_prefix is not None
-        and keep_sample_ids is None
-    ):
-        t0 = time.time()
-        _write_plink_subset_from_packed(
-            src_prefix=str(packed_prune_source_prefix),
-            out_prefix=str(out_prefix),
-            packed=np.asarray(packed_prune_packed, dtype=np.uint8),
-            keep_mask=np.asarray(packed_prune_keep_mask, dtype=bool),
-            max_output_sites=output_site_limit,
+    try:
+        _run_body()
+    except KeyboardInterrupt:
+        run_status = "CANCELLED"
+        run_error = "Interrupted by user (Ctrl+C)."
+        exit_code = 130
+    except Exception as exc:
+        run_status = "FAILED"
+        run_error = str(exc)
+        exit_code = 1
+    finally:
+        _track_rss()
+        reporter.finish(
+            status=run_status,
+            error=run_error,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
         )
-        _rewrite_plink_bim_snp_names(str(out_prefix), snp_name_template)
-        log_success(logger, f"Output written: {output_display}")
-        from ._common.config_render import format_cli_finished_message
-        log_success(logger, format_cli_finished_message(time.monotonic() - t_wall_start))
-        return
-
-    write_counted_sites = [0]
-    output_chunks: Iterator[tuple[np.ndarray, list[SiteInfo]]] = _make_output_chunks()
-    if selected_n_sites is None:
-        first_chunk, output_chunks = _peek_chunk_iterator(output_chunks)
-        if first_chunk is None:
-            raise ValueError("All variants were filtered out by filters (-extract/-chr/-from-bp/-to-bp/-maf/-geno/-het).")
-        output_chunks = _iter_counted_chunks(output_chunks, write_counted_sites)
-
-    t0 = time.time()
-    if out_fmt == "vcf":
-        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-        save_genotype_streaming(
-            out_path,
-            out_sample_ids,
-            output_chunks,
-            fmt="vcf",
-            total_snps=(int(selected_n_sites) if selected_n_sites is not None else None),
-            desc="Writing VCF",
-        )
-    elif out_fmt == "hmp":
-        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-        save_genotype_streaming(
-            out_path,
-            out_sample_ids,
-            output_chunks,
-            fmt="hmp",
-            total_snps=(int(selected_n_sites) if selected_n_sites is not None else None),
-            desc="Writing HMP",
-        )
-    elif out_fmt == "bfile":
-        Path(out_prefix).parent.mkdir(parents=True, exist_ok=True)
-        save_genotype_streaming(
-            out_prefix,
-            out_sample_ids,
-            output_chunks,
-            fmt="plink",
-            total_snps=(int(selected_n_sites) if selected_n_sites is not None else None),
-            desc="Writing PLINK",
-        )
-    elif out_fmt == "pfile":
-        Path(out_prefix).parent.mkdir(parents=True, exist_ok=True)
-        save_genotype_streaming(
-            out_prefix,
-            out_sample_ids,
-            output_chunks,
-            fmt="pgen",
-            total_snps=(int(selected_n_sites) if selected_n_sites is not None else None),
-            desc="Writing PGEN",
-        )
-    elif out_fmt == "txt":
-        write_text_output(
-            out_path,
-            out_sample_ids,
-            output_chunks,
-            total_sites=(int(selected_n_sites) if selected_n_sites is not None else None),
-        )
-    else:
-        if selected_n_sites is None:
-            raise RuntimeError("Internal error: selected_n_sites must be known for NPY output.")
-        write_npy_output(
-            out_path,
-            out_sample_ids,
-            output_chunks,
-            total_sites=int(selected_n_sites),
-        )
-
-    if selected_n_sites is None:
-        selected_n_sites = int(write_counted_sites[0])
-        if selected_n_sites <= 0:
-            raise ValueError("All variants were filtered out by filters (-extract/-chr/-from-bp/-to-bp/-maf/-geno/-het).")
-        print(f"Samples: {len(out_sample_ids)}, sites: {int(selected_n_sites)}")
-
-    log_success(logger, f"Output written: {output_display}")
-    from ._common.config_render import format_cli_finished_message
-    log_success(logger, format_cli_finished_message(time.monotonic() - t_wall_start))
+    return exit_code
 
 
 if __name__ == "__main__":
-    from janusx.script._common.interrupt import install_interrupt_handlers
+    from janusx.script._common.interrupt import force_exit, install_interrupt_handlers
     install_interrupt_handlers()
-    main()
+    try:
+        rc = main()
+    except BrokenPipeError:
+        raise SystemExit(1)
+    except KeyboardInterrupt:
+        force_exit(130, "Interrupted by user (Ctrl+C).")
+    raise SystemExit(rc)

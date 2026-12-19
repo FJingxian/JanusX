@@ -56,7 +56,12 @@ from ._common.pathcheck import (
     ensure_plink_prefix_exists,
     format_path_for_display,
 )
-from ._common.progress import CliStatus, ProgressAdapter, format_elapsed, log_success, stdout_is_tty
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
+)
 from ._common.threads import detect_effective_threads
 
 
@@ -1240,7 +1245,7 @@ def _load_or_build_background_grm_auto(
         memory_mb=1024.0,
         threads=int(max(1, int(threads))),
         logger=logger_use,
-        use_spinner=bool(stdout_is_tty()),
+        use_spinner=False,
         ids_preloaded=np.asarray(sample_ids, dtype=str),
         n_snps_preloaded=int(n_sites),
         snps_only=False,
@@ -1554,13 +1559,7 @@ def _background_effect_axis_label(background_source: str) -> str:
     return "Effect"
 
 
-_SIM_SECTION_RULE = "-" * 72
 
-
-def _simulation_section(logger: logging.Logger, title: str) -> None:
-    logger.info("")
-    logger.info(_SIM_SECTION_RULE)
-    logger.info("[ %s ]", str(title).strip())
 
 
 def _simulation_stage_view(
@@ -1971,6 +1970,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    t_wall_start = time.monotonic()
     parser = build_parser()
     args = parser.parse_args(argv)
     resolve_common_runtime(args, parser, apply_device=False)
@@ -2111,93 +2111,109 @@ def main(argv: Optional[list[str]] = None) -> int:
         line_max_chars=60,
     )
 
-    checks: list[bool] = []
-    if args.bfile or args.pfile:
-        checks.append(ensure_plink_prefix_exists(logger, gfile, "Genotype PLINK prefix"))
-    elif args.file:
-        checks.append(ensure_file_input_exists(logger, gfile, "Genotype FILE input"))
-    else:
-        checks.append(ensure_file_exists(logger, gfile, "Genotype file"))
-    if args.grm:
-        checks.append(ensure_file_exists(logger, args.grm, "Background GRM"))
-    if gff3_path is not None:
-        checks.append(ensure_file_exists(logger, gff3_path, "Causal GFF3"))
-    if causal_ldsc_path is not None:
-        checks.append(ensure_file_exists(logger, causal_ldsc_path, "Causal LD-score table"))
-    if causal_freq_path is not None:
-        checks.append(ensure_file_exists(logger, causal_freq_path, "Causal MAF table"))
-    if not ensure_all_true(checks):
-        raise SystemExit(1)
+    columns = [
+        Column("task", "Task", align="left", min_width=14, max_width=24),
+        Column("samples", "Samples", align="right", fmt="int", min_width=8, optional=True),
+        Column("snps", "SNPs", align="right", fmt="int", min_width=8, optional=True),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=7, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+    reporter = RunReporter(
+        module="Simulation",
+        logger=logger,
+        columns=columns,
+        total_tasks=2,
+        output_dir=out_dir,
+        output_prefix=outprefix,
+        log_path=log_path,
+        task_unit="step",
+        suppress_legacy_file_info=True,
+        run_start_ts=t_wall_start,
+        progress_mode=getattr(args, "progress", None),
+    )
 
-    if not (0.0 <= float(args.bg_pve) <= 1.0):
-        logger.error("--bg-pve must be in [0, 1].")
-        raise SystemExit(1)
-    if args.het is not None and not (0.0 <= float(args.het) <= 1.0):
-        logger.error("--het must be in [0, 1].")
-        raise SystemExit(1)
-    if args.lmaf is not None and not (0.0 <= float(args.lmaf) <= 0.5):
-        logger.error("--lmaf must be in [0, 0.5].")
-        raise SystemExit(1)
-    if not (0.0 <= float(args.causal_ldsc_quantile) <= 1.0):
-        logger.error("--causal-ldsc-quantile must be in [0, 1].")
-        raise SystemExit(1)
-    if not (0.0 <= float(args.causal_maf_quantile) <= 1.0):
-        logger.error("--causal-maf-quantile must be in [0, 1].")
-        raise SystemExit(1)
-    if int(args.causal_spacing_bp) < 0:
-        logger.error("--causal-spacing-bp must be >= 0.")
-        raise SystemExit(1)
-    if ldms_summary is not None and gff3_path is None:
-        logger.error("LDMS causal sampling currently requires -gff/--gff3 unit sampling.")
-        raise SystemExit(1)
-    if not np.isfinite(logic_delta) or float(logic_delta) < 0.0:
-        logger.error("--logic-delta must be finite and >= 0.")
-        raise SystemExit(1)
-    if bool(args.pure_epistasis_only) and logic_mode is None:
-        logger.error("--pure-epistasis-only requires --logic-gate.")
-        raise SystemExit(1)
-    if bool(args.pure_epistasis_only) and not bool(logic_has_multi_site_terms):
-        logger.error(
-            "--pure-epistasis-only requires at least one multi-site logic term "
-            "(that is, a positive --logic-gate weight for size >= 2)."
-        )
-        raise SystemExit(1)
-    if int(causal_count) < len(bimranges):
-        logger.error(
-            "--causal must be >= number of --bimrange constraints. "
-            "Got causal=%d and bimranges=%d.",
-            int(causal_count),
-            len(bimranges),
-        )
-        raise SystemExit(1)
-    if gff3_path is not None and len(bimranges) > 0:
-        logger.error("--bimrange cannot be combined with -gff/--gff3 causal-unit sampling.")
-        raise SystemExit(1)
-    if cs_pve is not None and not (0.0 <= float(cs_pve) <= 1.0):
-        logger.error("--cs-pve must be in [0, 1].")
-        raise SystemExit(1)
-    if cs_pve is not None and float(args.bg_pve) + float(cs_pve) > 1.0:
-        logger.error(
-            "--bg-pve + --cs-pve must be <= 1 under the final-variance PVE definition. "
-            "Got bg_pve=%.6g and cs_pve=%.6g.",
-            float(args.bg_pve),
-            float(cs_pve),
-        )
-        raise SystemExit(1)
+    peak_rss_bytes: Optional[int] = None
 
-    selected_causal_units: list[dict[str, Any]] = []
-    bimrange_groups: Optional[list[list[tuple[str, int, int]]]] = None
-    filtered_gene_catalog: list[tuple[str, tuple[str, int, int]]] = []
-    active_pos_index: dict[str, list[int]] | None = None
-    gene_sampling_weights: dict[str, float] | None = None
-    gene_interval_overrides: dict[str, list[tuple[str, int, int]]] | None = None
-    ldms_stats: dict[str, Any] | None = None
-    gff_logic_min_unit_sites = 1
-    selected_unit_sizes = (1, 2) if gff_spec is None else tuple(gff_spec.unit_sizes)
+    def _sample_rss_bytes() -> Optional[int]:
+        nonlocal peak_rss_bytes
+        cur, _peak = get_process_rss_bytes()
+        if cur is not None:
+            peak_rss_bytes = cur if peak_rss_bytes is None else max(peak_rss_bytes, cur)
+        return cur
 
-    t_start = time.time()
-    _simulation_section(logger, "Genotype")
-    with CliStatus("Inspecting genotype input...", enabled=True) as task:
+    run_status = "SUCCESS"
+    run_error: Optional[str] = None
+    exit_code = 0
+
+    try:
+        reporter.prep_stage("Validating inputs")
+        checks: list[bool] = []
+        if args.bfile or args.pfile:
+            checks.append(ensure_plink_prefix_exists(logger, gfile, "Genotype PLINK prefix"))
+        elif args.file:
+            checks.append(ensure_file_input_exists(logger, gfile, "Genotype FILE input"))
+        else:
+            checks.append(ensure_file_exists(logger, gfile, "Genotype file"))
+        if args.grm:
+            checks.append(ensure_file_exists(logger, args.grm, "Background GRM"))
+        if gff3_path is not None:
+            checks.append(ensure_file_exists(logger, gff3_path, "Causal GFF3"))
+        if causal_ldsc_path is not None:
+            checks.append(ensure_file_exists(logger, causal_ldsc_path, "Causal LD-score table"))
+        if causal_freq_path is not None:
+            checks.append(ensure_file_exists(logger, causal_freq_path, "Causal MAF table"))
+        if not ensure_all_true(checks):
+            raise FileNotFoundError("One or more required input files are missing.")
+
+        if not (0.0 <= float(args.bg_pve) <= 1.0):
+            raise ValueError("--bg-pve must be in [0, 1].")
+        if args.het is not None and not (0.0 <= float(args.het) <= 1.0):
+            raise ValueError("--het must be in [0, 1].")
+        if args.lmaf is not None and not (0.0 <= float(args.lmaf) <= 0.5):
+            raise ValueError("--lmaf must be in [0, 0.5].")
+        if not (0.0 <= float(args.causal_ldsc_quantile) <= 1.0):
+            raise ValueError("--causal-ldsc-quantile must be in [0, 1].")
+        if not (0.0 <= float(args.causal_maf_quantile) <= 1.0):
+            raise ValueError("--causal-maf-quantile must be in [0, 1].")
+        if int(args.causal_spacing_bp) < 0:
+            raise ValueError("--causal-spacing-bp must be >= 0.")
+        if ldms_summary is not None and gff3_path is None:
+            raise ValueError("LDMS causal sampling currently requires -gff/--gff3 unit sampling.")
+        if not np.isfinite(logic_delta) or float(logic_delta) < 0.0:
+            raise ValueError("--logic-delta must be finite and >= 0.")
+        if bool(args.pure_epistasis_only) and logic_mode is None:
+            raise ValueError("--pure-epistasis-only requires --logic-gate.")
+        if bool(args.pure_epistasis_only) and not bool(logic_has_multi_site_terms):
+            raise ValueError(
+                "--pure-epistasis-only requires at least one multi-site logic term "
+                "(that is, a positive --logic-gate weight for size >= 2)."
+            )
+        if int(causal_count) < len(bimranges):
+            raise ValueError(
+                f"--causal must be >= number of --bimrange constraints. "
+                f"Got causal={int(causal_count)} and bimranges={len(bimranges)}."
+            )
+        if gff3_path is not None and len(bimranges) > 0:
+            raise ValueError("--bimrange cannot be combined with -gff/--gff3 causal-unit sampling.")
+        if cs_pve is not None and not (0.0 <= float(cs_pve) <= 1.0):
+            raise ValueError("--cs-pve must be in [0, 1].")
+        if cs_pve is not None and float(args.bg_pve) + float(cs_pve) > 1.0:
+            raise ValueError(
+                f"--bg-pve + --cs-pve must be <= 1 under the final-variance PVE definition. "
+                f"Got bg_pve={float(args.bg_pve):.6g} and cs_pve={float(cs_pve):.6g}."
+            )
+
+        selected_causal_units: list[dict[str, Any]] = []
+        bimrange_groups: Optional[list[list[tuple[str, int, int]]]] = None
+        filtered_gene_catalog: list[tuple[str, tuple[str, int, int]]] = []
+        active_pos_index: dict[str, list[int]] | None = None
+        gene_sampling_weights: dict[str, float] | None = None
+        gene_interval_overrides: dict[str, list[tuple[str, int, int]]] | None = None
+        ldms_stats: dict[str, Any] | None = None
+        gff_logic_min_unit_sites = 1
+        selected_unit_sizes = (1, 2) if gff_spec is None else tuple(gff_spec.unit_sizes)
+
+        reporter.prep_stage("Inspecting genotype input")
         sample_ids, n_sites = inspect_genotype_file(
             gfile,
             snps_only=False,
@@ -2205,97 +2221,92 @@ def main(argv: Optional[list[str]] = None) -> int:
             missing_rate=float(args.geno),
             het=1.0 if args.het is None else float(args.het),
         )
-        task.complete("Inspecting genotype input ...Finished")
-    sample_ids = np.asarray(sample_ids, dtype=str)
-    detected_threads = int(detect_effective_threads())
+        sample_ids = np.asarray(sample_ids, dtype=str)
+        detected_threads = int(detect_effective_threads())
+        reporter.prep(f"Genotype: {len(sample_ids):,} samples, {int(n_sites):,} variants")
 
-    aligned_grm = None
-    _simulation_section(logger, "Background GRM")
-    if args.grm:
-        with CliStatus("Loading background GRM...", enabled=True) as task:
+        aligned_grm = None
+        if args.grm:
+            reporter.prep_stage("Loading background GRM")
             aligned_grm, resolved_grm_id = load_and_align_grm(
                 str(args.grm),
                 sample_ids.tolist(),
                 grm_id_path=None,
                 label="Background GRM",
             )
-            task.complete("Loading background GRM ...Finished")
-        logger.info(
-            "Using external GRM: %s",
-            format_path_for_display(str(args.grm)),
-        )
-        if resolved_grm_id is not None:
-            logger.info("  GRM ID: %s", format_path_for_display(str(resolved_grm_id)))
-        else:
-            logger.info("  Sample alignment: assumed to match genotype input.")
-    elif float(args.bg_pve) > 0.0:
-        aligned_grm, grm_cache_path, grm_input = _load_or_build_background_grm_auto(
-            gfile=str(gfile),
-            sample_ids=sample_ids,
-            n_sites=int(n_sites),
-            maf=float(args.maf),
-            geno=float(args.geno),
-            het=1.0 if args.het is None else float(args.het),
-            out_dir=str(cache_dir or args.out),
-            logger=logger,
-            prefer_plink_source=bool(args.bfile or args.pfile),
-            threads=int(detected_threads),
-        )
-        logger.info(
-            "Using cached cGRM: %s (source=%s, threads=%d).",
-            format_path_for_display(str(grm_cache_path or "[memory]")),
-            format_path_for_display(str(grm_input)),
-            int(detected_threads),
-        )
-
-    if gff3_path is not None:
-        _simulation_section(logger, "Causal Units")
-        variant_path = _plink_variant_metadata_path(str(gfile))
-        if not os.path.exists(variant_path):
-            logger.error(
-                "GFF-constrained simulation requires PLINK variant metadata; expected %s.",
-                variant_path,
+            logger.info(
+                "Using external GRM: %s",
+                format_path_for_display(str(args.grm)),
             )
-            raise SystemExit(1)
-        try:
-            gene_catalog = _load_gene_catalog_from_gff(str(gff3_path), int(gff_extension or 0))
-            with CliStatus("Preparing causal GFF unit candidates...", enabled=True) as task:
-                site_keep = _prepare_simulation_site_keep(
-                    bed_prefix=str(gfile),
-                    n_samples=int(sample_ids.shape[0]),
-                    maf_threshold=float(args.maf),
-                    max_missing_rate=float(args.geno),
-                    het_threshold=1.0 if args.het is None else float(args.het),
-                    threads=int(detected_threads),
+            if resolved_grm_id is not None:
+                logger.info("  GRM ID: %s", format_path_for_display(str(resolved_grm_id)))
+            else:
+                logger.info("  Sample alignment: assumed to match genotype input.")
+            reporter.prep(f"Background GRM: external ({format_path_for_display(str(args.grm))})")
+        elif float(args.bg_pve) > 0.0:
+            reporter.prep_stage("Loading or building background GRM")
+            aligned_grm, grm_cache_path, grm_input = _load_or_build_background_grm_auto(
+                gfile=str(gfile),
+                sample_ids=sample_ids,
+                n_sites=int(n_sites),
+                maf=float(args.maf),
+                geno=float(args.geno),
+                het=1.0 if args.het is None else float(args.het),
+                out_dir=str(cache_dir or args.out),
+                logger=logger,
+                prefer_plink_source=bool(args.bfile or args.pfile),
+                threads=int(detected_threads),
+            )
+            logger.info(
+                "Using cached cGRM: %s (source=%s, threads=%d).",
+                format_path_for_display(str(grm_cache_path or "[memory]")),
+                format_path_for_display(str(grm_input)),
+                int(detected_threads),
+            )
+            reporter.prep(f"Background GRM: cached ({format_path_for_display(str(grm_cache_path or '[memory]'))})")
+        else:
+            reporter.prep("Background GRM: disabled (bg_pve=0)")
+
+        if gff3_path is not None:
+            variant_path = _plink_variant_metadata_path(str(gfile))
+            if not os.path.exists(variant_path):
+                raise FileNotFoundError(
+                    f"GFF-constrained simulation requires PLINK variant metadata; expected {variant_path}."
                 )
-                active_pos_index = _build_active_bim_position_index(
+            reporter.prep_stage("Preparing causal GFF unit candidates")
+            gene_catalog = _load_gene_catalog_from_gff(str(gff3_path), int(gff_extension or 0))
+            site_keep = _prepare_simulation_site_keep(
+                bed_prefix=str(gfile),
+                n_samples=int(sample_ids.shape[0]),
+                maf_threshold=float(args.maf),
+                max_missing_rate=float(args.geno),
+                het_threshold=1.0 if args.het is None else float(args.het),
+                threads=int(detected_threads),
+            )
+            active_pos_index = _build_active_bim_position_index(
+                bed_prefix=str(gfile),
+                site_keep=site_keep,
+            )
+            if ldms_summary is not None:
+                (
+                    filtered_gene_catalog,
+                    gene_interval_overrides,
+                    ldms_stats,
+                ) = _build_ldms_gene_catalog(
+                    gene_catalog,
                     bed_prefix=str(gfile),
                     site_keep=site_keep,
+                    ldsc_path=str(ldms_summary.ldsc_path),
+                    freq_path=str(ldms_summary.freq_path),
+                    ldsc_quantile=float(ldms_summary.ldsc_quantile),
+                    maf_quantile=float(ldms_summary.maf_quantile),
+                    spacing_bp=int(ldms_summary.spacing_bp),
+                    seed=int(seed),
                 )
-                if ldms_summary is not None:
-                    (
-                        filtered_gene_catalog,
-                        gene_interval_overrides,
-                        ldms_stats,
-                    ) = _build_ldms_gene_catalog(
-                        gene_catalog,
-                        bed_prefix=str(gfile),
-                        site_keep=site_keep,
-                        ldsc_path=str(ldms_summary.ldsc_path),
-                        freq_path=str(ldms_summary.freq_path),
-                        ldsc_quantile=float(ldms_summary.ldsc_quantile),
-                        maf_quantile=float(ldms_summary.maf_quantile),
-                        spacing_bp=int(ldms_summary.spacing_bp),
-                        seed=int(seed),
-                    )
-                else:
-                    filtered_gene_catalog = _filter_gene_catalog_by_active_sites(
-                        gene_catalog,
-                        active_positions=active_pos_index,
-                    )
-                task.complete(
-                    "Preparing causal GFF unit candidates ...Finished "
-                    f"(genes={len(filtered_gene_catalog)}/{len(gene_catalog)})"
+            else:
+                filtered_gene_catalog = _filter_gene_catalog_by_active_sites(
+                    gene_catalog,
+                    active_positions=active_pos_index,
                 )
             gff_logic_min_unit_sites = _gff_logic_unit_min_active_sites(
                 logic_mode,
@@ -2343,374 +2354,356 @@ def main(argv: Optional[list[str]] = None) -> int:
                     else None
                 ),
             )
-        except ValueError as exc:
-            logger.error("%s", exc)
-            raise SystemExit(1) from exc
-        bimrange_groups = [list(unit["intervals"]) for unit in selected_causal_units]
-        logger.info(
-            "Selected %d causal GFF units from %s.",
-            len(selected_causal_units),
-            format_path_for_display(str(gff3_path)),
-        )
-        logger.info(
-            "  ext=%d, mode=%s",
-            int(gff_extension or 0),
-            str(gff_mode_label or "g1/g2"),
-        )
-        if ldms_stats is not None:
-            logger.info(
-                "  LDMS: active=%d, high-LD/high-MAF=%d, ldsc>=%.6g, maf>=%.6g, "
-                "sparse_genes=%d, pair_capable=%d.",
-                int(ldms_stats["active_sites"]),
-                int(ldms_stats["high_ld_maf_sites"]),
-                float(ldms_stats["ldsc_threshold"]),
-                float(ldms_stats["maf_threshold"]),
-                int(ldms_stats["sparse_genes"]),
-                int(ldms_stats["pair_capable_genes"]),
-            )
-    scan_passes = _estimate_simulation_scan_passes(
-        causal_count=int(causal_count),
-        cs_pve=cs_pve,
-        bimranges=bimranges,
-        logic_mode=logic_mode,
-        logic_size_weights=logic_size_weights,
-        logic_gate_count=logic_gate_count,
-    )
-    progress_total_hint = int(max(0, n_sites))
-    blocked_gff_unit_names: set[str] = set()
-    max_gff_logic_redraw_attempts = int(DEFAULT_GFF_LOGIC_REDRAW_ATTEMPTS)
-    redraw_attempt = 0
-    _simulation_section(logger, "Phenotype Simulation")
-    logger.info(
-        "Stage order: eligible variants -> GRM factorization -> %s -> finalize.",
-        "causal terms" if logic_mode is not None else "causal sites",
-    )
-    while True:
-        if len(selected_causal_units) > 0:
             bimrange_groups = [list(unit["intervals"]) for unit in selected_causal_units]
-        sim_pbar = ProgressAdapter(
-            total=max(1, progress_total_hint if progress_total_hint > 0 else scan_passes),
-            desc="Preparing phenotype simulation",
-            emit_done=False,
-            force_animate=True,
-        )
-        progress_state = {
-            "raw_stage": None,
-            "desc": "Preparing phenotype simulation",
-            "last_done": 0,
-            "stage_total": max(1, progress_total_hint if progress_total_hint > 0 else scan_passes),
-        }
+            logger.info(
+                "Selected %d causal GFF units from %s.",
+                len(selected_causal_units),
+                format_path_for_display(str(gff3_path)),
+            )
+            logger.info(
+                "  ext=%d, mode=%s",
+                int(gff_extension or 0),
+                str(gff_mode_label or "g1/g2"),
+            )
+            if ldms_stats is not None:
+                logger.info(
+                    "  LDMS: active=%d, high-LD/high-MAF=%d, ldsc>=%.6g, maf>=%.6g, "
+                    "sparse_genes=%d, pair_capable=%d.",
+                    int(ldms_stats["active_sites"]),
+                    int(ldms_stats["high_ld_maf_sites"]),
+                    float(ldms_stats["ldsc_threshold"]),
+                    float(ldms_stats["maf_threshold"]),
+                    int(ldms_stats["sparse_genes"]),
+                    int(ldms_stats["pair_capable_genes"]),
+                )
+            reporter.prep(f"Causal units: {len(selected_causal_units)} units from {len(filtered_gene_catalog):,} genes")
 
-        def _simulation_progress(stage: str, done: int, total: int) -> None:
-            desc, stage_done, stage_total, postfix = _simulation_stage_view(
-                stage,
-                int(done),
-                int(total),
-                progress_total_hint=int(progress_total_hint),
-                logic_mode=logic_mode,
-            )
-            stage_total_norm = max(1, int(stage_total))
-            if str(stage) != progress_state["raw_stage"]:
-                progress_state["raw_stage"] = str(stage)
-                progress_state["desc"] = str(desc)
-                progress_state["last_done"] = 0
-                progress_state["stage_total"] = stage_total_norm
-                sim_pbar.set_desc(str(desc))
-                sim_pbar.set_total(stage_total_norm)
-            elif int(progress_state["stage_total"]) != stage_total_norm:
-                progress_state["stage_total"] = stage_total_norm
-                sim_pbar.set_total(stage_total_norm)
-            delta = int(stage_done) - int(progress_state["last_done"])
-            if delta > 0:
-                sim_pbar.update(delta)
-                progress_state["last_done"] = int(stage_done)
-            sim_pbar.set_postfix(**postfix)
+        reporter.begin_tasks()
 
-        sim_start = time.monotonic()
-        try:
-            res = _run_rust_simulation(
-                gfile=gfile,
-                seed=seed,
-                maf=float(args.maf),
-                causal_maf_min=float(causal_maf_min),
-                missing_rate=float(args.geno),
-                het_threshold=None if args.het is None else float(args.het),
-                bg_pve=float(args.bg_pve),
-                residual_var=1.0,
-                causal=int(causal_count),
-                causal_effect_model=causal_effect_model,
-                cs_pve=cs_pve,
-                bimranges=bimranges,
-                bimrange_groups=bimrange_groups,
-                logic_mode=logic_mode,
-                logic_size_weights=logic_size_weights,
-                logic_gate_count=logic_gate_count,
-                logic_k_min=int(logic_k_min),
-                logic_k_max=int(logic_k_max),
-                logic_ld_min=float(logic_ld_min),
-                logic_ld_max=float(logic_ld_max),
-                logic_ld_range_explicit=bool(logic_ld_range_explicit),
-                logic_het_max=float(logic_het_max),
-                logic_af_min=float(logic_af_min),
-                logic_af_max=float(logic_af_max),
-                logic_delta=float(logic_delta),
-                logic_max_iter=int(logic_max_iter),
-                logic_effect_model=logic_effect_model,
-                background_dist="normal",
-                gamma_shape=1.0,
-                gamma_scale=1.0,
-                laplace_scale=1.0,
-                outprefix=outprefix,
-                trait_name=None,
-                write_effect_tables=True,
-                grm=aligned_grm,
-                snps_only=False,
-                progress_callback=_simulation_progress,
-                progress_total_hint=progress_total_hint,
-                progress_every=max(1, min(10_000, progress_total_hint // 200 if progress_total_hint > 0 else 10_000)),
-            )
-            sim_elapsed = max(0.0, time.monotonic() - sim_start)
-            break
-        except RuntimeError as exc:
-            failed_unit_idx = _extract_failed_gff_logic_unit_index(str(exc))
-            has_failed_gff_logic_unit = (
-                gff3_path is not None
-                and logic_mode is not None
-                and len(filtered_gene_catalog) > 0
-                and len(selected_causal_units) == int(causal_count)
-                and failed_unit_idx is not None
-                and 0 <= int(failed_unit_idx) < len(selected_causal_units)
-            )
-            can_redraw_gff_unit = (
-                has_failed_gff_logic_unit
-                and redraw_attempt < int(max_gff_logic_redraw_attempts)
-            )
-            if not can_redraw_gff_unit:
-                if has_failed_gff_logic_unit:
-                    raise RuntimeError(
-                        f"{exc} [GFF redraw budget exhausted: attempts={redraw_attempt}/{max_gff_logic_redraw_attempts}, "
-                        f"blocked_units={len(blocked_gff_unit_names)}]"
-                    ) from exc
-                raise
-            failed_unit = selected_causal_units[int(failed_unit_idx)]
-            blocked_gff_unit_names.add(str(failed_unit["unit_name"]))
-            redraw_attempt += 1
-            locked_genes = {
-                str(gene)
-                for unit_idx, unit in enumerate(selected_causal_units)
-                if int(unit_idx) != int(failed_unit_idx)
-                for gene in list(unit["genes"])
-            }
-            remaining_gene_count = sum(
-                1
-                for gene, _iv in filtered_gene_catalog
-                if str(gene) not in locked_genes
-            )
-            feasible_sizes = [
-                int(size) for size in selected_unit_sizes if int(size) <= int(remaining_gene_count)
+        progress_total_hint = int(max(0, n_sites))
+        blocked_gff_unit_names: set[str] = set()
+        max_gff_logic_redraw_attempts = int(DEFAULT_GFF_LOGIC_REDRAW_ATTEMPTS)
+        redraw_attempt = 0
+
+        with reporter.task("Simulate phenotype") as task:
+            t0 = time.monotonic()
+            task.begin_stage("Preparing simulation")
+            while True:
+                if len(selected_causal_units) > 0:
+                    bimrange_groups = [list(unit["intervals"]) for unit in selected_causal_units]
+
+                def _simulation_progress(stage: str, done: int, total: int) -> None:
+                    desc, stage_done, stage_total, _postfix = _simulation_stage_view(
+                        stage,
+                        int(done),
+                        int(total),
+                        progress_total_hint=int(progress_total_hint),
+                        logic_mode=logic_mode,
+                    )
+                    stage_total_norm = max(1, int(stage_total))
+                    done_norm = max(0, min(int(stage_done), stage_total_norm))
+                    task.progress(done_norm, stage_total_norm, stage=str(desc), kind="determinate")
+
+                try:
+                    res = _run_rust_simulation(
+                        gfile=gfile,
+                        seed=seed,
+                        maf=float(args.maf),
+                        causal_maf_min=float(causal_maf_min),
+                        missing_rate=float(args.geno),
+                        het_threshold=None if args.het is None else float(args.het),
+                        bg_pve=float(args.bg_pve),
+                        residual_var=1.0,
+                        causal=int(causal_count),
+                        causal_effect_model=causal_effect_model,
+                        cs_pve=cs_pve,
+                        bimranges=bimranges,
+                        bimrange_groups=bimrange_groups,
+                        logic_mode=logic_mode,
+                        logic_size_weights=logic_size_weights,
+                        logic_gate_count=logic_gate_count,
+                        logic_k_min=int(logic_k_min),
+                        logic_k_max=int(logic_k_max),
+                        logic_ld_min=float(logic_ld_min),
+                        logic_ld_max=float(logic_ld_max),
+                        logic_ld_range_explicit=bool(logic_ld_range_explicit),
+                        logic_het_max=float(logic_het_max),
+                        logic_af_min=float(logic_af_min),
+                        logic_af_max=float(logic_af_max),
+                        logic_delta=float(logic_delta),
+                        logic_max_iter=int(logic_max_iter),
+                        logic_effect_model=logic_effect_model,
+                        background_dist="normal",
+                        gamma_shape=1.0,
+                        gamma_scale=1.0,
+                        laplace_scale=1.0,
+                        outprefix=outprefix,
+                        trait_name=None,
+                        write_effect_tables=True,
+                        grm=aligned_grm,
+                        snps_only=False,
+                        progress_callback=_simulation_progress,
+                        progress_total_hint=progress_total_hint,
+                        progress_every=max(1, min(10_000, progress_total_hint // 200 if progress_total_hint > 0 else 10_000)),
+                    )
+                    break
+                except RuntimeError as exc:
+                    failed_unit_idx = _extract_failed_gff_logic_unit_index(str(exc))
+                    has_failed_gff_logic_unit = (
+                        gff3_path is not None
+                        and logic_mode is not None
+                        and len(filtered_gene_catalog) > 0
+                        and len(selected_causal_units) == int(causal_count)
+                        and failed_unit_idx is not None
+                        and 0 <= int(failed_unit_idx) < len(selected_causal_units)
+                    )
+                    can_redraw_gff_unit = (
+                        has_failed_gff_logic_unit
+                        and redraw_attempt < int(max_gff_logic_redraw_attempts)
+                    )
+                    if not can_redraw_gff_unit:
+                        if has_failed_gff_logic_unit:
+                            raise RuntimeError(
+                                f"{exc} [GFF redraw budget exhausted: attempts={redraw_attempt}/{max_gff_logic_redraw_attempts}, "
+                                f"blocked_units={len(blocked_gff_unit_names)}]"
+                            ) from exc
+                        raise
+                    failed_unit = selected_causal_units[int(failed_unit_idx)]
+                    blocked_gff_unit_names.add(str(failed_unit["unit_name"]))
+                    redraw_attempt += 1
+                    locked_genes = {
+                        str(gene)
+                        for unit_idx, unit in enumerate(selected_causal_units)
+                        if int(unit_idx) != int(failed_unit_idx)
+                        for gene in list(unit["genes"])
+                    }
+                    remaining_gene_count = sum(
+                        1
+                        for gene, _iv in filtered_gene_catalog
+                        if str(gene) not in locked_genes
+                    )
+                    feasible_sizes = [
+                        int(size) for size in selected_unit_sizes if int(size) <= int(remaining_gene_count)
+                    ]
+                    replacement_rng = np.random.default_rng(
+                        (int(seed) + int(redraw_attempt) * 1009) ^ 0x5EED_91A7
+                    )
+                    replacement = _draw_single_causal_gene_unit(
+                        gene_catalog=filtered_gene_catalog,
+                        rng=replacement_rng,
+                        used_genes=locked_genes,
+                        feasible_sizes=feasible_sizes,
+                        active_positions=active_pos_index,
+                        min_unit_active_sites=int(gff_logic_min_unit_sites),
+                        blocked_unit_names=blocked_gff_unit_names,
+                        inner_budget=max(128, len(filtered_gene_catalog) * 4),
+                        gene_sampling_weights=gene_sampling_weights,
+                        gene_interval_overrides=(
+                            gene_interval_overrides
+                            if int(gff_logic_min_unit_sites) > 1
+                            else None
+                        ),
+                    )
+                    if replacement is None:
+                        raise RuntimeError(
+                            "unable to replace failed causal GFF unit under the current QC "
+                            f"constraints: failed_unit={failed_unit['unit_name']}, blocked_units={len(blocked_gff_unit_names)}, "
+                            f"min_unit_active_sites={int(gff_logic_min_unit_sites)}"
+                        ) from exc
+                    replacement["unit_index"] = int(failed_unit_idx) + 1
+                    selected_causal_units[int(failed_unit_idx)] = replacement
+                    continue
+
+            fixed_rows = [
+                (
+                    int(term_id),
+                    str(term_kind),
+                    str(logic),
+                    str(site_text),
+                    str(label),
+                    float(effect),
+                )
+                for term_id, term_kind, logic, site_text, label, effect in list(res.get("fixed_rows", []))
             ]
-            replacement_rng = np.random.default_rng(
-                (int(seed) + int(redraw_attempt) * 1009) ^ 0x5EED_91A7
+            _write_fixed_effects_table(
+                outprefix=outprefix,
+                fixed_rows=fixed_rows,
+                units=(selected_causal_units if len(selected_causal_units) > 0 else None),
             )
-            replacement = _draw_single_causal_gene_unit(
-                gene_catalog=filtered_gene_catalog,
-                rng=replacement_rng,
-                used_genes=locked_genes,
-                feasible_sizes=feasible_sizes,
-                active_positions=active_pos_index,
-                min_unit_active_sites=int(gff_logic_min_unit_sites),
-                blocked_unit_names=blocked_gff_unit_names,
-                inner_budget=max(128, len(filtered_gene_catalog) * 4),
-                gene_sampling_weights=gene_sampling_weights,
-                gene_interval_overrides=(
-                    gene_interval_overrides
-                    if int(gff_logic_min_unit_sites) > 1
-                    else None
-                ),
-            )
-            if replacement is None:
-                raise RuntimeError(
-                    "unable to replace failed causal GFF unit under the current QC "
-                    f"constraints: failed_unit={failed_unit['unit_name']}, blocked_units={len(blocked_gff_unit_names)}, "
-                    f"min_unit_active_sites={int(gff_logic_min_unit_sites)}"
-                ) from exc
-            replacement["unit_index"] = int(failed_unit_idx) + 1
-            selected_causal_units[int(failed_unit_idx)] = replacement
-            continue
-        finally:
-            sim_pbar.finish()
-            sim_pbar.close()
+            truth_path = f"{outprefix}.causal.unit_truth.tsv"
+            _remove_optional_file(truth_path)
+            units_path = None
+            if len(selected_causal_units) > 0:
+                units_path = _write_causal_units_txt(
+                    outprefix=outprefix,
+                    units=selected_causal_units,
+                )
+                truth_path = _write_causal_unit_truth_table(
+                    outprefix=outprefix,
+                    units=selected_causal_units,
+                )
+            if len(sample_ids) != int(np.asarray(res["phenotype"]).reshape(-1).shape[0]):
+                reporter.warn("Sample count from inspection differs from Rust phenotype length.")
 
-    log_success(logger, f"Simulation ...Finished [{format_elapsed(sim_elapsed)}]")
-    if redraw_attempt > 0:
-        logger.info(
-            "Causal-unit redraws: retried %d times; skipped %d incompatible GFF unit signatures.",
-            int(redraw_attempt),
-            len(blocked_gff_unit_names),
-        )
-    random_effects_tsv = f"{outprefix}.random.effects.tsv"
-    random_effects_pdf = f"{outprefix}.random.effects.pdf"
-    try:
-        _simulation_section(logger, "Visualization")
-        vis_source = str(res.get("background_source", "none"))
-        vis_label = (
-            "GRM breeding values"
-            if vis_source.strip().lower() == "grm"
-            else _background_effect_label(vis_source)
-        )
-        vis_total = 5
-        vis_pbar = ProgressAdapter(
-            total=vis_total,
-            desc=f"Visualizing {vis_label}",
-            show_remaining=False,
-            force_animate=True,
-        )
-        vis_phase_labels = {
-            "load-table": "loading effects",
-            "init-plotting": "initializing matplotlib",
-            "fit-normal-curve": "fitting normal curve",
-            "fit-kde-curve": "estimating density curve",
-            "render-figure": "rendering figure",
-            "write-pdf": "writing pdf",
-        }
+            diag_fields: list[tuple[str, Any]] = [
+                ("Targets", f"bg_pve={res.get('bg_pve')}, causal_pve={res.get('causal_pve')}, residual={res.get('ve')}"),
+            ]
+            if redraw_attempt > 0:
+                diag_fields.append(
+                    ("Causal-unit redraws", f"retried {int(redraw_attempt)} times; skipped {len(blocked_gff_unit_names)} incompatible GFF unit signatures")
+                )
+            causal_ld_r2 = [
+                float(value)
+                for value in list(res.get("causal_ld_r2", []))
+                if np.isfinite(float(value))
+            ]
+            if causal_ld_r2:
+                diag_fields.append(
+                    ("Causal term max pairwise LD r2", ", ".join(f"{value:.6g}" for value in causal_ld_r2))
+                )
+            background_factorization = str(res.get("background_factorization", "none")).strip().lower()
+            if background_factorization not in {"", "none"}:
+                diag_fields.append(("GRM factorization", background_factorization))
+            realized_summary = res.get("realized_summary")
+            if isinstance(realized_summary, dict):
+                diag_fields.extend(
+                    [
+                        ("Phenotype", f"mean(y)={float(realized_summary.get('mean_y', 0.0)):.6g}, var(y)={float(realized_summary.get('var_y', 0.0)):.6g}"),
+                        ("Components (mean)", f"c={float(realized_summary.get('mean_causal', 0.0)):.6g}, u={float(realized_summary.get('mean_background', 0.0)):.6g}, e={float(realized_summary.get('mean_residual', 0.0)):.6g}"),
+                        ("Components (var)", f"c={float(realized_summary.get('var_causal', 0.0)):.6g}, u={float(realized_summary.get('var_background', 0.0)):.6g}, e={float(realized_summary.get('var_residual', 0.0)):.6g}"),
+                        (
+                            "Components (share)",
+                            (
+                                f"cs={float(realized_summary.get('pve_causal', 0.0)):.6g}, "
+                                f"bg={float(realized_summary.get('pve_background', 0.0)):.6g}, "
+                                f"res={float(realized_summary.get('pve_residual', 0.0)):.6g}, "
+                                f"sum={float(realized_summary.get('pve_causal', 0.0)) + float(realized_summary.get('pve_background', 0.0)) + float(realized_summary.get('pve_residual', 0.0)):.6g}"
+                            ),
+                        ),
+                    ]
+                )
+            task.diagnostic_section("Simulation Summary", diag_fields)
 
-        def _visualization_progress(phase: str, done: int, total: int) -> None:
-            total_now = max(1, int(total))
-            done_now = max(0, min(int(done), total_now))
-            vis_pbar.update(done_now - getattr(_visualization_progress, "last_done", 0))
-            _visualization_progress.last_done = done_now
-            vis_pbar.set_postfix(
-                stage=vis_phase_labels.get(str(phase), str(phase)),
-                step=f"{done_now}/{total_now}",
+            for p in (
+                f"{outprefix}.pheno",
+                f"{outprefix}.pheno.txt",
+                f"{outprefix}.pheno.NA.txt",
+                f"{outprefix}.fixed.effects.tsv",
+                f"{outprefix}.random.effects.tsv",
+            ):
+                if os.path.exists(p):
+                    task.artifact(p, kind="phenotype")
+            if units_path is not None and os.path.exists(str(units_path)):
+                task.artifact(str(units_path), kind="causal")
+            if os.path.exists(truth_path):
+                task.artifact(truth_path, kind="causal")
+
+            rss = _sample_rss_bytes()
+            elapsed = max(time.monotonic() - t0, 0.0)
+            task.result(
+                status="SUCCESS",
+                task="Simulate phenotype",
+                samples=int(len(sample_ids)),
+                snps=int(n_sites),
+                time_s=elapsed,
+                rss_bytes=rss,
             )
 
-        _visualization_progress.last_done = 0  # type: ignore[attr-defined]
-        vis_pbar.set_postfix(stage="queued", step=f"0/{vis_total}")
-        vis_success = False
-        try:
-            _plot_random_effect_distribution(
-                effects_tsv=random_effects_tsv,
-                out_pdf=random_effects_pdf,
-                trait_name=str(res.get("trait_name", "PHENO")),
-                background_dist="normal",
-                background_source=str(res.get("background_source", "none")),
-                progress_callback=_visualization_progress,
-            )
-            vis_success = True
-        finally:
-            if vis_success:
-                vis_pbar.finish()
-            vis_pbar.close()
+        random_effects_tsv = f"{outprefix}.random.effects.tsv"
+        random_effects_pdf = f"{outprefix}.random.effects.pdf"
+        with reporter.task("Plot random effects") as task:
+            t0 = time.monotonic()
+            vis_phase_labels = {
+                "load-table": "Loading effects",
+                "init-plotting": "Initializing plot",
+                "fit-normal-curve": "Fitting normal curve",
+                "fit-kde-curve": "Estimating density",
+                "render-figure": "Rendering figure",
+                "write-pdf": "Writing PDF",
+            }
+
+            def _visualization_progress(phase: str, done: int, total: int) -> None:
+                total_now = max(1, int(total))
+                done_now = max(0, min(int(done), total_now))
+                task.progress(
+                    done_now,
+                    total_now,
+                    stage=vis_phase_labels.get(str(phase), str(phase)),
+                    kind="determinate",
+                )
+
+            try:
+                _plot_random_effect_distribution(
+                    effects_tsv=random_effects_tsv,
+                    out_pdf=random_effects_pdf,
+                    trait_name=str(res.get("trait_name", "PHENO")),
+                    background_dist="normal",
+                    background_source=str(res.get("background_source", "none")),
+                    progress_callback=_visualization_progress,
+                )
+                rss = _sample_rss_bytes()
+                elapsed = max(time.monotonic() - t0, 0.0)
+                if os.path.exists(random_effects_pdf):
+                    task.artifact(random_effects_pdf, kind="plot")
+                    task.result(
+                        status="SUCCESS",
+                        task="Plot random effects",
+                        samples=int(len(sample_ids)),
+                        snps=None,
+                        time_s=elapsed,
+                        rss_bytes=rss,
+                    )
+                else:
+                    reporter.warn("Random effect distribution PDF was not generated.")
+                    task.result(
+                        status="SKIPPED",
+                        task="Plot random effects",
+                        samples=int(len(sample_ids)),
+                        snps=None,
+                        time_s=elapsed,
+                        rss_bytes=rss,
+                    )
+            except Exception as exc:
+                rss = _sample_rss_bytes()
+                elapsed = max(time.monotonic() - t0, 0.0)
+                reporter.warn(f"Random effect distribution PDF was skipped: {exc}")
+                task.result(
+                    status="SKIPPED",
+                    task="Plot random effects",
+                    samples=int(len(sample_ids)),
+                    snps=None,
+                    time_s=elapsed,
+                    rss_bytes=rss,
+                )
+    except KeyboardInterrupt:
+        run_status = "CANCELLED"
+        run_error = "Interrupted by user (Ctrl+C)."
+        exit_code = 130
     except Exception as exc:
-        logger.warning("Random effect distribution PDF was skipped: %s", exc)
+        run_status = "FAILED"
+        run_error = str(exc)
+        exit_code = 1
+    finally:
+        reporter.finish(
+            status=run_status,
+            error=run_error,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+        )
 
-    realized_summary = res.get("realized_summary")
-    _simulation_section(logger, "Summary")
-    logger.info(
-        "Targets: bg_pve=%s, causal_pve=%s, residual=%s.",
-        res.get("bg_pve"),
-        res.get("causal_pve"),
-        res.get("ve"),
-    )
-    causal_ld_r2 = [
-        float(value)
-        for value in list(res.get("causal_ld_r2", []))
-        if np.isfinite(float(value))
-    ]
-    if causal_ld_r2:
-        logger.info(
-            "Causal term max pairwise LD r²: %s.",
-            ", ".join(f"{value:.6g}" for value in causal_ld_r2),
-        )
-    background_factorization = str(res.get("background_factorization", "none")).strip().lower()
-    if background_factorization not in {"", "none"}:
-        logger.info("GRM factorization: %s.", background_factorization)
-    if isinstance(realized_summary, dict):
-        logger.info(
-            "Phenotype: mean(y)=%.6g, var(y)=%.6g.",
-            float(realized_summary.get("mean_y", 0.0)),
-            float(realized_summary.get("var_y", 0.0)),
-        )
-        logger.info(
-            "Components (mean): c=%.6g, u=%.6g, e=%.6g.",
-            float(realized_summary.get("mean_causal", 0.0)),
-            float(realized_summary.get("mean_background", 0.0)),
-            float(realized_summary.get("mean_residual", 0.0)),
-        )
-        logger.info(
-            "Components (var):  c=%.6g, u=%.6g, e=%.6g.",
-            float(realized_summary.get("var_causal", 0.0)),
-            float(realized_summary.get("var_background", 0.0)),
-            float(realized_summary.get("var_residual", 0.0)),
-        )
-        logger.info(
-            "Components (share): cs=%.6g, bg=%.6g, res=%.6g, sum=%.6g.",
-            float(realized_summary.get("pve_causal", 0.0)),
-            float(realized_summary.get("pve_background", 0.0)),
-            float(realized_summary.get("pve_residual", 0.0)),
-            float(realized_summary.get("pve_causal", 0.0))
-            + float(realized_summary.get("pve_background", 0.0))
-            + float(realized_summary.get("pve_residual", 0.0)),
-        )
-    fixed_rows = [
-        (
-            int(term_id),
-            str(term_kind),
-            str(logic),
-            str(site_text),
-            str(label),
-            float(effect),
-        )
-        for term_id, term_kind, logic, site_text, label, effect in list(res.get("fixed_rows", []))
-    ]
-    _write_fixed_effects_table(
-        outprefix=outprefix,
-        fixed_rows=fixed_rows,
-        units=(selected_causal_units if len(selected_causal_units) > 0 else None),
-    )
-    truth_path = f"{outprefix}.causal.unit_truth.tsv"
-    _remove_optional_file(truth_path)
-    if len(selected_causal_units) > 0:
-        units_path = _write_causal_units_txt(
-            outprefix=outprefix,
-            units=selected_causal_units,
-        )
-        truth_path = _write_causal_unit_truth_table(
-            outprefix=outprefix,
-            units=selected_causal_units,
-        )
-        logger.info(
-            "Causal units: %s",
-            format_path_for_display(str(units_path)),
-        )
-        logger.info(
-            "Causal unit truth: %s",
-            format_path_for_display(str(truth_path)),
-        )
-    if len(sample_ids) != int(np.asarray(res["phenotype"]).reshape(-1).shape[0]):
-        logger.warning("Sample count from inspection differs from Rust phenotype length.")
-
-    _simulation_section(logger, "Outputs")
-    logger.info(f"  {format_path_for_display(f'{outprefix}.pheno')}")
-    logger.info(f"  {format_path_for_display(f'{outprefix}.pheno.txt')}")
-    logger.info(f"  {format_path_for_display(f'{outprefix}.pheno.NA.txt')}")
-    logger.info(f"  {format_path_for_display(f'{outprefix}.fixed.effects.tsv')}")
-    logger.info(f"  {format_path_for_display(f'{outprefix}.random.effects.tsv')}")
-    if os.path.exists(random_effects_pdf):
-        logger.info(f"  {format_path_for_display(random_effects_pdf)}")
-    total_elapsed = max(0.0, time.time() - t_start)
-    lt = time.localtime()
-    endinfo = (
-        f"\nFinished. Total wall time: {total_elapsed:.2f} seconds\n"
-        f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-        f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
-    )
-    log_success(logger, endinfo)
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
-    from janusx.script._common.interrupt import install_interrupt_handlers
+    from janusx.script._common.interrupt import force_exit, install_interrupt_handlers
 
     install_interrupt_handlers()
-    raise SystemExit(main())
+    try:
+        rc = main()
+    except BrokenPipeError:
+        raise SystemExit(1)
+    except KeyboardInterrupt:
+        force_exit(130, "Interrupted by user (Ctrl+C).")
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+    raise SystemExit(rc)

@@ -2,12 +2,29 @@ import argparse
 import math
 import os
 import sys
+import time
 from dataclasses import dataclass
-from typing import Dict, Iterable, Iterator, List, Optional
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence
 
 import numpy as np
 
-from janusx.gfreader import SiteInfo, save_genotype_streaming
+from ._common.config_render import emit_cli_config_and_log
+from ._common.log import setup_logging
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
+)
+from janusx.gfreader import SiteInfo
+from janusx.gfreader.gfreader import (
+    HmpStreamWriter,
+    PgenStreamWriter,
+    PlinkStreamWriter,
+    VcfStreamWriter,
+    _infer_format_from_out,
+    _to_i8_snp_major,
+)
 try:
     from janusx import janusx as _jxrs
 except Exception:
@@ -1089,26 +1106,82 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Force diploid 0/1/2 genotypes (overrides presets like 'maize').",
     )
+    parser.add_argument(
+        "--progress",
+        choices=["auto", "live", "plain", "off"],
+        default="auto",
+        help="Progress rendering mode: auto, live, plain, or off (default: %(default)s).",
+    )
     return parser
 
 
-def main(argv: Optional[list[str]] = None) -> None:
-    import time
+def _save_genotype_streaming_reported(
+    out: str,
+    sample_ids: Sequence[str],
+    chunks,
+    *,
+    fmt: str = "auto",
+    flush_every_chunks: int = 20,
+    total_snps: Optional[int] = None,
+    task=None,
+    stage: str = "Simulating",
+) -> int:
+    if fmt not in ("auto", "vcf", "hmp", "plink", "pgen"):
+        raise ValueError("fmt must be one of: auto, vcf, hmp, plink, pgen")
+    sids = [str(s) for s in sample_ids]
+    if not sids:
+        raise ValueError("sample_ids is empty")
+    eff_fmt = _infer_format_from_out(out) if fmt == "auto" else fmt
+    if eff_fmt == "plink":
+        writer = PlinkStreamWriter(str(out), sids, None)
+    elif eff_fmt == "pgen":
+        writer = PgenStreamWriter(str(out), sids)
+    elif eff_fmt == "hmp":
+        writer = HmpStreamWriter(str(out), sids)
+    else:
+        writer = VcfStreamWriter(str(out), sids)
+
+    written = 0
+    chunk_idx = 0
+    if task is not None:
+        if total_snps is not None and int(total_snps) > 0:
+            task.progress(0, int(total_snps), stage=stage, kind="determinate")
+        else:
+            task.begin_stage(stage)
+    try:
+        for geno_chunk, sites in chunks:
+            gi8 = _to_i8_snp_major(geno_chunk)
+            sites_list = list(sites)
+            writer.write_chunk(gi8, sites_list)
+            written += len(sites_list)
+            if task is not None and total_snps is not None and int(total_snps) > 0:
+                task.progress(
+                    min(written, int(total_snps)),
+                    int(total_snps),
+                    stage=stage,
+                    kind="determinate",
+                )
+            chunk_idx += 1
+            if flush_every_chunks > 0 and (chunk_idx % flush_every_chunks == 0):
+                writer.flush()
+    finally:
+        writer.close()
+    return written
+
+
+def main(argv: Optional[list[str]] = None) -> int:
     t_wall_start = time.monotonic()
     args = build_parser().parse_args(argv)
     cfg = _resolve_params(args)
 
+    outprefix = str(args.outprefix)
+    outdir = os.path.dirname(outprefix) or "."
+    os.makedirs(outdir, exist_ok=True, mode=0o777)
+    log_path = f"{outprefix}.sim.log"
+    logger = setup_logging(log_path)
+
     nsnp = int(1e3 * int(args.nsnp_k))
     nidv = int(args.n_individuals)
-    if nsnp <= 0 or nidv <= 0:
-        raise ValueError("nsnp_k and n_individuals must be positive integers.")
-
-    outprefix = str(args.outprefix)
-    outdir = os.path.dirname(outprefix)
-    if outdir:
-        os.makedirs(outdir, exist_ok=True, mode=0o777)
-
-    chunk_size = int(args.chunk_size) if (args.chunk_size is not None and int(args.chunk_size) > 0) else _auto_chunk_size(nidv)
     maf_low = float(cfg["maf_low"])
     maf_high = float(cfg["maf_high"])
     maf_dist = str(cfg["maf_dist"])
@@ -1121,141 +1194,279 @@ def main(argv: Optional[list[str]] = None) -> None:
     homo = bool(cfg["homo"])
     fmt = str(cfg["fmt"])
 
-    if not (0.0 < maf_low < maf_high <= 0.5):
-        raise ValueError(f"MAF bounds must satisfy 0 < maf_low < maf_high <= 0.5 (got {maf_low}, {maf_high}).")
-    if ld_decay < 0.0:
-        raise ValueError("ld_decay must be >= 0.")
-    if n_chrom < 1 or bp_step < 1:
-        raise ValueError("n_chrom and bp_step must be >= 1.")
-    if not (1 <= n_subpop <= 1024):
-        raise ValueError("n_subpop must be in [1, 1024].")
-    if not (0.0 <= fst < 0.99):
-        raise ValueError("fst must be in [0, 0.99).")
-    if not (0.0 <= missing_rate < 0.95):
-        raise ValueError("missing_rate must be in [0, 0.95).")
-
-    layout = _build_family_layout(
-        n_individuals=nidv,
-        structure=args.structure,
-        family_frac=float(AUTO_FAMILY_FRAC),
-        family_size=int(AUTO_FAMILY_SIZE),
+    emit_cli_config_and_log(
+        logger,
+        module_name="sim",
+        config_title="SIM CONFIG",
+        args=args,
+        sections=[
+            (
+                "Simulation",
+                [
+                    ("Preset", cfg["preset"]),
+                    ("Format", fmt),
+                    ("SNPs", nsnp),
+                    ("Individuals", nidv),
+                    ("MAF", f"{maf_dist}[{maf_low:g},{maf_high:g}]"),
+                    ("LD decay", ld_decay),
+                    ("Chromosomes", f"{n_chrom} (step={bp_step}bp)"),
+                    ("Subpopulations", f"{n_subpop} (Fst={fst:g})"),
+                    ("Missing rate", f"{missing_rate:.1%}"),
+                    ("Genotype mode", "homo_0_2" if homo else "hwe_0_1_2"),
+                    ("Structure", args.structure),
+                    ("PVE / VE", f"{args.pve} / {args.ve}"),
+                    ("Trait name", args.trait_name),
+                    ("NA rate", args.na_rate),
+                    ("Seed", args.seed),
+                ],
+            ),
+        ],
+        output_prefix=outprefix,
+        default_prog="jx sim",
+        line_max_chars=60,
     )
 
-    sample_ids = np.arange(1, 1 + nidv).astype(str)
-    realized_family_frac = 0.0 if nidv == 0 else layout.n_family_samples / float(nidv)
-    auto_structure_note = ""
-    if layout.structure == "mixed":
-        auto_structure_note = f", auto_family_frac={AUTO_FAMILY_FRAC:.0%}, auto_family_size={AUTO_FAMILY_SIZE}"
-    elif layout.structure == "family":
-        auto_structure_note = f", auto_family_size={AUTO_FAMILY_SIZE}"
-
-    print(
-        f"Generating data [preset={cfg['preset']}, fmt={fmt}] with "
-        f"{nsnp:.1e} SNPs, {nidv} individuals, chunk={chunk_size}, "
-        f"maf={maf_dist}[{maf_low:g},{maf_high:g}], ld_decay={ld_decay:g}, "
-        f"chr={n_chrom}(step={bp_step}bp), subpop={n_subpop}(Fst={fst:g}), "
-        f"missing={missing_rate:.1%}, genotype_mode={'homo_0_2' if homo else 'hwe_0_1_2'}, "
-        f"structure={layout.structure}, families={layout.n_families} "
-        f"({realized_family_frac:.1%}), unrelated={layout.n_unrelated}"
-        f"{auto_structure_note}..."
+    columns = [
+        Column("task", "Task", align="left", min_width=14, max_width=24),
+        Column("samples", "Samples", align="right", fmt="int", min_width=8, optional=True),
+        Column("snps", "SNPs", align="right", fmt="int", min_width=8, optional=True),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=7, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+    reporter = RunReporter(
+        module="sim",
+        logger=logger,
+        columns=columns,
+        total_tasks=2,
+        output_dir=outdir,
+        output_prefix=outprefix,
+        log_path=log_path,
+        task_unit="step",
+        suppress_legacy_file_info=True,
+        run_start_ts=t_wall_start,
+        progress_mode=getattr(args, "progress", None),
     )
 
-    expected_var_g = _expected_genotype_variance(
-        maf_dist=maf_dist,
-        maf_low=maf_low,
-        maf_high=maf_high,
-        homo=homo,
-        missing_rate=missing_rate,
-    )
-    y, trait_rng, trait_beta_sd = _init_trait_state(
-        nsnp=nsnp,
-        nidv=nidv,
-        pve=float(args.pve),
-        ve=float(args.ve),
-        seed=int(args.seed),
-        expected_var_g=expected_var_g,
-    )
-    sim_engine = _make_sim_engine(
-        nsnp=nsnp,
-        nidv=nidv,
-        chunk_size=chunk_size,
-        maf_low=maf_low,
-        maf_high=maf_high,
-        seed=int(args.seed),
-        layout=layout,
-        homo=homo,
-        beta_sd=trait_beta_sd,
-        maf_dist=maf_dist,
-        ld_decay=ld_decay,
-        n_chrom=n_chrom,
-        bp_step=bp_step,
-        n_subpop=n_subpop,
-        fst=fst,
-        missing_rate=missing_rate,
-    )
+    peak_rss_bytes: Optional[int] = None
 
-    if sim_engine is not None:
-        def _iter_chunks_with_trait() -> Iterator[tuple[np.ndarray, list[SiteInfo]]]:
-            while True:
-                out = sim_engine.next_chunk(y)
-                if out is None:
-                    break
-                g, sites = out
-                yield np.asarray(g, dtype=np.int8), sites
-    else:
-        trait_state, _trait_beta_sd_rust = _make_trait_accumulator(
+    def _sample_rss_bytes() -> Optional[int]:
+        nonlocal peak_rss_bytes
+        cur, _peak = get_process_rss_bytes()
+        if cur is not None:
+            peak_rss_bytes = cur if peak_rss_bytes is None else max(peak_rss_bytes, cur)
+        return cur
+
+    run_status = "SUCCESS"
+    run_error: Optional[str] = None
+    exit_code = 0
+
+    try:
+        reporter.prep_stage("Validating simulation parameters")
+        if nsnp <= 0 or nidv <= 0:
+            raise ValueError("nsnp_k and n_individuals must be positive integers.")
+        if not (0.0 < maf_low < maf_high <= 0.5):
+            raise ValueError(f"MAF bounds must satisfy 0 < maf_low < maf_high <= 0.5 (got {maf_low}, {maf_high}).")
+        if ld_decay < 0.0:
+            raise ValueError("ld_decay must be >= 0.")
+        if n_chrom < 1 or bp_step < 1:
+            raise ValueError("n_chrom and bp_step must be >= 1.")
+        if not (1 <= n_subpop <= 1024):
+            raise ValueError("n_subpop must be in [1, 1024].")
+        if not (0.0 <= fst < 0.99):
+            raise ValueError("fst must be in [0, 0.99).")
+        if not (0.0 <= missing_rate < 0.95):
+            raise ValueError("missing_rate must be in [0, 0.95).")
+
+        chunk_size = (
+            int(args.chunk_size)
+            if (args.chunk_size is not None and int(args.chunk_size) > 0)
+            else _auto_chunk_size(nidv)
+        )
+        layout = _build_family_layout(
+            n_individuals=nidv,
+            structure=args.structure,
+            family_frac=float(AUTO_FAMILY_FRAC),
+            family_size=int(AUTO_FAMILY_SIZE),
+        )
+        sample_ids = np.arange(1, 1 + nidv).astype(str)
+        realized_family_frac = 0.0 if nidv == 0 else layout.n_family_samples / float(nidv)
+
+        reporter.prep(f"Preset: {cfg['preset']} (fmt={fmt})")
+        reporter.prep(f"Dimensions: {nsnp:,} SNPs x {nidv:,} samples (chunk={chunk_size:,})")
+        reporter.prep(
+            f"Structure: {layout.structure} (families={layout.n_families:,} [{realized_family_frac:.1%}], unrelated={layout.n_unrelated:,})"
+        )
+        reporter.begin_tasks()
+
+        expected_var_g = _expected_genotype_variance(
+            maf_dist=maf_dist,
+            maf_low=maf_low,
+            maf_high=maf_high,
+            homo=homo,
+            missing_rate=missing_rate,
+        )
+        y, trait_rng, trait_beta_sd = _init_trait_state(
             nsnp=nsnp,
+            nidv=nidv,
             pve=float(args.pve),
             ve=float(args.ve),
             seed=int(args.seed),
             expected_var_g=expected_var_g,
         )
+        sim_engine = _make_sim_engine(
+            nsnp=nsnp,
+            nidv=nidv,
+            chunk_size=chunk_size,
+            maf_low=maf_low,
+            maf_high=maf_high,
+            seed=int(args.seed),
+            layout=layout,
+            homo=homo,
+            beta_sd=trait_beta_sd,
+            maf_dist=maf_dist,
+            ld_decay=ld_decay,
+            n_chrom=n_chrom,
+            bp_step=bp_step,
+            n_subpop=n_subpop,
+            fst=fst,
+            missing_rate=missing_rate,
+        )
 
-        def _iter_chunks_with_trait() -> Iterator[tuple[np.ndarray, list[SiteInfo]]]:
-            chunks = simulate_chunks(
-                nsnp,
-                nidv,
-                chunk_size=chunk_size,
-                maf_low=maf_low,
-                maf_high=maf_high,
+        if sim_engine is not None:
+            def _iter_chunks_with_trait() -> Iterator[tuple[np.ndarray, list[SiteInfo]]]:
+                while True:
+                    out = sim_engine.next_chunk(y)
+                    if out is None:
+                        break
+                    g, sites = out
+                    yield np.asarray(g, dtype=np.int8), sites
+        else:
+            trait_state, _trait_beta_sd_rust = _make_trait_accumulator(
+                nsnp=nsnp,
+                pve=float(args.pve),
+                ve=float(args.ve),
                 seed=int(args.seed),
-                layout=layout,
-                homo=homo,
-                maf_dist=maf_dist,
-                ld_decay=ld_decay,
-                n_chrom=n_chrom,
-                bp_step=bp_step,
-                n_subpop=n_subpop,
-                fst=fst,
-                missing_rate=missing_rate,
+                expected_var_g=expected_var_g,
             )
-            for g, sites in chunks:
-                _accumulate_trait_chunk(y, g, trait_rng, trait_beta_sd, trait_state=trait_state)
-                yield g, sites
 
-    save_genotype_streaming(
-        outprefix,
-        sample_ids.tolist(),
-        _iter_chunks_with_trait(),
-        total_snps=nsnp,
-        fmt=fmt,
-    )
-    _write_phenotypes(
-        outprefix,
-        sample_ids,
-        y,
-        trait_name=str(args.trait_name),
-        na_rate=float(args.na_rate),
-        seed=int(args.seed),
-    )
-    if layout.n_families > 0:
-        _write_family_map(outprefix, sample_ids, layout)
+            def _iter_chunks_with_trait() -> Iterator[tuple[np.ndarray, list[SiteInfo]]]:
+                chunks = simulate_chunks(
+                    nsnp,
+                    nidv,
+                    chunk_size=chunk_size,
+                    maf_low=maf_low,
+                    maf_high=maf_high,
+                    seed=int(args.seed),
+                    layout=layout,
+                    homo=homo,
+                    maf_dist=maf_dist,
+                    ld_decay=ld_decay,
+                    n_chrom=n_chrom,
+                    bp_step=bp_step,
+                    n_subpop=n_subpop,
+                    fst=fst,
+                    missing_rate=missing_rate,
+                )
+                for g, sites in chunks:
+                    _accumulate_trait_chunk(y, g, trait_rng, trait_beta_sd, trait_state=trait_state)
+                    yield g, sites
 
-    print(f"Output prefix: {outprefix} (fmt={fmt})")
-    from ._common.config_render import format_cli_finished_message
-    from ._common.progress import print_success
-    print_success(format_cli_finished_message(time.monotonic() - t_wall_start), force_color=True)
+        with reporter.task("Simulate genotypes") as task:
+            t0 = time.monotonic()
+            written_snps = _save_genotype_streaming_reported(
+                outprefix,
+                sample_ids.tolist(),
+                _iter_chunks_with_trait(),
+                total_snps=nsnp,
+                fmt=fmt,
+                task=task,
+                stage="Simulating",
+            )
+            rss = _sample_rss_bytes()
+            elapsed = max(time.monotonic() - t0, 0.0)
+            if fmt == "plink":
+                geno_paths = [f"{outprefix}.bed", f"{outprefix}.bim", f"{outprefix}.fam"]
+            elif fmt == "pgen":
+                geno_paths = [f"{outprefix}.pgen", f"{outprefix}.pvar", f"{outprefix}.psam"]
+            elif fmt == "vcf":
+                geno_paths = [outprefix, f"{outprefix}.vcf.gz", f"{outprefix}.vcf"]
+            else:
+                geno_paths = [outprefix, f"{outprefix}.hmp.gz", f"{outprefix}.hmp"]
+            for p in geno_paths:
+                if os.path.exists(p):
+                    task.artifact(p, kind="genotype")
+            task.result(
+                status="SUCCESS",
+                task="Simulate genotypes",
+                samples=nidv,
+                snps=written_snps,
+                time_s=elapsed,
+                rss_bytes=rss,
+            )
+
+        with reporter.task("Write phenotypes") as task:
+            t0 = time.monotonic()
+            task.begin_stage("Writing phenotypes")
+            _write_phenotypes(
+                outprefix,
+                sample_ids,
+                y,
+                trait_name=str(args.trait_name),
+                na_rate=float(args.na_rate),
+                seed=int(args.seed),
+            )
+            family_tsv_written = False
+            if layout.n_families > 0:
+                _write_family_map(outprefix, sample_ids, layout)
+                family_tsv_written = True
+            rss = _sample_rss_bytes()
+            elapsed = max(time.monotonic() - t0, 0.0)
+            pheno_paths = [
+                f"{outprefix}.pheno",
+                f"{outprefix}.pheno.txt",
+                f"{outprefix}.pheno.NA.txt",
+            ]
+            if family_tsv_written:
+                pheno_paths.append(f"{outprefix}.family.tsv")
+            for p in pheno_paths:
+                if os.path.exists(p):
+                    task.artifact(p, kind="phenotype")
+            task.result(
+                status="SUCCESS",
+                task="Write phenotypes",
+                samples=nidv,
+                snps=None,
+                time_s=elapsed,
+                rss_bytes=rss,
+            )
+    except KeyboardInterrupt:
+        run_status = "CANCELLED"
+        run_error = "Interrupted by user (Ctrl+C)."
+        exit_code = 130
+    except Exception as exc:
+        run_status = "FAILED"
+        run_error = str(exc)
+        exit_code = 1
+    finally:
+        reporter.finish(
+            status=run_status,
+            error=run_error,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+        )
+
+    return exit_code
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    from janusx.script._common.interrupt import force_exit, install_interrupt_handlers
+    install_interrupt_handlers()
+    try:
+        rc = main(sys.argv[1:])
+    except BrokenPipeError:
+        raise SystemExit(1)
+    except KeyboardInterrupt:
+        force_exit(130, "Interrupted by user (Ctrl+C).")
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+    raise SystemExit(rc)

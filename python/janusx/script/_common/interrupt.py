@@ -11,6 +11,7 @@ from typing import Optional
 
 _FORCE_EXITING = False
 _HANDLERS_INSTALLED = False
+_SIGINT_RECEIVED = False
 
 
 def _terminate_active_children() -> None:
@@ -93,6 +94,7 @@ def install_interrupt_handlers() -> None:
         return
 
     def _handler(signum, _frame) -> None:
+        global _SIGINT_RECEIVED
         sigterm = int(getattr(signal, "SIGTERM", -1))
         sigbreak = int(getattr(signal, "SIGBREAK", -1))
         s = int(signum)
@@ -101,6 +103,9 @@ def install_interrupt_handlers() -> None:
         elif s == sigbreak:
             force_exit(131, "Interrupted by user (Ctrl+Break).", signum=s)
         else:
+            if not _SIGINT_RECEIVED:
+                _SIGINT_RECEIVED = True
+                raise KeyboardInterrupt
             force_exit(130, "Interrupted by user (Ctrl+C).", signum=s)
 
     for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):

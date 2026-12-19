@@ -11,12 +11,10 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import io
 import logging
 import os
 import re
 import shlex
-import socket
 import sys
 import tempfile
 import time
@@ -46,12 +44,7 @@ from ._common.cli_args import (
 )
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.config_render import emit_cli_config_and_log
-from ._common.genoio import (
-    determine_genotype_source_from_args,
-    genotype_load_status_done,
-    genotype_load_status_fail,
-    genotype_load_status_open,
-)
+from ._common.genoio import determine_genotype_source_from_args
 from ._common.log import setup_logging
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.pathcheck import (
@@ -61,15 +54,12 @@ from ._common.pathcheck import (
     format_path_for_display,
     safe_expanduser,
 )
-from ._common.progress import (
-    CliStatus,
-    ProgressBarAdapter,
-    _emit_to_file_handlers,
-    format_elapsed,
-    log_success,
-    print_failure,
-    print_success,
-    stdout_is_tty,
+from ._common.progress import _emit_to_file_handlers
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
 )
 from ._common.threads import detect_effective_threads
 
@@ -542,6 +532,7 @@ def _build_parser() -> CliArgumentParser:
 
 
 def main() -> int:
+    t_wall_start = time.monotonic()
     parser = _build_parser()
     args = parser.parse_args()
     resolve_common_runtime(args, parser, apply_device=False)
@@ -559,38 +550,41 @@ def main() -> int:
     except (TypeError, ValueError) as exc:
         parser.error(str(exc))
 
-    bootstrap = logging.getLogger("janusx.adamixture.bootstrap")
-    bootstrap.handlers.clear()
-    bootstrap.addHandler(logging.NullHandler())
-    bootstrap.setLevel(logging.INFO)
-    bootstrap.propagate = False
-    try:
-        executable = resolve_executable()
-        genotype_path, source, auto_prefix = _resolve_input(args, bootstrap)
-    except (ExternalAdmixtureError, OSError, ValueError) as exc:
-        print_failure(str(exc), force_color=True)
-        raise
+    raw_geno_path, auto_prefix = determine_genotype_source_from_args(args)
+    if args.vcf:
+        raw_source = "VCF"
+    elif args.hmp:
+        raw_source = "HMP"
+    elif args.file:
+        raw_source = "FILE"
+    elif args.pfile:
+        raw_source = "PFILE"
+    else:
+        raw_source = "BFILE"
 
     outdir, outprefix, prefix = apply_output_prefix_compat(
         args, auto_prefix, argv=sys.argv[1:], fallback_prefix="adamixture"
     )
     os.makedirs(outdir, exist_ok=True)
     tags = _read_tag_values(args.tag)
-    total_started = time.time()
-    rows: list[dict[str, Any]] = []
     log_path = f"{outprefix}.adamixture.log"
     logger = setup_logging(log_path)
-    _log_detail(logger, "=" * 60)
-    genotype_src = format_path_for_display(str(genotype_path))
+    detected_threads = max(1, int(detect_effective_threads()))
+    using_threads = int(args.thread)
+
+    try:
+        executable_display = resolve_executable()
+    except ExternalAdmixtureError:
+        executable_display = "unresolved"
 
     emit_cli_config_and_log(
         logger,
         module_name="ADAMIXTURE",
         args=args,
         sections=[
-            ("Input", [("Genotype", genotype_path), ("Input type", source), ("K", args.k)]),
+            ("Input", [("Genotype", str(raw_geno_path)), ("Input type", raw_source), ("K", args.k)]),
             ("ADAMIXTURE", [
-                ("Executable", executable),
+                ("Executable", executable_display),
                 ("Seed", int(args.seed)),
                 ("Algorithm", str(args.algorithm)),
                 ("Initialisations", int(args.n_inits)),
@@ -599,243 +593,204 @@ def main() -> int:
                 ("CV", cv_label),
             ]),
         ],
-        using_threads=int(args.thread),
+        requested_threads=using_threads,
+        using_threads=using_threads,
+        detected_threads=detected_threads,
         device=str(args.device),
         include_device=True,
         output_prefix=outprefix,
+        output_extra_rows=[("Log file", log_path)],
         default_prog="jx adamixture",
     )
 
-    inspect_t0 = time.monotonic()
-    with CliStatus(
-        genotype_load_status_open(genotype_src),
-        enabled=stdout_is_tty(),
-        # Metadata inspection is Python-side and does not need the separate
-        # process spinner used by long native GRM calls.
-        use_process=False,
-    ) as load_status:
-        try:
-            input_ids, input_n_snps = _inspect_admixture_input(
-                genotype_path,
-                source,
-            )
-        except Exception:
-            load_status.fail(genotype_load_status_fail(genotype_src))
-            raise
-        load_status.complete(
-            genotype_load_status_done(
-                genotype_src,
-                n_samples=len(input_ids),
-                n_snps=input_n_snps,
-            ),
-        )
-    input_metadata_elapsed = max(0.0, time.monotonic() - inspect_t0)
-    _log_detail(
-        logger,
-        "Input metadata: n=%d, nSNP=%d, elapsed=%.3fs",
-        len(input_ids),
-        int(input_n_snps),
-        input_metadata_elapsed,
+    columns = [
+        Column("task", "Task", align="left", min_width=10, max_width=20),
+        Column("samples", "Samples", align="left", fmt="int", min_width=8, optional=True, agg="max"),
+        Column("snps", "SNPs", align="left", fmt="int", min_width=9, optional=True, agg="max"),
+        Column("inits", "Inits", align="left", fmt="int", min_width=6, optional=True, agg="max"),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=7, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+    reporter = RunReporter(
+        module="ADAMIXTURE",
+        logger=logger,
+        columns=columns,
+        total_tasks=len(k_values),
+        output_dir=os.path.dirname(outprefix) or ".",
+        output_prefix=os.path.basename(outprefix),
+        log_path=log_path,
+        task_unit="runs",
+        suppress_legacy_file_info=True,
+        run_start_ts=t_wall_start,
+        progress_mode=getattr(args, "progress", None),
     )
 
-    # Normalize VCF/HMP/matrix inputs once before the K loop. ADAMIXTURE then
-    # reads the same BED/PGEN payload for every K. Native PGEN is passed
-    # through directly; only legacy mode-0x01 PGEN needs a BED fallback.
-    input_temp_dir = (
-        tempfile.TemporaryDirectory(prefix=f".{prefix}.input.", dir=outdir)
-        if source == "PFILE"
-        else None
-    )
+    run_status = "SUCCESS"
+    run_error: str | None = None
+    exit_code = 0
+    peak_rss_bytes: int | None = None
+    input_temp_dir: tempfile.TemporaryDirectory[str] | None = None
+
+    def _sample_rss_bytes() -> int | None:
+        nonlocal peak_rss_bytes
+        cur, _peak = get_process_rss_bytes()
+        if cur is not None:
+            peak_rss_bytes = cur if peak_rss_bytes is None else max(peak_rss_bytes, cur)
+        return cur
+
     try:
+        reporter.begin_preparation()
+        executable = resolve_executable()
+        genotype_path, source, _auto = _resolve_input(args, logger)
+        inspect_t0 = time.monotonic()
+        input_ids, input_n_snps = _inspect_admixture_input(genotype_path, source)
+        input_metadata_elapsed = max(0.0, time.monotonic() - inspect_t0)
+        _log_detail(
+            logger,
+            "Input metadata: n=%d, nSNP=%d, elapsed=%.3fs",
+            len(input_ids),
+            int(input_n_snps),
+            input_metadata_elapsed,
+        )
+        # Normalize VCF/HMP/matrix inputs once before the K loop.
+        input_temp_dir = (
+            tempfile.TemporaryDirectory(prefix=f".{prefix}.input.", dir=outdir)
+            if source == "PFILE"
+            else None
+        )
         run_path, run_source = _prepare_adamixture_input(
             source,
             genotype_path,
-            int(args.thread),
+            using_threads,
             input_temp_dir.name if input_temp_dir is not None else None,
         )
-    except Exception:
-        if input_temp_dir is not None:
-            input_temp_dir.cleanup()
-        raise
-    # Keep the user's persistent PVAR as the marker reference. For legacy
-    # mode-0x01 PGEN, the external reader consumes the temporary BED payload,
-    # but marker coordinates still come from the original PVAR.
-    marker_path = (
-        _marker_metadata_path(genotype_path, source)
-        if source == "PFILE"
-        else _marker_metadata_path(run_path, run_source)
-    )
-    _log_detail(logger, "ADAMIXTURE genotype input: %s (%s)", run_path, run_source)
+        marker_path = (
+            _marker_metadata_path(genotype_path, source)
+            if source == "PFILE"
+            else _marker_metadata_path(run_path, run_source)
+        )
+        _log_detail(logger, "ADAMIXTURE genotype input: %s (%s)", run_path, run_source)
+        if marker_path is not None:
+            _log_detail(logger, "Marker metadata: %s", format_path_for_display(marker_path))
+        reporter.prep(
+            f"Input ready: {len(input_ids):,} samples, {int(input_n_snps):,} SNPs ({run_source})"
+        )
 
-    multi_k_tty = bool(len(k_values) > 1 and stdout_is_tty())
-    single_k_tty = bool(len(k_values) == 1 and stdout_is_tty())
-    k_progress = ProgressBarAdapter(
-        total=len(k_values),
-        desc=("ADAMIXTURE" if single_k_tty else "ADAMIXTURE K scan"),
-        show_spinner=True,
-        show_postfix=False,
-        keep_display=False,
-        show_remaining=True,
-        emit_done=not single_k_tty,
-        force_animate=not single_k_tty,
-        log_unit="K",
-        show_bar=not single_k_tty,
-        show_percentage=not single_k_tty,
-    )
-
-    try:
-        for index, k in enumerate(k_values, start=1):
+        failed_k = 0
+        last_error: str | None = None
+        for k in k_values:
             k_i = int(k)
-            _log_detail(logger, "ADAMIXTURE executable: %s", executable)
-            _log_detail(logger, "Input: %s (%s)", genotype_path, source)
-            _log_detail(logger, "K=%d, threads=%d, seed=%d", k_i, int(args.thread), int(args.seed))
-            _log_detail(
-                logger,
-                "algorithm=%s, device=%s, n_inits=%d",
-                args.algorithm,
-                args.device,
-                int(args.n_inits),
-            )
-            _log_detail(
-                logger,
-                "max_iter=%d, tol=%.6g, CV=%s",
-                int(args.max_iter),
-                float(args.tol),
-                cv_label,
-            )
-            k_progress.set_desc(f"ADAMIXTURE K={k_i} ({index}/{len(k_values)})")
-
-            def _stream_key_line(line: str) -> None:
-                key_line = _adamixture_key_line(line)
-                if key_line is not None:
-                    _log_detail(logger, "K=%d | %s", k_i, key_line)
-                    if len(k_values) == 1 and stdout_is_tty():
-                        k_progress.emit_line(f"K={k_i} | {key_line}")
-
-            q_mat, p_mat, elapsed = run_external_adamixture(
-                genotype_path=run_path,
-                outdir=outdir,
-                prefix=prefix,
-                k=k_i,
-                threads=int(args.thread),
-                seed=int(args.seed),
-                max_iter=int(args.max_iter),
-                tol=float(args.tol),
-                algorithm=str(args.algorithm),
-                device=str(args.device),
-                n_inits=int(args.n_inits),
-                cv_folds=int(cv_folds),
-                stream_callback=_stream_key_line,
-            )
-            _log_detail(logger, "K=%d | external run wall time: %.3fs", k_i, float(elapsed))
-            k_progress.set_desc(f"Writing ADAMIXTURE K={k_i} outputs")
-            ids = _normalize_sample_metadata(
-                input_ids,
-                expected_n=int(q_mat.shape[0]),
-                logger=logger,
-            )
-            q_out = f"{outprefix}.{k_i}.Q.txt"
-            p_out = f"{outprefix}.{k_i}.P.npy"
-            _write_q(q_out, ids, q_mat)
-            _write_p(p_out, p_mat)
-            plot_out = None
-            if not bool(args.no_plot):
-                k_progress.set_desc(f"Plotting ADAMIXTURE K={k_i}")
-                plot_out = _render_plot(
-                    q_mat, ids, f"{outprefix}.{k_i}.adamixture.svg", tags, logger
-                )
-            _log_detail(logger, "Q output: %s", format_path_for_display(q_out))
-            _log_detail(logger, "P output: %s", format_path_for_display(p_out))
-            if plot_out:
+            task_label = f"K={k_i}" if int(args.n_inits) == 1 else f"K={k_i} (n={int(args.n_inits)})"
+            t_k = time.monotonic()
+            with reporter.task(task_label) as task:
+                _log_detail(logger, "ADAMIXTURE executable: %s", executable)
+                _log_detail(logger, "Input: %s (%s)", genotype_path, source)
+                _log_detail(logger, "K=%d, threads=%d, seed=%d", k_i, using_threads, int(args.seed))
                 _log_detail(
                     logger,
-                    "Structure plot: %s",
-                    format_path_for_display(plot_out),
+                    "algorithm=%s, device=%s, n_inits=%d, max_iter=%d, tol=%.6g, CV=%s",
+                    args.algorithm,
+                    args.device,
+                    int(args.n_inits),
+                    int(args.max_iter),
+                    float(args.tol),
+                    cv_label,
                 )
-            completion = (
-                f"ADAMIXTURE K={k_i} ...Finished "
-                f"[{format_elapsed(float(elapsed))}]"
-            )
-            _emit_to_file_handlers(logger, logging.INFO, completion)
-            if multi_k_tty:
-                # Keep a single live row for a K sweep.  The next K will
-                # replace this description in place; no completion line
-                # is printed for every K.
-                k_progress.update(1)
-                k_progress.set_desc(f"✔︎ {completion}")
-            elif stdout_is_tty():
-                # Single-K TTY runs show the filtered iteration details;
-                # the final generic completion line is emitted below.
-                k_progress.update(1)
-            else:
-                k_progress.emit_line(completion, success=True)
-            rows.append({
-                "k": k_i,
-                "q": q_out,
-                "p": p_out,
-                "plot": plot_out,
-                "log": str(getattr(logger, "_janusx_log_path", log_path)),
-                "wall": elapsed,
-            })
-            if not multi_k_tty and not stdout_is_tty():
-                k_progress.update(1)
+
+                def _stream_key_line(line: str) -> None:
+                    key_line = _adamixture_key_line(line)
+                    if key_line is not None:
+                        _log_detail(logger, "K=%d | %s", k_i, key_line)
+
+                try:
+                    q_mat, p_mat, elapsed = run_external_adamixture(
+                        genotype_path=run_path,
+                        outdir=outdir,
+                        prefix=prefix,
+                        k=k_i,
+                        threads=using_threads,
+                        seed=int(args.seed),
+                        max_iter=int(args.max_iter),
+                        tol=float(args.tol),
+                        algorithm=str(args.algorithm),
+                        device=str(args.device),
+                        n_inits=int(args.n_inits),
+                        cv_folds=int(cv_folds),
+                        stream_callback=_stream_key_line,
+                    )
+                    _log_detail(logger, "K=%d | external run wall time: %.3fs", k_i, float(elapsed))
+                    ids = _normalize_sample_metadata(
+                        input_ids,
+                        expected_n=int(q_mat.shape[0]),
+                        logger=logger,
+                    )
+                    q_out = f"{outprefix}.{k_i}.Q.txt"
+                    p_out = f"{outprefix}.{k_i}.P.npy"
+                    _write_q(q_out, ids, q_mat)
+                    _write_p(p_out, p_mat)
+                    task.artifact(q_out, "Q matrix")
+                    task.artifact(p_out, "P matrix")
+                    plot_out = None
+                    if not bool(args.no_plot):
+                        plot_out = _render_plot(
+                            q_mat, ids, f"{outprefix}.{k_i}.adamixture.svg", tags, logger
+                        )
+                        if plot_out:
+                            task.artifact(plot_out, "Structure plot")
+                    task.result(
+                        task=task_label,
+                        samples=int(q_mat.shape[0]),
+                        snps=int(input_n_snps),
+                        inits=int(args.n_inits),
+                        time_s=max(0.0, time.monotonic() - t_k),
+                        rss_bytes=_sample_rss_bytes(),
+                    )
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:
+                    failed_k += 1
+                    last_error = f"K={k_i}: {exc}"
+                    reporter.warn(f"ADAMIXTURE K={k_i} failed: {exc}")
+                    task.result(
+                        status="FAILED",
+                        task=task_label,
+                        samples=len(input_ids),
+                        snps=int(input_n_snps),
+                        inits=int(args.n_inits),
+                        time_s=max(0.0, time.monotonic() - t_k),
+                        rss_bytes=_sample_rss_bytes(),
+                    )
+
+        if failed_k == len(k_values):
+            run_status = "FAILED"
+            run_error = last_error or "All ADAMIXTURE K runs failed."
+            exit_code = 1
+        elif failed_k > 0:
+            run_status = "PARTIAL"
+            run_error = f"{failed_k}/{len(k_values)} K run(s) failed ({last_error})"
+            exit_code = 1
+    except KeyboardInterrupt:
+        run_status = "CANCELLED"
+        run_error = "Interrupted by user (Ctrl+C)."
+        exit_code = 130
     except Exception as exc:
-        k_progress.close(show_done=False)
+        run_status = "FAILED"
+        run_error = str(exc)
+        exit_code = 1
+        logger.error("ADAMIXTURE failed: %s", exc)
+    finally:
         if input_temp_dir is not None:
             input_temp_dir.cleanup()
-        print_failure(f"ADAMIXTURE failed: {exc}", force_color=True)
-        raise
-    else:
-        # Close the aggregate live bar silently; the terminal receives one
-        # generic completion line after the saved-output report below.
-        k_progress.finish()
-        k_progress.close(show_done=False)
-
-    total_elapsed = max(0.0, time.time() - total_started)
-    final_status = f"ADAMIXTURE ...Finished [{format_elapsed(total_elapsed)}]"
-    _log_detail(logger, final_status)
-    if multi_k_tty:
-        print_success(final_status, force_color=True)
-
-    _log_detail(logger, "ADAMIXTURE outputs:")
-    for row in rows:
-        _log_detail(
-            logger,
-            "K=%d: Q=%s P=%s",
-            row["k"],
-            row["q"],
-            row["p"],
+        reporter.finish(
+            status=run_status,
+            error=run_error,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
         )
-    saved_lines = ["Saved ADAMIXTURE outputs:"]
-    if marker_path is not None:
-        saved_lines.insert(
-            0,
-            f"Marker metadata: {format_path_for_display(marker_path)}",
-        )
-    for row in rows:
-        saved_lines.append(f"  K={int(row['k'])}:")
-        saved_lines.append(f"    {format_path_for_display(row['q'])}")
-        saved_lines.append(f"    {format_path_for_display(row['p'])}")
-        if row.get("plot"):
-            saved_lines.append(f"    {format_path_for_display(row['plot'])}")
-    log_success(
-        logger,
-        "\n".join(saved_lines),
-    )
-    lt = time.localtime()
-    endinfo = (
-        f"\nFinished. Total wall time: {max(total_elapsed, 0.0):.2f} seconds\n"
-        f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-        f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
-    )
-    log_success(logger, endinfo)
-    if input_temp_dir is not None:
-        input_temp_dir.cleanup()
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
     from janusx.script._common.interrupt import install_interrupt_handlers
 
     install_interrupt_handlers()
-    main()
+    raise SystemExit(main())

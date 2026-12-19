@@ -6,7 +6,6 @@ import argparse
 import json
 import math
 import os
-import socket
 import time
 from pathlib import Path
 
@@ -14,14 +13,16 @@ from janusx._plink import normalize_plink_prefix, pvar_path_for_prefix
 
 from ._common.cli_args import add_common_prefix_arg, add_common_runtime_args, resolve_common_runtime
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
-from ._common.config_render import emit_cli_configuration
+from ._common.config_render import emit_cli_config_and_log
 from ._common.log import setup_logging
 from ._common.outprefix import apply_output_prefix_compat
-from ._common.pathcheck import format_path_for_display
-from ._common.config_render import format_cli_finished_message
-from ._common.progress import CliStatus, log_success
-from ._common.threads import detect_effective_threads
-from .population_progress import PopulationScanProgress
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
+)
+from ._common.threads import detect_effective_threads, runtime_thread_stage
 
 try:
     from janusx import janusx as jxrs
@@ -35,6 +36,37 @@ def _require_backend() -> None:
             "Rust XP-CLR backend is unavailable. Rebuild/install JanusX before running "
             "jx xpclr."
         )
+
+
+def _render_population_manhattan_quiet(
+    out_tsv: str,
+    *,
+    outsvg: str,
+    score_col: str,
+    score_label: str,
+) -> tuple[int, list[str]]:
+    """Render population-scan Manhattan SVG without legacy terminal status output."""
+    from janusx.assoc.workflow_ui import (
+        _fast_population_manhattan,
+        _read_population_manhattan_tsv,
+    )
+
+    plot_df, _resolved_groups = _read_population_manhattan_tsv(
+        out_tsv,
+        chrom_col="chrom",
+        start_col="start",
+        end_col="end",
+        score_col=score_col,
+        group_cols=(),
+    )
+    with runtime_thread_stage(blas_threads=1, rayon_threads=1):
+        _fast_population_manhattan(
+            plot_df,
+            outsvg=str(outsvg),
+            score_label=str(score_label),
+            title="",
+        )
+    return int(len(plot_df)), [str(outsvg)]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -107,10 +139,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    t_wall_start = time.monotonic()
     parser = build_parser()
     args = parser.parse_args()
     resolve_common_runtime(args, parser, apply_device=False)
-    _require_backend()
     if int(args.window) <= 0 or int(args.step) <= 0:
         parser.error("-window and -step must be positive")
     if int(args.maxsnps) <= 0 or int(args.minsnps) < 2:
@@ -140,12 +172,6 @@ def main() -> int:
         required_files = [f"{geno_prefix}{suffix}" for suffix in (".bed", ".bim", ".fam")]
         rust_input = f"{geno_prefix}.bed"
         input_label = "BFILE"
-    missing = [path for path in required_files if not Path(path).is_file()]
-    if missing:
-        raise FileNotFoundError("incomplete PLINK input prefix; missing: " + ", ".join(missing))
-    for path in (args.p1, args.p2, args.map_path):
-        if path and not os.path.isfile(path):
-            raise FileNotFoundError(path)
 
     stem = os.path.basename(os.path.normpath(geno_prefix))
     out_dir, output_prefix, _out_stem = apply_output_prefix_compat(
@@ -157,11 +183,13 @@ def main() -> int:
     output_path = f"{output_prefix}.xpclr.tsv"
     log_path = f"{output_prefix}.xpclr.log"
     logger = setup_logging(log_path)
-    emit_cli_configuration(
+
+    detected_threads = max(1, int(detect_effective_threads()))
+    using_threads = int(args.thread)
+
+    emit_cli_config_and_log(
         logger,
-        app_title="JanusX - XP-CLR",
-        config_title="Windowed XP-CLR",
-        host=socket.gethostname(),
+        module_name="XP-CLR",
         sections=[
             (
                 "Input",
@@ -181,8 +209,8 @@ def main() -> int:
             (
                 "Scan",
                 [
-                    ("Window", int(args.window)),
-                    ("Step", int(args.step)),
+                    ("Window", f"{int(args.window):,} bp"),
+                    ("Step", f"{int(args.step):,} bp"),
                     ("Max SNPs", int(args.maxsnps)),
                     ("Min SNPs", int(args.minsnps)),
                     ("LD cutoff", float(args.ld)),
@@ -190,18 +218,49 @@ def main() -> int:
                     ("Effective size (Ne)", float(args.ne)),
                 ],
             ),
-            ("Runtime", [("Threads", int(args.thread)), ("Output", output_path)]),
         ],
+        args=args,
+        requested_threads=using_threads,
+        using_threads=using_threads,
+        detected_threads=detected_threads,
+        output_prefix=output_prefix,
+        output_extra_rows=[("Output table", output_path), ("Log file", log_path)],
+        default_prog="jx xpclr",
     )
 
-    start = time.monotonic()
-    progress = PopulationScanProgress(
-        description="Computing windowed XP-CLR",
-        stages=2,
-        stage_labels=("XP-CLR omega", "XP-CLR windows"),
-        log_unit="site",
-        stage_weights=(0.2, 0.8),
+    columns = [
+        Column("task", "Task", align="left", min_width=15, max_width=22),
+        Column("windows", "Windows", align="left", fmt="int", min_width=8, optional=True, agg="max"),
+        Column("valid", "Valid", align="left", fmt="int", min_width=7, optional=True, agg="max"),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=7, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+    reporter = RunReporter(
+        module="XP-CLR",
+        logger=logger,
+        columns=columns,
+        total_tasks=2,
+        output_dir=os.path.dirname(output_prefix) or ".",
+        output_prefix=os.path.basename(output_prefix),
+        log_path=log_path,
+        task_unit="tasks",
+        suppress_legacy_file_info=True,
+        run_start_ts=t_wall_start,
+        progress_mode=getattr(args, "progress", None),
     )
+
+    run_status = "SUCCESS"
+    run_error: str | None = None
+    exit_code = 0
+    peak_rss_bytes: int | None = None
+
+    def _sample_rss_bytes() -> int | None:
+        nonlocal peak_rss_bytes
+        cur, _peak = get_process_rss_bytes()
+        if cur is not None:
+            peak_rss_bytes = cur if peak_rss_bytes is None else max(peak_rss_bytes, cur)
+        return cur
+
     map_report: dict[str, object] | None = None
 
     def _on_map_report(payload: str) -> None:
@@ -214,76 +273,117 @@ def main() -> int:
             pass
 
     try:
-        with CliStatus(
-            "Computing windowed XP-CLR...",
-            enabled=not progress.enabled,
-        ) as task:
-            try:
-                n_windows, n_valid = jxrs.xpclr_bed_to_tsv(
-                    rust_input,
-                    args.p1,
-                    args.p2,
-                    output_path,
-                    map_path=args.map_path,
-                    chrom=args.chrom,
-                    window=int(args.window),
-                    step=int(args.step),
-                    maxsnps=int(args.maxsnps),
-                    minsnps=int(args.minsnps),
-                    ld_cutoff=float(args.ld),
-                    rrate=float(args.rrate),
-                    seed=int(args.seed),
-                    threads=int(args.thread),
-                    progress_callback=(progress.callback if progress.enabled else None),
-                    progress_every=0,
-                    map_unit=str(args.map_unit),
-                    report_callback=(_on_map_report if args.map_path else None),
-                    ne=float(args.ne),
-                )
-            except Exception:
-                progress.close()
-                task.fail("Computing windowed XP-CLR ...Failed")
-                raise
-            progress.finish()
-            task.complete("Computing windowed XP-CLR ...Finished")
-    finally:
-        progress.close()
-    if map_report is not None:
-        extrap_left = int(map_report.get("extrapolated_left", 0) or 0)
-        extrap_right = int(map_report.get("extrapolated_right", 0) or 0)
-        extrap_total = extrap_left + extrap_right
-        logger.info(
-            "Genetic map: format=%s, unit=%s->Morgan, anchors=%d (%d chroms), "
-            "sites[exact=%d, interpolated=%d, extrapolated=%d (left=%d, right=%d)]",
-            str(map_report.get("format", "unknown")),
-            str(map_report.get("unit", "unknown")),
-            int(map_report.get("n_anchors", 0) or 0),
-            int(map_report.get("n_chroms", 0) or 0),
-            int(map_report.get("exact_sites", 0) or 0),
-            int(map_report.get("interpolated_sites", 0) or 0),
-            extrap_total,
-            extrap_left,
-            extrap_right,
-        )
-        for warning_msg in map_report.get("warnings", []) or []:
-            logger.warning("Genetic map: %s", str(warning_msg))
-    # Import the plotting stack only after the Rust scan completes.  This
-    # keeps ``jx xpclr -h`` and the population scan startup path lightweight.
-    from janusx.assoc.workflow_ui import _run_fast_manhattan_from_tsv_with_status
+        reporter.begin_preparation()
+        _require_backend()
+        missing = [path for path in required_files if not Path(path).is_file()]
+        if missing:
+            raise FileNotFoundError(
+                "incomplete PLINK input prefix; missing: " + ", ".join(missing)
+            )
+        for path in (args.p1, args.p2, args.map_path):
+            if path and not os.path.isfile(path):
+                raise FileNotFoundError(path)
+        reporter.prep(f"Input ready ({input_label}: {os.path.basename(geno_prefix)})")
 
-    plot_svg = f"{output_prefix}.xpclr.svg"
-    _plot_elapsed, plot_paths = _run_fast_manhattan_from_tsv_with_status(
-        output_path,
-        outsvg=plot_svg,
-        score_col="XPCLR",
-        score_label="XP-CLR",
-    )
-    log_success(logger, f"XP-CLR table saved: {format_path_for_display(output_path)}")
-    for path in plot_paths:
-        log_success(logger, f"XP-CLR Manhattan plot saved: {format_path_for_display(path)}")
-    elapsed = max(0.0, time.monotonic() - start)
-    log_success(logger, format_cli_finished_message(elapsed))
-    return 0
+        t_task = time.monotonic()
+        with reporter.task("Windowed XP-CLR") as task:
+            stage_labels = ("XP-CLR omega", "XP-CLR windows")
+
+            def _on_progress(stage: int, done: int, total: int) -> None:
+                try:
+                    s_idx = min(max(0, int(stage)), len(stage_labels) - 1)
+                    task.progress(
+                        max(0, int(done)),
+                        max(1, int(total)),
+                        stage=stage_labels[s_idx],
+                        kind="determinate",
+                    )
+                except Exception:
+                    pass
+
+            n_windows, n_valid = jxrs.xpclr_bed_to_tsv(
+                rust_input,
+                args.p1,
+                args.p2,
+                output_path,
+                map_path=args.map_path,
+                chrom=args.chrom,
+                window=int(args.window),
+                step=int(args.step),
+                maxsnps=int(args.maxsnps),
+                minsnps=int(args.minsnps),
+                ld_cutoff=float(args.ld),
+                rrate=float(args.rrate),
+                seed=int(args.seed),
+                threads=using_threads,
+                progress_callback=_on_progress,
+                progress_every=0,
+                map_unit=str(args.map_unit),
+                report_callback=(_on_map_report if args.map_path else None),
+                ne=float(args.ne),
+            )
+            if map_report is not None:
+                extrap_left = int(map_report.get("extrapolated_left", 0) or 0)
+                extrap_right = int(map_report.get("extrapolated_right", 0) or 0)
+                extrap_total = extrap_left + extrap_right
+                logger.info(
+                    "Genetic map: format=%s, unit=%s->Morgan, anchors=%d (%d chroms), "
+                    "sites[exact=%d, interpolated=%d, extrapolated=%d (left=%d, right=%d)]",
+                    str(map_report.get("format", "unknown")),
+                    str(map_report.get("unit", "unknown")),
+                    int(map_report.get("n_anchors", 0) or 0),
+                    int(map_report.get("n_chroms", 0) or 0),
+                    int(map_report.get("exact_sites", 0) or 0),
+                    int(map_report.get("interpolated_sites", 0) or 0),
+                    extrap_total,
+                    extrap_left,
+                    extrap_right,
+                )
+                for warning_msg in map_report.get("warnings", []) or []:
+                    reporter.warn(f"Genetic map: {warning_msg}")
+            task.artifact(output_path, "XP-CLR table")
+            task.result(
+                task="Windowed XP-CLR",
+                windows=int(n_windows),
+                valid=int(n_valid),
+                time_s=max(0.0, time.monotonic() - t_task),
+                rss_bytes=_sample_rss_bytes(),
+            )
+
+        t_plot = time.monotonic()
+        with reporter.task("Manhattan plot") as task:
+            plot_svg = f"{output_prefix}.xpclr.svg"
+            n_plotted, plot_paths = _render_population_manhattan_quiet(
+                output_path,
+                outsvg=plot_svg,
+                score_col="XPCLR",
+                score_label="XP-CLR",
+            )
+            for path in plot_paths:
+                task.artifact(path, "Manhattan plot")
+            task.result(
+                task="Manhattan plot",
+                windows=int(n_plotted),
+                valid=int(n_plotted),
+                time_s=max(0.0, time.monotonic() - t_plot),
+                rss_bytes=_sample_rss_bytes(),
+            )
+    except KeyboardInterrupt:
+        run_status = "CANCELLED"
+        run_error = "Interrupted by user (Ctrl+C)."
+        exit_code = 130
+    except Exception as exc:
+        run_status = "FAILED"
+        run_error = str(exc)
+        exit_code = 1
+        logger.error("XP-CLR failed: %s", exc)
+    finally:
+        reporter.finish(
+            status=run_status,
+            error=run_error,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+        )
+    return exit_code
 
 
 if __name__ == "__main__":

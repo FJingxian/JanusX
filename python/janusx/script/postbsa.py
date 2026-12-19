@@ -27,13 +27,11 @@ import glob
 import logging
 import os
 import re
-import socket
 import tempfile
 import time
 import sys
 from pathlib import Path
-from contextlib import nullcontext
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from janusx.gtools.cleaner import chrom_sort_key as _chrom_sort_key
 
 from ._common.cli_args import (
@@ -45,22 +43,16 @@ from ._common.log import setup_logging
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.config_render import emit_cli_config_and_log
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
-from ._common.pathcheck import ensure_all_true, ensure_file_exists, format_path_for_display
-from ._common.progress import (
-    CliStatus,
-    format_elapsed,
-    log_success,
-    print_failure,
-    print_success,
-    should_animate_status,
+from ._common.pathcheck import ensure_all_true, ensure_file_exists
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
 )
-from ._common.progress import build_rich_progress, rich_progress_available
 from ._common.threads import (
     apply_blas_thread_env,
     detect_effective_threads,
-    format_requested_thread_usage,
-    maybe_warn_non_openblas,
-    require_openblas_by_default,
 )
 
 for key in ["MPLBACKEND"]:
@@ -330,20 +322,7 @@ def _log_rust_filter_summary(
         logger.info(f"Filter[{stage}]: kept {kept}, removed {removed}")
 
 
-def _mute_stdout_info_logs(
-    logger: logging.Logger,
-) -> list[tuple[logging.Handler, int]]:
-    muted: list[tuple[logging.Handler, int]] = []
-    for h in logger.handlers:
-        if isinstance(h, logging.StreamHandler) and getattr(h, "stream", None) is sys.stdout:
-            muted.append((h, h.level))
-            h.setLevel(logging.WARNING)
-    return muted
 
-
-def _restore_handler_levels(muted: list[tuple[logging.Handler, int]]) -> None:
-    for h, level in muted:
-        h.setLevel(level)
 
 
 def configure_export_format(output_format: str) -> None:
@@ -1012,7 +991,7 @@ def compute_smooth_df(
 
 def save_table(df: pd.DataFrame, path: str, logger: logging.Logger, label: str) -> None:
     df.to_csv(path, sep="\t", index=False)
-    log_success(logger, f"{label} saved: {format_path_for_display(path)}")
+    logger.info(f"{label} saved: {path}")
 
 
 def normalize_position_columns(df: pd.DataFrame) -> pd.DataFrame:
@@ -1157,10 +1136,10 @@ def preprocess_tables_parallel(
     step_mb: float,
     ed_power: int,
     logger: logging.Logger,
-    use_spinner: bool,
     bulk1_name: str,
     bulk2_name: str,
     deltaindex_name: str,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     raw_parts: list[pd.DataFrame] = []
     smooth_parts: list[pd.DataFrame] = []
@@ -1190,141 +1169,27 @@ def preprocess_tables_parallel(
             return False
         return not bool(df.isna().all(axis=None))
 
-    if rich_progress_available():
-        muted_console_handlers: list[tuple[logging.Handler, int]] = []
-        for h in logger.handlers:
-            if isinstance(h, logging.StreamHandler) and getattr(h, "stream", None) is sys.stdout:
-                muted_console_handlers.append((h, h.level))
-                h.setLevel(logging.WARNING)
-        total_start_ts = time.monotonic()
-        n_total = len(input_files)
-        file_to_idx = {f: i for i, f in enumerate(input_files, start=1)}
-        basenames = [os.path.basename(f) for f in input_files]
-        idx_width = len(str(n_total))
-        name_width = max((len(x) for x in basenames), default=0)
-        task_start_ts: dict[str, float] = {}
-        progress = build_rich_progress(
-            description_template="Task {task.fields[task_label]}: {task.fields[file_pad]}",
-            show_bar=False,
-            show_percentage=False,
-            show_elapsed=False,
-            show_remaining=False,
-            finished_text=" ",
-            transient=True,
-        ) if should_animate_status("Loading chromosome tables...") else None
-        try:
-            with (progress if progress is not None else nullcontext()):
-                with cf.ThreadPoolExecutor(max_workers=worker_count) as ex:
-                    fut_map: dict[cf.Future, str] = {}
-                    task_map: dict[cf.Future, int] = {}
-                    display_limit = max(1, min(DEFAULT_RICH_ACTIVE_TASKS, n_total))
-
-                    def _submit_only(table_path: str) -> None:
-                        fut = _submit(ex, table_path)
-                        fut_map[fut] = table_path
-                        task_start_ts[table_path] = time.monotonic()
-
-                    def _fill_visible_slots() -> None:
-                        if len(task_map) >= display_limit:
-                            return
-                        pending = sorted(
-                            [
-                                fut
-                                for fut in fut_map.keys()
-                                if (fut not in task_map) and (not fut.done())
-                            ],
-                            key=lambda x: file_to_idx.get(fut_map[x], 0),
-                        )
-                        for fut in pending[: display_limit - len(task_map)]:
-                            table_path = fut_map[fut]
-                            idx = file_to_idx.get(table_path, 0)
-                            if progress is None:
-                                continue
-                            task_map[fut] = progress.add_task(
-                                description="",
-                                total=None,
-                                task_label=f"{idx:>{idx_width}}/{n_total}",
-                                file_pad=os.path.basename(table_path).ljust(name_width),
-                            )
-
-                    for table_path in input_files:
-                        _submit_only(table_path)
-                    _fill_visible_slots()
-
-                    while len(fut_map) > 0:
-                        done, _ = cf.wait(
-                            list(fut_map.keys()),
-                            timeout=0.1,
-                            return_when=cf.FIRST_COMPLETED,
-                        )
-                        if len(done) == 0:
-                            continue
-                        for fut in sorted(done, key=lambda x: file_to_idx.get(fut_map[x], 0)):
-                            table_path = fut_map.pop(fut)
-                            tid = task_map.pop(fut, None)
-                            if tid is not None:
-                                try:
-                                    if progress is not None:
-                                        progress.remove_task(tid)
-                                except Exception:
-                                    pass
-                            elapsed = format_elapsed(
-                                time.monotonic()
-                                - task_start_ts.get(table_path, time.monotonic())
-                            )
-                            try:
-                                raw_part, smooth_part = fut.result()
-                                raw_parts.append(raw_part)
-                                smooth_parts.append(smooth_part)
-                                logger.info(
-                                    f"Finished {table_path}: "
-                                    f"raw={raw_part.shape}, smooth={smooth_part.shape}"
-                                )
-                            except Exception as exc:
-                                errors.append(f"{table_path}: {exc}")
-                                idx = file_to_idx.get(table_path, 0)
-                                print_failure(
-                                    f"Task {idx}/{n_total}: "
-                                    f"{os.path.basename(table_path)} ...Failed [{elapsed}]"
-                                )
-                        _fill_visible_slots()
-        finally:
-            for h, level in muted_console_handlers:
-                h.setLevel(level)
-
-        if errors:
-            raise RuntimeError("Failed chromosome tables:\n- " + "\n- ".join(errors))
-        total_elapsed = format_elapsed(time.monotonic() - total_start_ts)
-        print_success(
-            f"Task {len(raw_parts)}/{n_total} ...Finished [{total_elapsed}]",
-            force_color=True,
-        )
-    else:
-        with CliStatus(
-            f"Preprocessing {len(input_files)} chromosome tables...",
-            enabled=use_spinner,
-        ) as task:
+    n_total = len(input_files)
+    done_count = 0
+    with cf.ThreadPoolExecutor(max_workers=worker_count) as ex:
+        fut_map = {_submit(ex, table_path): table_path for table_path in input_files}
+        for fut in cf.as_completed(fut_map):
+            table_path = fut_map[fut]
+            done_count += 1
             try:
-                with cf.ThreadPoolExecutor(max_workers=worker_count) as ex:
-                    fut_map = {_submit(ex, table_path): table_path for table_path in input_files}
-                    for fut in cf.as_completed(fut_map):
-                        table_path = fut_map[fut]
-                        try:
-                            raw_part, smooth_part = fut.result()
-                            raw_parts.append(raw_part)
-                            smooth_parts.append(smooth_part)
-                            logger.info(
-                                f"Finished {table_path}: "
-                                f"raw={raw_part.shape}, smooth={smooth_part.shape}"
-                            )
-                        except Exception as exc:
-                            errors.append(f"{table_path}: {exc}")
-                if errors:
-                    raise RuntimeError("Failed chromosome tables:\n- " + "\n- ".join(errors))
-            except Exception:
-                task.fail("Preprocessing chromosome tables ...Failed")
-                raise
-            task.complete("Preprocessing chromosome tables ...Finished")
+                raw_part, smooth_part = fut.result()
+                raw_parts.append(raw_part)
+                smooth_parts.append(smooth_part)
+                logger.info(
+                    f"Finished {table_path}: "
+                    f"raw={raw_part.shape}, smooth={smooth_part.shape}"
+                )
+            except Exception as exc:
+                errors.append(f"{table_path}: {exc}")
+            if progress_callback is not None:
+                progress_callback(done_count, n_total, os.path.basename(table_path))
+    if errors:
+        raise RuntimeError("Failed chromosome tables:\n- " + "\n- ".join(errors))
 
     raw_parts = [x for x in raw_parts if _is_valid_concat_part(x)]
     smooth_parts = [x for x in smooth_parts if _is_valid_concat_part(x)]
@@ -1376,13 +1241,14 @@ def plot_bsa(
     ci_levels: list[float],
     palette_spec: Optional[tuple[str, Any]],
     logger: logging.Logger,
-) -> None:
+) -> list[tuple[str, str]]:
+    saved_artifacts: list[tuple[str, str]] = []
     if raw_df.empty:
         logger.warning("No valid BSA loci remain after filtering; skip plotting.")
-        return
+        return saved_artifacts
     if smooth_df.empty:
         logger.warning("No sliding-window results remain; skip plotting.")
-        return
+        return saved_artifacts
 
     raw_df = raw_df.copy()
     smooth_df = smooth_df.copy()
@@ -1401,16 +1267,16 @@ def plot_bsa(
             )
     if raw_df.empty:
         logger.warning("Only contig loci remain after filtering; skip plotting.")
-        return
+        return saved_artifacts
     if smooth_df.empty:
         logger.warning("No non-contig sliding-window results remain; skip plotting.")
-        return
+        return saved_artifacts
     raw_df["ED_power"] = np.power(raw_df["ED"].to_numpy(dtype=float), ed_power)
 
     chr_list = sorted(raw_df["chr"].dropna().unique(), key=chr_sort_key)
     if not chr_list:
         logger.warning("No chromosome information available after preprocessing.")
-        return
+        return saved_artifacts
 
     chrloc = (
         raw_df.groupby("chr", sort=False)["pos"]
@@ -1508,7 +1374,8 @@ def plot_bsa(
         ).round(4)
         threshold_path = f"{output_stem}.thr.tsv"
         threshold_df.to_csv(threshold_path, sep="\t", index=False)
-        log_success(logger, f"Threshold regions saved: {format_path_for_display(threshold_path)}")
+        saved_artifacts.append((threshold_path, "Threshold regions"))
+        logger.info(f"Threshold regions saved: {threshold_path}")
 
     x_max = raw_df["pos"].max()
     bulk1_short = bulk1_name.split(".")[0]
@@ -1568,7 +1435,7 @@ def plot_bsa(
         plt.close(fig_snp)
         plt.close(fig_stats)
         logger.warning("No chromosome retained enough windows for plotting.")
-        return
+        return saved_artifacts
     if scatter_kept < scatter_total:
         logger.info(
             "Downsampled SNP-index scatter points: "
@@ -1620,8 +1487,11 @@ def plot_bsa(
     fig_stats.savefig(stats_out, dpi=300, bbox_inches="tight", transparent=False, facecolor="white")
     plt.close(fig_snp)
     plt.close(fig_stats)
-    log_success(logger, f"Figure saved: {format_path_for_display(snp_out)}")
-    log_success(logger, f"Figure saved: {format_path_for_display(stats_out)}")
+    saved_artifacts.append((snp_out, "SNP-index figure"))
+    saved_artifacts.append((stats_out, "BSA stats figure"))
+    logger.info(f"Figure saved: {snp_out}")
+    logger.info(f"Figure saved: {stats_out}")
+    return saved_artifacts
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1779,11 +1649,10 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> None:
-    t_start = time.time()
-    use_spinner = bool(getattr(sys.stdout, "isatty", lambda: False)())
+def main(argv: Optional[list[str]] = None) -> None:
+    t_start = time.monotonic()
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     resolve_common_runtime(args, parser, apply_device=False)
 
     args.format = str(args.format).lower()
@@ -1825,6 +1694,7 @@ def main() -> None:
     out_dir, outprefix, out_stem = apply_output_prefix_compat(
         args,
         auto_prefix,
+        argv=argv,
         fallback_prefix="postbsa",
     )
     os.makedirs(out_dir, mode=0o755, exist_ok=True)
@@ -1832,16 +1702,7 @@ def main() -> None:
 
     log_path = f"{output_stem}.postbsa.log"
     logger = setup_logging(log_path)
-    if thread_capped:
-        logger.warning(
-            f"Warning: Requested threads={requested_threads} exceeds detected available={detected_threads}; "
-            f"using {int(args.thread)}."
-        )
     apply_blas_thread_env(int(args.thread))
-    # maybe_warn_non_openblas(
-    #     logger=logger,
-    #     strict=require_openblas_by_default(),
-    # )
     try:
         args.palette_spec = _parse_palette_spec(args.palette)
     except ValueError as e:
@@ -1892,34 +1753,81 @@ def main() -> None:
         detected_threads=int(detected_threads),
         runtime_extra_rows=[("Parallel jobs", worker_count if len(input_files) > 1 else 1)],
         output_extra_rows=[("Output stem", output_stem)],
+        command_argv=argv,
         default_prog="jx postbsa",
         line_max_chars=60,
     )
 
-    checks = [ensure_file_exists(logger, p, "Input BSA table") for p in input_files]
-    if not ensure_all_true(checks):
-        raise SystemExit(1)
-    if len(input_files) > 1:
-        logger.info(
-            f"Glob mode: detected {len(input_files)} chromosome tables, "
-            f"running with {worker_count} parallel jobs."
-        )
-        if args.thread > 1:
-            logger.info("Glob mode sets RAYON_NUM_THREADS=1 to avoid nested oversubscription.")
+    columns = [
+        Column("task", "Task", align="left", min_width=16, max_width=24),
+        Column("loci", "Loci", align="left", fmt="int", min_width=7, optional=True, agg="max"),
+        Column("windows", "Windows", align="left", fmt="int", min_width=7, optional=True, agg="max"),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=7, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+    reporter = RunReporter(
+        module="Post-BSA",
+        logger=logger,
+        columns=columns,
+        total_tasks=2,
+        output_dir=os.path.dirname(output_stem) or ".",
+        output_prefix=os.path.basename(output_stem),
+        log_path=log_path,
+        task_unit="tasks",
+        suppress_legacy_file_info=True,
+        run_start_ts=t_start,
+        progress_mode=getattr(args, "progress", None),
+    )
 
-    bulk1_name = f"{args.bulk1}.SNPindex"
-    bulk2_name = f"{args.bulk2}.SNPindex"
-    deltaindex_name = f"Delta.SNPindex({args.bulk2}-{args.bulk1})"
+    peak_rss_bytes: int | None = None
+    run_status: str | None = None
+    run_error: str | None = None
 
-    raw_df: pd.DataFrame
-    smooth_df: pd.DataFrame
-    preprocess_muted_handlers: list[tuple[logging.Handler, int]] = []
-    if use_spinner:
-        preprocess_muted_handlers = _mute_stdout_info_logs(logger)
-    if len(input_files) == 1:
-        try:
-            with CliStatus("Preprocessing BSA table...", enabled=use_spinner) as task:
-                try:
+    def _sample_rss() -> int | None:
+        nonlocal peak_rss_bytes
+        cur_rss, _ = get_process_rss_bytes()
+        if cur_rss is not None:
+            peak_rss_bytes = cur_rss if peak_rss_bytes is None else max(peak_rss_bytes, cur_rss)
+        return cur_rss
+
+    try:
+        reporter.begin_preparation()
+        if thread_capped:
+            reporter.warn(
+                f"Requested threads={requested_threads} exceeds detected available={detected_threads}; "
+                f"using {int(args.thread)}."
+            )
+        with reporter.prep_stage("Validating input BSA tables"):
+            checks = [ensure_file_exists(logger, p, "Input BSA table") for p in input_files]
+            if not ensure_all_true(checks):
+                run_status = "FAILED"
+                run_error = "Missing input BSA table(s)"
+                raise SystemExit(1)
+            if len(input_files) > 1:
+                logger.info(
+                    f"Glob mode: detected {len(input_files)} chromosome tables, "
+                    f"running with {worker_count} parallel jobs."
+                )
+                if args.thread > 1:
+                    logger.info("Glob mode sets RAYON_NUM_THREADS=1 to avoid nested oversubscription.")
+        reporter.prep(f"Input ready: {len(input_files)} table(s)")
+
+        bulk1_name = f"{args.bulk1}.SNPindex"
+        bulk2_name = f"{args.bulk2}.SNPindex"
+        deltaindex_name = f"Delta.SNPindex({args.bulk2}-{args.bulk1})"
+
+        reporter.set_column_hints({"task": ["Preprocess & smooth", "BSA plotting"]})
+        reporter.begin_tasks()
+
+        t1_start = time.monotonic()
+        task1_label = "Preprocess & smooth"
+        raw_df: pd.DataFrame
+        smooth_df: pd.DataFrame
+        with reporter.task(task1_label) as task1:
+            task1.result(task=task1_label)
+            if len(input_files) == 1:
+                with task1.stage("Preprocessing BSA table"):
+                    task1.progress(0, 1, stage="Preprocessing BSA table")
                     raw_df, smooth_df = preprocess_single_table(
                         table_path=input_files[0],
                         bulk1=args.bulk1,
@@ -1934,73 +1842,52 @@ def main() -> None:
                         ed_power=args.ed_power,
                         logger=logger,
                     )
-                except Exception:
-                    task.fail("Preprocessing BSA table ...Failed")
-                    raise
-                task.complete("Preprocessing BSA table ...Finished")
-        finally:
-            _restore_handler_levels(preprocess_muted_handlers)
-    else:
-        try:
-            raw_df, smooth_df = preprocess_tables_parallel(
-                input_files=input_files,
-                worker_count=worker_count,
-                bulk1=args.bulk1,
-                bulk2=args.bulk2,
-                total_dp_threshold=args.total_dp,
-                min_dp=args.min_dp,
-                min_gq=args.min_gq,
-                ref_allele_freq=args.ref_allele_freq,
-                depth_difference=args.depth_difference,
-                window_mb=args.window,
-                step_mb=args.step,
-                ed_power=args.ed_power,
-                logger=logger,
-                use_spinner=use_spinner,
-                bulk1_name=bulk1_name,
-                bulk2_name=bulk2_name,
-                deltaindex_name=deltaindex_name,
+            else:
+                with task1.stage("Preprocessing chromosome tables"):
+                    task1.progress(0, len(input_files), stage="Preprocessing chromosome tables")
+                    raw_df, smooth_df = preprocess_tables_parallel(
+                        input_files=input_files,
+                        worker_count=worker_count,
+                        bulk1=args.bulk1,
+                        bulk2=args.bulk2,
+                        total_dp_threshold=args.total_dp,
+                        min_dp=args.min_dp,
+                        min_gq=args.min_gq,
+                        ref_allele_freq=args.ref_allele_freq,
+                        depth_difference=args.depth_difference,
+                        window_mb=args.window,
+                        step_mb=args.step,
+                        ed_power=args.ed_power,
+                        logger=logger,
+                        bulk1_name=bulk1_name,
+                        bulk2_name=bulk2_name,
+                        deltaindex_name=deltaindex_name,
+                        progress_callback=lambda done, total, name, _t=task1: _t.progress(
+                            done, total, stage=f"Processed {name}"
+                        ),
+                    )
+
+            raw_df, smooth_df = reoffset_global_chr_positions(raw_df, smooth_df)
+            raw_df, smooth_df = filter_low_loci_contigs(raw_df, smooth_df, logger)
+            raw_df = sort_by_chr_pos(normalize_position_columns(raw_df))
+            smooth_df = sort_by_chr_pos(normalize_position_columns(smooth_df))
+            smooth_path = f"{output_stem}.smooth.tsv"
+            save_table(smooth_df, smooth_path, logger, "Smoothed table")
+            task1.artifact(smooth_path, "Smoothed table")
+            task1.result(
+                task=task1_label,
+                loci=len(raw_df),
+                windows=len(smooth_df),
+                time_s=max(0.0, time.monotonic() - t1_start),
+                rss_bytes=_sample_rss(),
             )
-        finally:
-            _restore_handler_levels(preprocess_muted_handlers)
 
-    log_success(logger, f"Filter details saved in log: {format_path_for_display(log_path)}")
-
-    raw_df, smooth_df = reoffset_global_chr_positions(raw_df, smooth_df)
-    raw_df, smooth_df = filter_low_loci_contigs(raw_df, smooth_df, logger)
-    raw_df = sort_by_chr_pos(normalize_position_columns(raw_df))
-    smooth_df = sort_by_chr_pos(normalize_position_columns(smooth_df))
-    save_table(smooth_df, f"{output_stem}.smooth.tsv", logger, "Smoothed table")
-
-    plot_info_lines: list[str] = []
-    muted_console_handlers: list[tuple[logging.Handler, int]] = []
-    capture_handler: Optional[logging.Handler] = None
-    if use_spinner:
-        for h in logger.handlers:
-            if isinstance(h, logging.StreamHandler) and getattr(h, "stream", None) is sys.stdout:
-                muted_console_handlers.append((h, h.level))
-                h.setLevel(logging.WARNING)
-
-        class _PlotInfoBufferHandler(logging.Handler):
-            def emit(self, record: logging.LogRecord) -> None:
-                if record.levelno != logging.INFO:
-                    return
-                try:
-                    msg = self.format(record)
-                except Exception:
-                    msg = record.getMessage()
-                text = str(msg).strip()
-                if text:
-                    plot_info_lines.append(text)
-
-        capture_handler = _PlotInfoBufferHandler(level=logging.INFO)
-        capture_handler.setFormatter(logging.Formatter("%(message)s"))
-        logger.addHandler(capture_handler)
-
-    try:
-        with CliStatus("Plotting BSA figures...", enabled=use_spinner) as task:
-            try:
-                plot_bsa(
+        t2_start = time.monotonic()
+        task2_label = "BSA plotting"
+        with reporter.task(task2_label) as task2:
+            task2.result(task=task2_label)
+            with task2.stage("Rendering BSA figures"):
+                plot_artifacts = plot_bsa(
                     raw_df=raw_df,
                     smooth_df=smooth_df,
                     bulk1_name=bulk1_name,
@@ -2015,26 +1902,39 @@ def main() -> None:
                     palette_spec=args.palette_spec,
                     logger=logger,
                 )
-            except Exception:
-                task.fail("Plotting BSA figures ...Failed")
-                raise
-            task.complete("Plotting BSA figures ...Finished")
+            for path, kind in plot_artifacts:
+                task2.artifact(path, kind)
+            has_plot_fig = any(
+                kind in {"SNP-index figure", "BSA stats figure"}
+                for _path, kind in plot_artifacts
+            )
+            task2.result(
+                status=("SUCCESS" if has_plot_fig else "SKIPPED"),
+                task=task2_label,
+                loci=len(raw_df),
+                windows=len(smooth_df),
+                time_s=max(0.0, time.monotonic() - t2_start),
+                rss_bytes=_sample_rss(),
+            )
+    except KeyboardInterrupt:
+        run_status = "CANCELLED"
+        run_error = "Interrupted by user (Ctrl+C)"
+        raise
+    except SystemExit as exc:
+        if exc.code not in (None, 0) and run_status is None:
+            run_status = "FAILED"
+        raise
+    except Exception as exc:
+        run_status = "FAILED"
+        run_error = str(exc) or exc.__class__.__name__
+        logger.error(f"Post-BSA failed: {exc}")
+        raise
     finally:
-        if capture_handler is not None:
-            logger.removeHandler(capture_handler)
-        for h, level in muted_console_handlers:
-            h.setLevel(level)
-        if plot_info_lines:
-            print("\n".join(plot_info_lines))
-
-    lt = time.localtime()
-    log_success(
-        logger,
-        "\nFinished. Total wall time: "
-        f"{max(time.time() - t_start, 0.0):.2f} seconds\n"
-        f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-        f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
-    )
+        reporter.finish(
+            status=run_status,
+            error=run_error,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+        )
 
 
 if __name__ == "__main__":

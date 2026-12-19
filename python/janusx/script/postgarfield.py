@@ -15,23 +15,16 @@ import argparse
 import logging
 import os
 import re
-import shlex
-import socket
 import sys
 import time
 from functools import lru_cache
-from typing import Optional
+from typing import Callable, Optional
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from janusx.assoc.workflow import (
-    _format_cli_finished_timestamp,
-    _gwas_terminal_config_line_max_chars,
-    _terminal_saved_result_paths,
-)
-from janusx.assoc.workflow_ui import _rich_success
+from janusx.assoc.workflow import _gwas_terminal_config_line_max_chars
 from janusx.script._common.cli_args import (
     add_common_prefix_arg,
     add_common_runtime_args,
@@ -42,22 +35,23 @@ from janusx.script._common.cli_core import (
     cli_help_formatter,
     minimal_help_epilog,
 )
-from janusx.script._common.config_render import (
-    emit_cli_config_and_log,
-    emit_cli_finished_footer,
-)
+from janusx.script._common.config_render import emit_cli_config_and_log
 from janusx.script._common.log import setup_logging
 from janusx.script._common.outprefix import apply_output_prefix_compat
 from janusx.script._common.pathcheck import (
     ensure_all_true,
     ensure_file_exists,
-    format_path_for_display,
 )
 from janusx.script._common.progress import warn_deprecated_alias_usage
+from janusx.script._common.reporting import (
+    Column,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
+)
 from janusx.script._common.threads import (
     apply_blas_thread_env,
     detect_effective_threads,
-    format_requested_thread_usage,
 )
 from janusx.script.postgwas import (
     GWASPLOT,
@@ -186,83 +180,7 @@ def _postgarfield_format_output_frame(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _postgarfield_dedupe_saved_paths(paths: list[object]) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for path in paths:
-        text = str(path or "").strip()
-        if text == "" or text in seen:
-            continue
-        seen.add(text)
-        out.append(text)
-    return out
 
-
-def _postgarfield_emit_saved_paths(logger: logging.Logger, paths: list[object]) -> None:
-    saved = _terminal_saved_result_paths(_postgarfield_dedupe_saved_paths(paths))
-    if len(saved) == 0:
-        return
-    if len(saved) == 1:
-        _rich_success(
-            logger,
-            f"Results saved to {format_path_for_display(saved[0])}",
-            use_spinner=False,
-        )
-        return
-    body = "\n".join(f"  {format_path_for_display(path)}" for path in saved)
-    _rich_success(
-        logger,
-        f"Results saved:\n{body}",
-        use_spinner=False,
-    )
-
-
-def _postgarfield_emit_finished_lines(
-    logger: logging.Logger,
-    *,
-    elapsed_sec: float,
-    finished_unix: float | None = None,
-) -> None:
-    emit_cli_finished_footer(
-        logger,
-        elapsed_sec=float(max(elapsed_sec, 0.0)),
-        finished_unix=finished_unix,
-        emit_to_stdout=True,
-    )
-
-
-def _postgarfield_invocation_command(argv: Optional[list[str]] = None) -> str:
-    tokens = [str(x) for x in (sys.argv[1:] if argv is None else argv)]
-    prog_raw = str(sys.argv[0]).strip() if len(sys.argv) > 0 else ""
-    if prog_raw == "":
-        prog_raw = "jx postgarfield"
-    try:
-        prog_parts = shlex.split(prog_raw)
-    except Exception:
-        prog_parts = [prog_raw]
-    if len(prog_parts) == 0:
-        prog_parts = ["jx", "postgarfield"]
-    return shlex.join([str(x) for x in (prog_parts + tokens)])
-
-
-def _emit_postgarfield_command_to_log(
-    logger: logging.Logger,
-    argv: Optional[list[str]] = None,
-) -> None:
-    lines = ["", "[ Command ]", f"  {_postgarfield_invocation_command(argv)}"]
-    for message in lines:
-        record = logger.makeRecord(
-            logger.name,
-            logging.INFO,
-            __file__,
-            0,
-            message,
-            args=(),
-            exc_info=None,
-        )
-        for handler in logger.handlers:
-            if isinstance(handler, logging.FileHandler):
-                handler.handle(record)
 
 
 def _postgarfield_expand_optional_files(
@@ -873,8 +791,10 @@ def _postgarfield_write_category_outputs(
     thr_p: Optional[float],
     args,
     logger: logging.Logger,
-) -> list[str]:
-    saved_paths: list[str] = []
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+) -> list[tuple[str, str]]:
+    saved_items: list[tuple[str, str]] = []
+    n_cats = len(_GARFIELD_CATEGORY_SPECS)
     background_snapshot, plotmodel = _postgarfield_snapshot_circle_background(
         background_df=background_df,
         full_chr_labels=full_chr_labels,
@@ -900,13 +820,15 @@ def _postgarfield_write_category_outputs(
         args.format,
         n_points=int(background_df.shape[0]),
     )
-    for category, category_desc in _GARFIELD_CATEGORY_SPECS:
+    for cat_idx, (category, category_desc) in enumerate(_GARFIELD_CATEGORY_SPECS, start=1):
+        if progress_callback is not None:
+            progress_callback(cat_idx - 1, n_cats, f"Plotting {category}")
         df_cat = category_frames.get(category, pd.DataFrame()).copy()
         out_tsv = os.path.join(outdir, f"{output_stem}.sig.{category}.tsv")
         circle_path = os.path.join(outdir, f"{output_stem}.sig.{category}.circle.{fmt}")
         df_cat_out = _postgarfield_format_output_frame(df_cat)
         df_cat_out.to_csv(out_tsv, sep="\t", index=False)
-        saved_paths.append(out_tsv)
+        saved_items.append((out_tsv, "Summary TSV"))
         logger.info(
             f"{os.path.basename(out_tsv)}: wrote {int(df_cat_out.shape[0])} row(s) for {category_desc}."
         )
@@ -946,16 +868,18 @@ def _postgarfield_write_category_outputs(
             show_link_colorbar=True,
         )
         _save_figure(fig_circle, circle_path)
-        saved_paths.append(circle_path)
+        saved_items.append((circle_path, "Circle plot"))
         _postgarfield_clear_circle_overlay(ax_circle)
         plt.close(fig_circle)
         logger.info(f"{os.path.basename(circle_path)}: circle plot saved.")
-    return saved_paths
+        if progress_callback is not None:
+            progress_callback(cat_idx, n_cats, f"Saved {category}")
+    return saved_items
 
 
 def main(argv: Optional[list[str]] = None) -> None:
     warn_deprecated_alias_usage(("-threshold", "--threshold"), replacement="-thr/--thr")
-    t_start = time.time()
+    t_start = time.monotonic()
 
     parser = CliArgumentParser(
         prog="jx postgarfield",
@@ -1190,124 +1114,226 @@ def main(argv: Optional[list[str]] = None) -> None:
         line_max_chars=_gwas_terminal_config_line_max_chars(60),
     )
 
-    _apply_postgwas_matplotlib_style(args)
-    anno_is_gff = _postgwas_annotation_is_gff(
-        args.anno_file,
-        annotation_kind=getattr(args, "_postgarfield_annotation_kind", None),
+    total_datasets = len(args.garfield)
+    columns = [
+        Column("dataset", "Dataset", align="left", min_width=14, max_width=24),
+        Column("groups", "Groups", align="left", fmt="int", min_width=7, optional=True, agg="sum"),
+        Column("sig", "Sig", align="left", fmt="int", min_width=5, agg="sum"),
+        Column("plots", "Plots", align="left", fmt="int", min_width=6, optional=True, agg="sum"),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=7, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+    reporter = RunReporter(
+        module="Post-GARFIELD",
+        logger=logger,
+        columns=columns,
+        total_tasks=max(1, total_datasets),
+        output_dir=out_dir,
+        output_prefix=out_stem,
+        log_path=log_path,
+        task_unit="datasets",
+        suppress_legacy_file_info=True,
+        run_start_ts=t_start,
+        progress_mode=getattr(args, "progress", None),
     )
-    gff_rust_index = (
-        _postgwas_get_gff_rust_index(str(args.anno_file), use_shared=True)
-        if anno_is_gff
-        else None
-    )
-    gff_query = (
-        None
-        if not anno_is_gff
-        else (
-            None
-            if gff_rust_index is not None
-            else _postgwas_get_gff_query(str(args.anno_file), use_shared=True)
-        )
-    )
-    bed_annotation_ctx = (
-        None
-        if anno_is_gff
-        else _build_postgwas_bed_annotation_context(
-            readanno(
-                str(args.anno_file),
-                _ANNO_DESC_KEY,
+
+    peak_rss_bytes: int | None = None
+    run_status: str | None = None
+    run_error: str | None = None
+    failed_datasets = 0
+
+    def _sample_rss() -> int | None:
+        nonlocal peak_rss_bytes
+        cur_rss, _ = get_process_rss_bytes()
+        if cur_rss is not None:
+            peak_rss_bytes = cur_rss if peak_rss_bytes is None else max(peak_rss_bytes, cur_rss)
+        return cur_rss
+
+    try:
+        _apply_postgwas_matplotlib_style(args)
+        reporter.begin_preparation()
+        with reporter.prep_stage("Building annotation index"):
+            anno_is_gff = _postgwas_annotation_is_gff(
+                args.anno_file,
                 annotation_kind=getattr(args, "_postgarfield_annotation_kind", None),
             )
-        )
-    )
-    if anno_is_gff and gff_rust_index is None and gff_query is None:
-        logger.error(f"Failed to build GFF annotation index: {args.anno_file}")
-        raise SystemExit(1)
-
-    saved_paths: list[str] = []
-    for idx, garfield_file in enumerate(list(args.garfield), start=1):
-        background_file = bg_files[idx - 1]
-        output_stem = _resolve_postgwas_output_stem(str(garfield_file), args.prefix)
-        logger.info(f"[{idx}/{len(args.garfield)}] Processing {os.path.basename(str(garfield_file))} ...")
-
-        garfield_df = pd.read_csv(str(garfield_file), sep="\t")
-        required_cols = {_GARFIELD_GROUP_COL, _GARFIELD_CHR_COL, _GARFIELD_POS_COL, _GARFIELD_P_COL}
-        missing_cols = [col for col in required_cols if col not in garfield_df.columns]
-        if len(missing_cols) > 0:
-            logger.error(
-                f"{os.path.basename(str(garfield_file))}: missing required GARFIELD columns: "
-                + ", ".join(missing_cols)
+            gff_rust_index = (
+                _postgwas_get_gff_rust_index(str(args.anno_file), use_shared=True)
+                if anno_is_gff
+                else None
             )
+            gff_query = (
+                None
+                if not anno_is_gff
+                else (
+                    None
+                    if gff_rust_index is not None
+                    else _postgwas_get_gff_query(str(args.anno_file), use_shared=True)
+                )
+            )
+            bed_annotation_ctx = (
+                None
+                if anno_is_gff
+                else _build_postgwas_bed_annotation_context(
+                    readanno(
+                        str(args.anno_file),
+                        _ANNO_DESC_KEY,
+                        annotation_kind=getattr(args, "_postgarfield_annotation_kind", None),
+                    )
+                )
+            )
+            if anno_is_gff and gff_rust_index is None and gff_query is None:
+                err_msg = f"Failed to build GFF annotation index: {args.anno_file}"
+                logger.error(err_msg)
+                run_status = "FAILED"
+                run_error = err_msg
+                raise SystemExit(1)
+        reporter.prep(f"Annotation ready: {os.path.basename(str(args.anno_file))}")
+
+        reporter.set_column_hints(
+            {"dataset": [os.path.basename(str(p)) for p in list(args.garfield)]}
+        )
+        reporter.begin_tasks()
+
+        n_steps = 1 + len(_GARFIELD_CATEGORY_SPECS)
+        for idx, garfield_file in enumerate(list(args.garfield), start=1):
+            background_file = bg_files[idx - 1]
+            output_stem = _resolve_postgwas_output_stem(str(garfield_file), args.prefix)
+            ds_label = os.path.basename(str(garfield_file))
+            task_t0 = time.monotonic()
+            with reporter.task(ds_label) as task:
+                try:
+                    logger.info(f"[{idx}/{total_datasets}] Processing {ds_label} ...")
+                    with task.stage("Loading & annotating"):
+                        task.progress(0, n_steps, stage="Loading & annotating")
+                        garfield_df = pd.read_csv(str(garfield_file), sep="\t")
+                        required_cols = {
+                            _GARFIELD_GROUP_COL,
+                            _GARFIELD_CHR_COL,
+                            _GARFIELD_POS_COL,
+                            _GARFIELD_P_COL,
+                        }
+                        missing_cols = [col for col in required_cols if col not in garfield_df.columns]
+                        if len(missing_cols) > 0:
+                            raise ValueError(
+                                f"{ds_label}: missing required GARFIELD columns: " + ", ".join(missing_cols)
+                            )
+
+                        combo_df = _postgarfield_extract_combo_rows(garfield_df)
+                        summary_df = _postgarfield_build_combo_summary(
+                            combo_df,
+                            requested_p_col=str(args.pvalue),
+                        )
+                        sig_groups, sig_thr_p, sig_rule = _postgarfield_resolve_sig_groups(
+                            summary_df,
+                            thr=args.thr,
+                            requested_p_col=str(args.pvalue),
+                        )
+                        sig_rows = combo_df.loc[
+                            combo_df[_GARFIELD_GROUP_COL].astype(str).isin(sig_groups)
+                        ].copy()
+                        annotated_df = _postgarfield_annotate_sig_rows(
+                            sig_rows,
+                            gff_query=gff_query,
+                            gff_rust_index=gff_rust_index,
+                            bed_annotation_ctx=bed_annotation_ctx,
+                            summary_df=summary_df,
+                            sig_rule=sig_rule,
+                            sig_thr_p=sig_thr_p,
+                        )
+                        category_frames = _postgarfield_build_category_frames(annotated_df)
+
+                        background_df, full_chr_labels, bg_desc = _postgarfield_load_background_table(
+                            garfield_df,
+                            gwasfile=background_file,
+                            chr_col=str(args.chr),
+                            pos_col=str(args.pos),
+                            p_col=str(args.pvalue),
+                        )
+                        if background_df.shape[0] == 0:
+                            raise ValueError(
+                                f"{ds_label}: background scatter table is empty (source={bg_desc})."
+                            )
+
+                        logger.info(
+                            f"{ds_label}: "
+                            f"combo groups={int(summary_df.shape[0])}, "
+                            f"significant groups={int(len(sig_groups))}, "
+                            f"sig_rule={sig_rule}, "
+                            f"sig_pthr={f'{float(sig_thr_p):.4g}' if sig_thr_p is not None else 'NA'}, "
+                            f"background={bg_desc}."
+                        )
+
+                    with task.stage("Writing tables & circle plots"):
+                        task.progress(1, n_steps, stage="Writing tables & circle plots")
+                        written_items = _postgarfield_write_category_outputs(
+                            category_frames,
+                            output_stem=output_stem,
+                            outdir=args.out,
+                            fmt=str(args.format),
+                            background_df=background_df,
+                            full_chr_labels=full_chr_labels,
+                            chr_col=str(args.chr),
+                            pos_col=str(args.pos),
+                            p_col=str(args.pvalue),
+                            thr_p=sig_thr_p,
+                            args=args,
+                            logger=logger,
+                            progress_callback=lambda done, total, st, _t=task: _t.progress(
+                                1 + done, 1 + total, stage=st
+                            ),
+                        )
+                    for path, kind in written_items:
+                        task.artifact(path, kind)
+                    n_plots = sum(1 for _p, k in written_items if k == "Circle plot")
+                    task.result(
+                        dataset=ds_label,
+                        groups=int(summary_df.shape[0]),
+                        sig=int(len(sig_groups)),
+                        plots=int(n_plots),
+                        time_s=max(0.0, time.monotonic() - task_t0),
+                        rss_bytes=_sample_rss(),
+                    )
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:
+                    failed_datasets += 1
+                    task.result(
+                        status="FAILED",
+                        error=str(exc) or exc.__class__.__name__,
+                        dataset=ds_label,
+                        groups=None,
+                        sig=None,
+                        plots=0,
+                        time_s=max(0.0, time.monotonic() - task_t0),
+                        rss_bytes=_sample_rss(),
+                    )
+                    reporter.warn(f"{ds_label} failed: {exc}")
+                    logger.error(f"{ds_label} failed: {exc}")
+
+        if failed_datasets > 0:
+            run_status = "FAILED" if failed_datasets == total_datasets else "PARTIAL"
+            run_error = f"{failed_datasets}/{total_datasets} dataset(s) failed"
             raise SystemExit(1)
-
-        combo_df = _postgarfield_extract_combo_rows(garfield_df)
-        summary_df = _postgarfield_build_combo_summary(
-            combo_df,
-            requested_p_col=str(args.pvalue),
+    except KeyboardInterrupt:
+        run_status = "CANCELLED"
+        run_error = "Interrupted by user (Ctrl+C)"
+        raise
+    except SystemExit as exc:
+        if exc.code not in (None, 0) and run_status is None:
+            run_status = "FAILED"
+        raise
+    except Exception as exc:
+        run_status = "FAILED"
+        run_error = str(exc) or exc.__class__.__name__
+        logger.error(f"Post-GARFIELD failed: {exc}")
+        raise
+    finally:
+        reporter.finish(
+            status=run_status,
+            error=run_error,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
         )
-        sig_groups, sig_thr_p, sig_rule = _postgarfield_resolve_sig_groups(
-            summary_df,
-            thr=args.thr,
-            requested_p_col=str(args.pvalue),
-        )
-        sig_rows = combo_df.loc[combo_df[_GARFIELD_GROUP_COL].astype(str).isin(sig_groups)].copy()
-        annotated_df = _postgarfield_annotate_sig_rows(
-            sig_rows,
-            gff_query=gff_query,
-            gff_rust_index=gff_rust_index,
-            bed_annotation_ctx=bed_annotation_ctx,
-            summary_df=summary_df,
-            sig_rule=sig_rule,
-            sig_thr_p=sig_thr_p,
-        )
-        category_frames = _postgarfield_build_category_frames(annotated_df)
-
-        background_df, full_chr_labels, bg_desc = _postgarfield_load_background_table(
-            garfield_df,
-            gwasfile=background_file,
-            chr_col=str(args.chr),
-            pos_col=str(args.pos),
-            p_col=str(args.pvalue),
-        )
-        if background_df.shape[0] == 0:
-            logger.error(
-                f"{os.path.basename(str(garfield_file))}: background scatter table is empty "
-                f"(source={bg_desc})."
-            )
-            raise SystemExit(1)
-
-        logger.info(
-            f"{os.path.basename(str(garfield_file))}: "
-            f"combo groups={int(summary_df.shape[0])}, "
-            f"significant groups={int(len(sig_groups))}, "
-            f"sig_rule={sig_rule}, "
-            f"sig_pthr={f'{float(sig_thr_p):.4g}' if sig_thr_p is not None else 'NA'}, "
-            f"background={bg_desc}."
-        )
-
-        saved_paths.extend(
-            _postgarfield_write_category_outputs(
-                category_frames,
-                output_stem=output_stem,
-                outdir=args.out,
-            fmt=str(args.format),
-            background_df=background_df,
-            full_chr_labels=full_chr_labels,
-            chr_col=str(args.chr),
-            pos_col=str(args.pos),
-            p_col=str(args.pvalue),
-                thr_p=sig_thr_p,
-                args=args,
-                logger=logger,
-            )
-        )
-
-    _postgarfield_emit_saved_paths(logger, saved_paths)
-    _postgarfield_emit_finished_lines(
-        logger,
-        elapsed_sec=(time.time() - t_start),
-        finished_unix=time.time(),
-    )
 
 
 if __name__ == "__main__":

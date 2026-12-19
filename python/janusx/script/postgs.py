@@ -32,142 +32,25 @@ from janusx.script._common.cli_core import (
     cli_help_formatter,
     minimal_help_epilog,
 )
+from janusx.script._common.config_render import emit_cli_config_and_log
 from janusx.script._common.pathcheck import (
     ensure_all_true,
     ensure_file_exists,
 )
 from janusx.script._common.log import setup_logging
 from janusx.script._common.outprefix import apply_output_prefix_compat
+from janusx.script._common.reporting import (
+    Column,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
+)
 from janusx.script._common.threads import runtime_thread_stage
 
 
 class _SilentLogger:
     def error(self, msg: str) -> None:
         _ = msg
-
-
-def _enable_windows_ansi_stream(stream: Any) -> bool:
-    if os.name != "nt":
-        return True
-    if not hasattr(stream, "isatty") or not stream.isatty():
-        return False
-    try:
-        import ctypes
-
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
-        if handle in (0, -1):
-            return False
-        mode = ctypes.c_uint32()
-        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)) == 0:
-            return False
-        enable_vt = 0x0004  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
-        if mode.value & enable_vt:
-            return True
-        return kernel32.SetConsoleMode(handle, mode.value | enable_vt) != 0
-    except Exception:
-        return False
-
-
-def _supports_live_ansi(stream: Any) -> bool:
-    if os.environ.get("NO_COLOR") is not None:
-        return False
-    if os.environ.get("TERM", "").lower() == "dumb":
-        return False
-    if not hasattr(stream, "isatty") or not stream.isatty():
-        return False
-    if os.name == "nt":
-        return _enable_windows_ansi_stream(stream)
-    return True
-
-
-class _PostGsPhasePrinter:
-    def __init__(self, ui: "_PostGsCliUI", title: str) -> None:
-        self.ui = ui
-        self.title = str(title)
-        self.child_lines = 0
-        self.ui.plain(self.title)
-
-    def ok(self, label: str, sec: float) -> None:
-        line = f"  ✔︎ {str(label):<34} [{float(sec):.1f}s]"
-        self.ui.green(line)
-        self.child_lines += 1
-
-    def note(self, text: str) -> None:
-        self.ui.plain(str(text))
-        self.child_lines += 1
-
-    def complete(self) -> None:
-        self.ui.complete_parent(self.title, self.child_lines)
-
-
-class _PostGsCliUI:
-    _GREEN = "\033[32m"
-    _RESET = "\033[0m"
-    _CLEAR_LINE = "\033[2K"
-
-    def __init__(self, stream: Any = None) -> None:
-        self.stream = stream if stream is not None else sys.stdout
-        self.live = bool(_supports_live_ansi(self.stream))
-        self.color = self.live
-
-    def _write(self, text: str) -> None:
-        self.stream.write(str(text))
-        self.stream.flush()
-
-    def _greenize(self, text: str) -> str:
-        if not self.color:
-            return str(text)
-        return f"{self._GREEN}{text}{self._RESET}"
-
-    def plain(self, text: str = "") -> None:
-        self._write(f"{text}\n")
-
-    def green(self, text: str) -> None:
-        self._write(f"{self._greenize(text)}\n")
-
-    def start_phase(self, title: str) -> _PostGsPhasePrinter:
-        return _PostGsPhasePrinter(self, title)
-
-    def complete_parent(self, title: str, child_lines: int) -> None:
-        if not self.live:
-            return
-        n = max(int(child_lines), 0)
-        total_up = n + 1
-        # Move to parent line, repaint parent in green, then return to current location.
-        self._write(f"\033[{total_up}F")
-        self._write(self._CLEAR_LINE)
-        self._write(self._greenize(title))
-        self._write("\n")
-        if n > 0:
-            self._write(f"\033[{n}E")
-
-
-class _PostGsNoopPhase:
-    def ok(self, label: str, sec: float) -> None:
-        _ = (label, sec)
-
-    def note(self, text: str) -> None:
-        _ = text
-
-    def complete(self) -> None:
-        return
-
-
-class _PostGsNoopUI:
-    def plain(self, text: str = "") -> None:
-        _ = text
-
-    def green(self, text: str) -> None:
-        _ = text
-
-    def start_phase(self, title: str) -> _PostGsNoopPhase:
-        _ = title
-        return _PostGsNoopPhase()
-
-    def complete_parent(self, title: str, child_lines: int) -> None:
-        _ = (title, child_lines)
-        return
 
 
 def _sanitize_token(text: str) -> str:
@@ -1206,49 +1089,18 @@ def _plot_and_save_trait_effect_panels(
     return True
 
 
-def _log_step_ok(logger: Any, label: str, sec: float) -> None:
-    logger.info(f"  ✔︎ {str(label):<34} [{float(sec):.1f}s]")
-
-
-def _log_step_skip(logger: Any, label: str, reason: str) -> None:
-    logger.info(f"  - {str(label):<34} [{reason}]")
-
-
-def _log_results_overview(
-    logger: Any,
-    *,
-    out_dir: str,
-    prefix: str,
-    saved_paths: list[str],
-) -> None:
-    uniq = sorted({str(p) for p in saved_paths})
-    _ = out_dir
-    _ = prefix
-    logger.info("Results saved:")
-    if len(uniq) == 0:
-        logger.info("  (none)")
-        return
-    cwd = os.getcwd()
-    for p in uniq:
-        abs_p = os.path.abspath(str(p))
-        rel_p = os.path.relpath(abs_p, start=cwd)
-        logger.info(f"  {rel_p}")
-
-
-def _log_missing_effect_hint(logger: Any, summary: dict[str, Any]) -> None:
+def _format_missing_effect_hint(summary: dict[str, Any]) -> str:
     usage = summary.get("usage", {})
     effect_pattern = str(usage.get("effect_file_pattern", "{trait}.{method}.jxmodel")).strip()
     if effect_pattern == "":
         effect_pattern = "{trait}.{method}.jxmodel"
-    logger.warning("No effect files were found in summary.json; effect plotting was skipped.")
-    logger.warning(
-        "Rerun `jx gs` with `-save-model` to export `%s`, or pass `-effect <file>` to `jx postgs`.",
-        effect_pattern,
+    return (
+        "No effect files were found in summary.json; effect plotting was skipped. "
+        f"Rerun `jx gs` with `-save-model` to export `{effect_pattern}`, or pass `-effect <file>` to `jx postgs`."
     )
 
 
-def main() -> None:
-    t_wall_start = time.monotonic()
+def build_parser() -> CliArgumentParser:
     parser = CliArgumentParser(
         prog="jx postgs",
         formatter_class=cli_help_formatter(),
@@ -1361,7 +1213,13 @@ def main() -> None:
             "(single panels, merged panels, and standalone -effect plots)."
         ),
     )
-    args, extras = parser.parse_known_args()
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    t_wall_start = time.monotonic()
+    parser = build_parser()
+    args, extras = parser.parse_known_args(argv)
     if len(extras) > 0:
         parser.error("unrecognized arguments: " + " ".join(extras))
     resolve_common_runtime(args, parser, apply_device=False)
@@ -1385,6 +1243,7 @@ def main() -> None:
     out_dir, outprefix, prefix = apply_output_prefix_compat(
         args,
         auto_prefix,
+        argv=argv,
         fallback_prefix="postgs",
     )
     os.makedirs(out_dir, mode=0o755, exist_ok=True)
@@ -1392,7 +1251,6 @@ def main() -> None:
     logger = setup_logging(log_path)
 
     fmts = _parse_formats(args.fmt)
-    saved_paths: list[str] = []
     summary_dir = str(Path(args.json).resolve().parent)
     effect_specs_by_trait = _collect_trait_effect_specs(summary, summary_dir=summary_dir)
     effect_table_cache: dict[str, pd.DataFrame] = {}
@@ -1414,218 +1272,324 @@ def main() -> None:
     effect_point_size = max(float(args.scatter_size), 0.5)
     runtime_point_size = max(10.0, effect_point_size * 62.5)
     manh_fig_size = _figsize_from_ratio(manh_ratio, base_height=4.8)
-    merged_manh_fig_size = _figsize_from_ratio(manh_ratio, base_height=5.0)
     violin_fig_size = _figsize_from_ratio(violin_ratio, base_height=6.0)
     pcctime_fig_size = _figsize_from_ratio(pcctime_ratio, base_height=6.2)
 
-    df = _summary_rows_frame(summary)
-    cv_long = _cv_accuracy_long_frame(summary)
-    trait_eval_items = sorted(df["trait"].astype(str).unique().tolist(), key=str)
-    ui = _PostGsCliUI(stream=sys.stdout)
-
-    with runtime_thread_stage(blas_threads=1, rayon_threads=1):
-        if do_pcctime or do_violin:
-            phase1 = ui.start_phase("[1/2] Generating trait-wise evaluation plots...")
-            for trait in trait_eval_items:
-                trait_s = str(trait)
-                trait_df = df[df["trait"].astype(str) == trait_s].copy()
-                if trait_df.shape[0] == 0:
-                    continue
-                trait_model_rank = _aggregate_model_ranking(trait_df)
-                trait_cv_err = _model_cv_error_frame(summary, trait=trait_s)
-                if trait_cv_err.shape[0] > 0:
-                    trait_model_rank = trait_model_rank.merge(trait_cv_err, on="model", how="left")
-
-                if cv_long.shape[0] > 0:
-                    trait_cv_long = cv_long[cv_long["Trait"].astype(str) == trait_s].copy()
-                else:
-                    trait_cv_long = cv_long
-
-                trait_out_dir = os.path.join(args.out, _sanitize_token(trait_s))
-                os.makedirs(trait_out_dir, mode=0o755, exist_ok=True)
-                trait_outprefix = os.path.join(trait_out_dir, prefix)
-
-                # Accuracy-runtime
-                if do_pcctime:
-                    step_t0 = time.time()
-                    fig = plt.figure(figsize=pcctime_fig_size, dpi=300)
-                    ax = fig.add_subplot(111)
-                    gsplot.plot_accuracy_runtime_scatter(
-                        trait_model_rank,
-                        ax=ax,
-                        palette=pcctime_palette,
-                        x_col="time_cv_mean_sec",
-                        y_col="pearsonr_cv_mean",
-                        label_col="model",
-                        point_size=runtime_point_size,
-                    )
-                    ax.set_title("")
-                    for fmt in fmts:
-                        p = f"{trait_outprefix}.accuracy_runtime.{fmt}"
-                        _save_fig(fig, p, fmt)
-                        saved_paths.append(str(p))
-                    plt.close(fig)
-                    phase1.ok(f"{trait_s} accuracy-runtime scatter", time.time() - step_t0)
-
-                # Split violin
-                if do_violin and trait_cv_long.shape[0] > 0:
-                    step_t0 = time.time()
-                    fig = plt.figure(figsize=violin_fig_size, dpi=300)
-                    ax = fig.add_subplot(111)
-                    gsplot.plot_accuracy_split_violin(
-                        trait_cv_long,
-                        ax=ax,
-                        palette=violin_palette,
-                        model_order=trait_model_rank["model"].astype(str).tolist(),
-                        model_col="Model",
-                        metric_col="Metric",
-                        value_col="Accuracy",
-                    )
-                    ax.set_title("")
-                    for fmt in fmts:
-                        p = f"{trait_outprefix}.accuracy_violin.{fmt}"
-                        _save_fig(fig, p, fmt)
-                        saved_paths.append(str(p))
-                    plt.close(fig)
-                    phase1.ok(f"{trait_s} split violin (Pearson/Spearman)", time.time() - step_t0)
-            phase1.complete()
-
-        trait_items = sorted(effect_specs_by_trait.keys(), key=str) if do_manh else []
-        if len(trait_items) == 0:
-            ui.plain("")
-            phase2_empty = ui.start_phase("[2/2] Plotting marker effects...")
-            if do_manh:
-                phase2_empty.note("  - no effect files")
-                if args.effect is None:
-                    _log_missing_effect_hint(logger, summary)
-            else:
-                phase2_empty.note("  - disabled")
-            phase2_empty.complete()
-
-        for trait in trait_items:
-            specs = effect_specs_by_trait[trait]
-            if len(specs) == 0:
-                continue
-            ui.plain("")
-            phase2 = ui.start_phase(f"[2/2] Plotting marker effects (Trait: {trait})...")
-            trait_xlabel = _trait_xlabel_text(summary, trait)
-            signed_panels: list[dict[str, Any]] = []
-            merged_parts: list[pd.DataFrame] = []
-
-            for spec in specs:
-                model_name = str(spec.get("model_display", "")).strip() or str(spec.get("method_key", "model"))
-                method_key = str(spec.get("method_key", "")).strip()
-                eff_path = str(spec.get("effect_file", "")).strip()
-                eff_col_hint = spec.get("effect_col", None)
-                label = f"{model_name} (signed effect)"
-                if eff_path == "":
-                    phase2.note(f"  - {label:<34} [no effect path]")
-                    continue
-
-                step_t0 = time.time()
-                if eff_path not in effect_table_cache:
-                    effect_table_cache[eff_path] = _load_effect_table(eff_path)
-                df_eff = effect_table_cache[eff_path]
-                hint_cols = [eff_col_hint, model_name, method_key]
-                guess_col = _guess_effect_col_by_hints(df_eff, hint_cols=hint_cols)
-                if guess_col is None:
-                    phase2.note(f"  - {label:<34} [effect column not found]")
-                    continue
-                used_col = str(guess_col)
-                signed_panels.append(
-                    {
-                        "model_name": model_name,
-                        "effect_df": df_eff,
-                        "effect_col": used_col,
-                    }
-                )
-                chr_col, pos_col = _resolve_chr_pos_cols(df_eff)
-                if chr_col is not None and pos_col is not None and used_col in df_eff.columns:
-                    part = pd.DataFrame(
-                        {
-                            "Model": model_name,
-                            "chrom": df_eff[chr_col].astype(str),
-                            "pos": pd.to_numeric(df_eff[pos_col], errors="coerce"),
-                            "Effect": pd.to_numeric(df_eff[used_col], errors="coerce"),
-                        }
-                    )
-                    part = part[
-                        np.isfinite(part["pos"].to_numpy(dtype=float))
-                        & np.isfinite(part["Effect"].to_numpy(dtype=float))
-                    ]
-                    if part.shape[0] > 0:
-                        scaled_eff, max_abs = _max_abs_scale(part["Effect"])
-                        part["Effect"] = scaled_eff
-                        if np.isfinite(max_abs):
-                            part["ScaleMaxAbs"] = float(max_abs)
-                        merged_parts.append(part)
-                phase2.ok(label, time.time() - step_t0)
-
-            merged_df: Optional[pd.DataFrame] = None
-            if len(merged_parts) > 0:
-                step_t0 = time.time()
-                merged_df = pd.concat(merged_parts, axis=0, ignore_index=True)
-                phase2.ok("Merged layered effect", time.time() - step_t0)
-            else:
-                phase2.note("  - Merged layered effect              [no valid points]")
-
-            if len(signed_panels) > 0 or (merged_df is not None and merged_df.shape[0] > 0):
-                step_t0 = time.time()
-                _plot_and_save_trait_effect_panels(
-                    trait=trait,
-                    signed_panels=signed_panels,
-                    merged_df=merged_df,
-                    palette=manh_palette,
-                    point_size=effect_point_size,
-                    subplot_size=manh_fig_size,
-                    out_prefix=outprefix,
-                    fmts=fmts,
-                    saved_paths=saved_paths,
-                    x_label=trait_xlabel,
-                    fullscatter=bool(args.fullscatter),
-                )
-                phase2.ok("Combined effect panel", time.time() - step_t0)
-            else:
-                phase2.note("  - Combined effect panel              [no valid panels]")
-            phase2.complete()
-
-        if args.effect is not None and do_manh:
-            logger.info("")
-            logger.info("[extra] Plotting standalone effect file...")
-            step_t0 = time.time()
-            eff_path = _resolve_existing_path(str(args.effect), base_dir=os.getcwd())
-            if eff_path is None:
-                raise FileNotFoundError(f"effect file not found: {args.effect}")
-            df_eff = _load_effect_table(eff_path)
-            tag = f"{outprefix}.manual"
-            _plot_and_save_effect(
-                effect_df=df_eff,
-                effect_hint=args.effect_col,
-                palette=manh_palette,
-                point_size=effect_point_size,
-                fig_size=manh_fig_size,
-                out_prefix=tag,
-                fmts=fmts,
-                saved_paths=saved_paths,
-                x_label="manual (n=NA, m=NA)",
-                fullscatter=bool(args.fullscatter),
-            )
-            _log_step_ok(logger, "Standalone signed effect", time.time() - step_t0)
-    if args.effect is not None and not do_manh:
-        logger.info("")
-        _log_step_skip(logger, "Standalone signed effect", "disabled by plot selector")
-
-    logger.info("")
-    _log_results_overview(
+    enabled_plots = [
+        name
+        for name, flag in (("pcctime", do_pcctime), ("violin", do_violin), ("manh", do_manh))
+        if flag
+    ]
+    emit_cli_config_and_log(
         logger,
-        out_dir=args.out,
-        prefix=prefix,
-        saved_paths=saved_paths,
+        module_name="Post-GS",
+        config_title="POST-GS CONFIG",
+        args=args,
+        sections=[
+            (
+                "General",
+                [
+                    ("Summary JSON", str(args.json)),
+                    ("Effect file", str(args.effect) if args.effect else "from summary.json"),
+                    ("Plot modules", ", ".join(enabled_plots) if enabled_plots else "none"),
+                    ("Formats", ", ".join(fmts)),
+                    ("Palette", str(args.palette)),
+                    ("Full scatter", "yes" if args.fullscatter else "no"),
+                ],
+            )
+        ],
+        output_prefix=outprefix,
+        command_argv=argv,
+        default_prog="jx postgs",
+        line_max_chars=60,
     )
-    from ._common.config_render import format_cli_finished_message
-    from ._common.progress import log_success
-    log_success(logger, format_cli_finished_message(time.monotonic() - t_wall_start))
+
+    postgs_columns = [
+        Column("task", "Task", align="left", min_width=14, max_width=28),
+        Column("plots", "Plots", align="left", fmt="int", min_width=6, agg="sum"),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=7, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+    reporter = RunReporter(
+        module="Post-GS",
+        logger=logger,
+        columns=postgs_columns,
+        total_tasks=1,
+        output_dir=out_dir,
+        output_prefix=prefix,
+        log_path=log_path,
+        task_unit="tasks",
+        suppress_legacy_file_info=True,
+        run_start_ts=t_wall_start,
+        progress_mode=getattr(args, "progress", None),
+    )
+
+    peak_rss_bytes: int | None = None
+    run_status: str | None = None
+    run_error: str | None = None
+
+    def _sample_rss() -> int | None:
+        nonlocal peak_rss_bytes
+        cur_rss, _ = get_process_rss_bytes()
+        if cur_rss is not None:
+            peak_rss_bytes = cur_rss if peak_rss_bytes is None else max(peak_rss_bytes, cur_rss)
+        return cur_rss
+
+    try:
+        reporter.begin_preparation()
+        df = _summary_rows_frame(summary)
+        cv_long = _cv_accuracy_long_frame(summary)
+        trait_eval_items = sorted(df["trait"].astype(str).unique().tolist(), key=str)
+        trait_items = sorted(effect_specs_by_trait.keys(), key=str) if do_manh else []
+
+        eval_tasks = [t for t in trait_eval_items if (do_pcctime or do_violin)]
+        effect_tasks = [t for t in trait_items if len(effect_specs_by_trait[t]) > 0]
+        has_standalone = bool(args.effect is not None and do_manh)
+        total_tasks = len(eval_tasks) + len(effect_tasks) + (1 if has_standalone else 0)
+        reporter.total_tasks = max(1, total_tasks)
+
+        reporter.prep(
+            f"Loaded summary: {os.path.basename(str(args.json))} "
+            f"(traits={len(trait_eval_items)}, models={int(df['model'].nunique())})"
+        )
+        if do_manh and len(effect_tasks) == 0 and args.effect is None:
+            reporter.warn(_format_missing_effect_hint(summary))
+        if args.effect is not None and not do_manh:
+            reporter.warn("Standalone effect plotting disabled by plot selector.")
+
+        task_name_hints = (
+            [f"{t} (eval)" for t in eval_tasks]
+            + [f"{t} (effects)" for t in effect_tasks]
+            + (["Standalone effect"] if has_standalone else [])
+        )
+        if task_name_hints:
+            reporter.set_column_hints({"task": task_name_hints})
+        if total_tasks > 0:
+            reporter.begin_tasks()
+
+        with runtime_thread_stage(blas_threads=1, rayon_threads=1):
+            for trait in eval_tasks:
+                trait_s = str(trait)
+                task_name = f"{trait_s} (eval)"
+                with reporter.task(task_name) as task:
+                    t_task = time.monotonic()
+                    trait_df = df[df["trait"].astype(str) == trait_s].copy()
+                    if trait_df.shape[0] == 0:
+                        task.result(
+                            status="SKIPPED",
+                            task=task_name,
+                            plots=0,
+                            time_s=max(0.0, time.monotonic() - t_task),
+                            rss_bytes=_sample_rss(),
+                        )
+                        continue
+                    trait_model_rank = _aggregate_model_ranking(trait_df)
+                    trait_cv_err = _model_cv_error_frame(summary, trait=trait_s)
+                    if trait_cv_err.shape[0] > 0:
+                        trait_model_rank = trait_model_rank.merge(trait_cv_err, on="model", how="left")
+
+                    if cv_long.shape[0] > 0:
+                        trait_cv_long = cv_long[cv_long["Trait"].astype(str) == trait_s].copy()
+                    else:
+                        trait_cv_long = cv_long
+
+                    trait_out_dir = os.path.join(args.out, _sanitize_token(trait_s))
+                    os.makedirs(trait_out_dir, mode=0o755, exist_ok=True)
+                    trait_outprefix = os.path.join(trait_out_dir, prefix)
+                    task_saved: list[str] = []
+
+                    if do_pcctime:
+                        with task.stage("Accuracy-runtime"):
+                            fig = plt.figure(figsize=pcctime_fig_size, dpi=300)
+                            ax = fig.add_subplot(111)
+                            gsplot.plot_accuracy_runtime_scatter(
+                                trait_model_rank,
+                                ax=ax,
+                                palette=pcctime_palette,
+                                x_col="time_cv_mean_sec",
+                                y_col="pearsonr_cv_mean",
+                                label_col="model",
+                                point_size=runtime_point_size,
+                            )
+                            ax.set_title("")
+                            for fmt in fmts:
+                                p = f"{trait_outprefix}.accuracy_runtime.{fmt}"
+                                _save_fig(fig, p, fmt)
+                                task_saved.append(str(p))
+                                task.artifact(str(p), "Eval plot")
+                            plt.close(fig)
+
+                    if do_violin and trait_cv_long.shape[0] > 0:
+                        with task.stage("Split violin"):
+                            fig = plt.figure(figsize=violin_fig_size, dpi=300)
+                            ax = fig.add_subplot(111)
+                            gsplot.plot_accuracy_split_violin(
+                                trait_cv_long,
+                                ax=ax,
+                                palette=violin_palette,
+                                model_order=trait_model_rank["model"].astype(str).tolist(),
+                                model_col="Model",
+                                metric_col="Metric",
+                                value_col="Accuracy",
+                            )
+                            ax.set_title("")
+                            for fmt in fmts:
+                                p = f"{trait_outprefix}.accuracy_violin.{fmt}"
+                                _save_fig(fig, p, fmt)
+                                task_saved.append(str(p))
+                                task.artifact(str(p), "Eval plot")
+                            plt.close(fig)
+
+                    task.result(
+                        task=task_name,
+                        plots=len(task_saved),
+                        time_s=max(0.0, time.monotonic() - t_task),
+                        rss_bytes=_sample_rss(),
+                    )
+
+            for trait in effect_tasks:
+                specs = effect_specs_by_trait[trait]
+                task_name = f"{trait} (effects)"
+                with reporter.task(task_name) as task:
+                    t_task = time.monotonic()
+                    trait_xlabel = _trait_xlabel_text(summary, trait)
+                    signed_panels: list[dict[str, Any]] = []
+                    merged_parts: list[pd.DataFrame] = []
+                    task_saved: list[str] = []
+
+                    with task.stage("Loading effects"):
+                        for idx_spec, spec in enumerate(specs, start=1):
+                            task.progress(idx_spec, len(specs), stage="Loading effects")
+                            model_name = (
+                                str(spec.get("model_display", "")).strip()
+                                or str(spec.get("method_key", "model"))
+                            )
+                            method_key = str(spec.get("method_key", "")).strip()
+                            eff_path = str(spec.get("effect_file", "")).strip()
+                            eff_col_hint = spec.get("effect_col", None)
+                            if eff_path == "":
+                                continue
+                            if eff_path not in effect_table_cache:
+                                effect_table_cache[eff_path] = _load_effect_table(eff_path)
+                            df_eff = effect_table_cache[eff_path]
+                            hint_cols = [eff_col_hint, model_name, method_key]
+                            guess_col = _guess_effect_col_by_hints(df_eff, hint_cols=hint_cols)
+                            if guess_col is None:
+                                continue
+                            used_col = str(guess_col)
+                            signed_panels.append(
+                                {
+                                    "model_name": model_name,
+                                    "effect_df": df_eff,
+                                    "effect_col": used_col,
+                                }
+                            )
+                            chr_col, pos_col = _resolve_chr_pos_cols(df_eff)
+                            if chr_col is not None and pos_col is not None and used_col in df_eff.columns:
+                                part = pd.DataFrame(
+                                    {
+                                        "Model": model_name,
+                                        "chrom": df_eff[chr_col].astype(str),
+                                        "pos": pd.to_numeric(df_eff[pos_col], errors="coerce"),
+                                        "Effect": pd.to_numeric(df_eff[used_col], errors="coerce"),
+                                    }
+                                )
+                                part = part[
+                                    np.isfinite(part["pos"].to_numpy(dtype=float))
+                                    & np.isfinite(part["Effect"].to_numpy(dtype=float))
+                                ]
+                                if part.shape[0] > 0:
+                                    scaled_eff, max_abs = _max_abs_scale(part["Effect"])
+                                    part["Effect"] = scaled_eff
+                                    if np.isfinite(max_abs):
+                                        part["ScaleMaxAbs"] = float(max_abs)
+                                    merged_parts.append(part)
+
+                    merged_df: Optional[pd.DataFrame] = (
+                        pd.concat(merged_parts, axis=0, ignore_index=True)
+                        if len(merged_parts) > 0
+                        else None
+                    )
+                    if len(signed_panels) > 0 or (merged_df is not None and merged_df.shape[0] > 0):
+                        with task.stage("Plotting effects"):
+                            _plot_and_save_trait_effect_panels(
+                                trait=trait,
+                                signed_panels=signed_panels,
+                                merged_df=merged_df,
+                                palette=manh_palette,
+                                point_size=effect_point_size,
+                                subplot_size=manh_fig_size,
+                                out_prefix=outprefix,
+                                fmts=fmts,
+                                saved_paths=task_saved,
+                                x_label=trait_xlabel,
+                                fullscatter=bool(args.fullscatter),
+                            )
+                        for p in task_saved:
+                            task.artifact(str(p), "Effect plot")
+                        task.result(
+                            task=task_name,
+                            plots=len(task_saved),
+                            time_s=max(0.0, time.monotonic() - t_task),
+                            rss_bytes=_sample_rss(),
+                        )
+                    else:
+                        task.result(
+                            status="SKIPPED",
+                            task=task_name,
+                            plots=0,
+                            time_s=max(0.0, time.monotonic() - t_task),
+                            rss_bytes=_sample_rss(),
+                        )
+
+            if has_standalone:
+                with reporter.task("Standalone effect") as task:
+                    t_task = time.monotonic()
+                    task_saved = []
+                    with task.stage("Plotting signed effect"):
+                        eff_path = _resolve_existing_path(str(args.effect), base_dir=os.getcwd())
+                        if eff_path is None:
+                            raise FileNotFoundError(f"effect file not found: {args.effect}")
+                        df_eff = _load_effect_table(eff_path)
+                        tag = f"{outprefix}.manual"
+                        _plot_and_save_effect(
+                            effect_df=df_eff,
+                            effect_hint=args.effect_col,
+                            palette=manh_palette,
+                            point_size=effect_point_size,
+                            fig_size=manh_fig_size,
+                            out_prefix=tag,
+                            fmts=fmts,
+                            saved_paths=task_saved,
+                            x_label="manual (n=NA, m=NA)",
+                            fullscatter=bool(args.fullscatter),
+                        )
+                    for p in task_saved:
+                        task.artifact(str(p), "Effect plot")
+                    task.result(
+                        task="Standalone effect",
+                        plots=len(task_saved),
+                        time_s=max(0.0, time.monotonic() - t_task),
+                        rss_bytes=_sample_rss(),
+                    )
+    except KeyboardInterrupt:
+        run_status = "CANCELLED"
+        run_error = "Interrupted by user (Ctrl+C)"
+        raise
+    except Exception as exc:
+        run_status = "FAILED"
+        run_error = str(exc) or exc.__class__.__name__
+        raise
+    finally:
+        reporter.finish(
+            status=run_status,
+            error=run_error,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+        )
 
 
 if __name__ == "__main__":
+    from janusx.script._common.interrupt import install_interrupt_handlers
+
+    install_interrupt_handlers()
     main()

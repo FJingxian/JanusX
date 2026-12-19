@@ -34,7 +34,6 @@ import json
 import logging
 import math
 import os
-import socket
 import sys
 import time
 from pathlib import Path
@@ -66,7 +65,12 @@ from ._common.cli_args import add_common_runtime_args, resolve_common_runtime
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.config_render import emit_cli_config_and_log
 from ._common.log import setup_logging
-from ._common.progress import CliStatus, log_success
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
+)
 
 _SUPPORTED_FORMATS = ("png", "pdf", "svg", "tif")
 _UNCALLED_COLOR = "#FFFFFF"
@@ -1919,11 +1923,20 @@ def build_parser() -> CliArgumentParser:
     return parser
 
 
+def _postibd_artifact_kind(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix == ".map":
+        return "Genetic map"
+    if suffix in {".tsv", ".txt", ".csv"}:
+        return "Summary table"
+    return "Figure"
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    t0 = time.monotonic()
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     resolve_common_runtime(args, parser, apply_device=False)
-    use_spinner = bool(getattr(sys.stdout, "isatty", lambda: False)())
 
     if args.window_mb <= 0.0 or not math.isfinite(args.window_mb):
         parser.error("--window-mb must be a positive finite number.")
@@ -1990,48 +2003,80 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         line_max_chars=60,
     )
 
-    t0 = time.perf_counter()
-    parent_groups: dict[str, str] = {}
-    if args.group:
-        group_path = safe_expanduser(str(args.group))
-        if not group_path.is_file():
-            raise FileNotFoundError(f"Ancestry group file not found: {args.group}")
-        parent_groups = _read_parent_group_file(group_path)
-
-    paper_zoom_samples = (
-        [s.strip() for s in str(args.paper_zoom_samples).split(",") if s.strip()]
-        if args.paper_zoom_samples
-        else []
-    )
-    raw_samples = (
-        [s.strip() for s in str(args.samples).split(",") if s.strip()]
-        if args.samples
-        else []
-    )
-    mosaic_samples = list(dict.fromkeys([*raw_samples, *paper_zoom_samples]))
-    mosaic_chroms = (
-        [s.strip() for s in str(args.chrom).split(",") if s.strip()]
-        if args.chrom
-        else []
+    n_tasks = int(want_recomb) + int(want_segregation) + int(want_mosaic)
+    columns = [
+        Column("task", "Task", align="left", min_width=14, max_width=24),
+        Column("outputs", "Outputs", align="left", fmt="int", min_width=7, optional=True, agg="sum"),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=7, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+    reporter = RunReporter(
+        module="Post-IBD",
+        logger=logger,
+        columns=columns,
+        total_tasks=max(1, n_tasks),
+        output_dir=str(out_prefix.parent),
+        output_prefix=out_prefix.name,
+        log_path=str(log_path),
+        task_unit="tasks",
+        suppress_legacy_file_info=True,
+        run_start_ts=t0,
+        progress_mode=getattr(args, "progress", None),
     )
 
-    rust_opts = {
-        "input": str(input_path),
-        "window_bp": max(1, int(round(float(args.window_mb) * 1_000_000.0))),
-        "min_window_coverage": float(args.min_window_coverage),
-        "want_recomb": want_recomb,
-        "want_segregation": want_segregation,
-        "want_mosaic": want_mosaic,
-        "mosaic_samples": mosaic_samples,
-        "max_mosaic_samples": max(1, int(args.max_samples)),
-        "mosaic_chroms": mosaic_chroms,
-        "pop_mosaic_bins": max(20, int(args.pop_bins)),
-        "max_pop_samples": max(0, int(args.max_pop_samples)),
-        "parent_groups": parent_groups,
-    }
+    peak_rss_bytes: int | None = None
+    run_status: str | None = None
+    run_error: str | None = None
 
-    with CliStatus("Reading .jhibd sparse archive & aggregating metrics...", enabled=use_spinner) as task:
-        try:
+    def _sample_rss() -> int | None:
+        nonlocal peak_rss_bytes
+        cur_rss, _ = get_process_rss_bytes()
+        if cur_rss is not None:
+            peak_rss_bytes = cur_rss if peak_rss_bytes is None else max(peak_rss_bytes, cur_rss)
+        return cur_rss
+
+    try:
+        reporter.begin_preparation()
+        with reporter.prep_stage("Reading .jhibd sparse archive"):
+            parent_groups: dict[str, str] = {}
+            if args.group:
+                group_path = safe_expanduser(str(args.group))
+                if not group_path.is_file():
+                    raise FileNotFoundError(f"Ancestry group file not found: {args.group}")
+                parent_groups = _read_parent_group_file(group_path)
+
+            paper_zoom_samples = (
+                [s.strip() for s in str(args.paper_zoom_samples).split(",") if s.strip()]
+                if args.paper_zoom_samples
+                else []
+            )
+            raw_samples = (
+                [s.strip() for s in str(args.samples).split(",") if s.strip()]
+                if args.samples
+                else []
+            )
+            mosaic_samples = list(dict.fromkeys([*raw_samples, *paper_zoom_samples]))
+            mosaic_chroms = (
+                [s.strip() for s in str(args.chrom).split(",") if s.strip()]
+                if args.chrom
+                else []
+            )
+
+            rust_opts = {
+                "input": str(input_path),
+                "window_bp": max(1, int(round(float(args.window_mb) * 1_000_000.0))),
+                "min_window_coverage": float(args.min_window_coverage),
+                "want_recomb": want_recomb,
+                "want_segregation": want_segregation,
+                "want_mosaic": want_mosaic,
+                "mosaic_samples": mosaic_samples,
+                "max_mosaic_samples": max(1, int(args.max_samples)),
+                "mosaic_chroms": mosaic_chroms,
+                "pop_mosaic_bins": max(20, int(args.pop_bins)),
+                "max_pop_samples": max(0, int(args.max_pop_samples)),
+                "parent_groups": parent_groups,
+            }
+
             if not hasattr(jxrs, "haploid_ibd_post_extract"):
                 raise RuntimeError(
                     "Compiled Rust extension is missing `haploid_ibd_post_extract`; "
@@ -2046,117 +2091,136 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "please rebuild the JanusX Rust extension."
                     )
                 if not data["grouped_parents"]:
-                    logger.warning(
-                        "None of the %d reference parent IDs matched entries in the group file; "
-                        "keeping individual founder labels.",
-                        int(data["n_reference_samples"]),
+                    reporter.warn(
+                        f"None of the {int(data['n_reference_samples'])} reference parent IDs matched "
+                        "entries in the group file; keeping individual founder labels."
                     )
             if want_mosaic and mosaic_chroms and not data["pop_mosaics"]:
                 raise ValueError(
                     f"No ancestry data to plot for --chrom {','.join(mosaic_chroms)}."
                 )
-        except Exception:
-            task.fail("Reading .jhibd sparse archive ...Failed")
-            raise
-        task.complete("Reading .jhibd sparse archive ...Finished")
 
-    if bool(data.get("grouped_parents", False)):
-        logger.info(
-            "Loaded %s: %d lines, %d founders (%d ancestry categories), %d chroms, %d ancestry segments.",
-            input_path.name,
-            int(data["n_target_samples"]),
-            int(data["n_reference_samples"]),
-            len(data["reference_sample_ids"]),
-            len(data["chrom_names"]),
-            int(data["total_segments"]),
+            if bool(data.get("grouped_parents", False)):
+                logger.info(
+                    "Loaded %s: %d lines, %d founders (%d ancestry categories), %d chroms, %d ancestry segments.",
+                    input_path.name,
+                    int(data["n_target_samples"]),
+                    int(data["n_reference_samples"]),
+                    len(data["reference_sample_ids"]),
+                    len(data["chrom_names"]),
+                    int(data["total_segments"]),
+                )
+            else:
+                logger.info(
+                    "Loaded %s: %d lines, %d founders, %d chroms, %d ancestry segments.",
+                    input_path.name,
+                    int(data["n_target_samples"]),
+                    int(data["n_reference_samples"]),
+                    len(data["chrom_names"]),
+                    int(data["total_segments"]),
+                )
+
+            if args.split_uncalled and not bool(data.get("has_divergent_classification", False)):
+                reporter.warn(
+                    "--split-uncalled requested, but archive lacks Out-of-panel/Missing classification; "
+                    "rendering merged Uncalled in white."
+                )
+
+            ext_map = None
+            if args.map:
+                map_path = safe_expanduser(str(args.map))
+                if not map_path.is_file():
+                    raise FileNotFoundError(f"Genetic map file not found: {args.map}")
+                ext_map = _read_plink_map(map_path)
+
+            parent_colors = _build_parent_colors(len(data["reference_sample_ids"]))
+            sample_qc_rows: list[dict[str, Any]] = list(data.get("sample_qc", []))
+            if sample_qc_rows:
+                qc_path = Path(f"{out_prefix}.sample_qc.tsv")
+                qc_sorted = sorted(
+                    sample_qc_rows,
+                    key=lambda r: (
+                        -float(r.get("out_of_panel_frac", 0.0)),
+                        -float(r.get("missing_frac", 0.0)),
+                        str(r.get("sample_id", "")),
+                    ),
+                )
+                with qc_path.open("w", encoding="utf-8") as fh:
+                    fh.write(
+                        "sample_id\tn_haps\tcalled_frac\tout_of_panel_frac\tmissing_frac\ttotal_breakpoints\n"
+                    )
+                    for r in qc_sorted:
+                        fh.write(
+                            f"{r['sample_id']}\t{int(r['n_haps'])}\t"
+                            f"{float(r['called_frac']):.6f}\t{float(r['out_of_panel_frac']):.6f}\t"
+                            f"{float(r['missing_frac']):.6f}\t{int(r['total_breakpoints'])}\n"
+                        )
+                reporter.artifacts.add(str(qc_path), "Sample QC")
+                logger.info("Sample QC table written: %s", qc_path)
+
+        reporter.prep(
+            f"Loaded {input_path.name} ({int(data['n_target_samples']):,} lines, "
+            f"{len(data['chrom_names'])} chroms)"
         )
-    else:
-        logger.info(
-            "Loaded %s: %d lines, %d founders, %d chroms, %d ancestry segments.",
-            input_path.name,
-            int(data["n_target_samples"]),
-            int(data["n_reference_samples"]),
-            len(data["chrom_names"]),
-            int(data["total_segments"]),
+
+        combine_recomb_mosaic = bool(
+            not args.paper_style
+            and want_recomb
+            and want_mosaic
+            and data.get("recomb_windows")
+            and data.get("pop_mosaics")
         )
+        recomb_ctx: Optional[dict[str, Any]] = None
 
-    if args.split_uncalled and not bool(data.get("has_divergent_classification", False)):
-        logger.warning(
-            "--split-uncalled requested, but archive lacks Out-of-panel/Missing classification; "
-            "rendering merged Uncalled in white."
-        )
+        task_hints: list[str] = []
+        if want_recomb:
+            task_hints.append("Recombination")
+        if want_segregation:
+            task_hints.append("Segregation")
+        if want_mosaic:
+            if args.paper_style:
+                task_hints.append("Paper mosaic")
+            else:
+                task_hints.append("Recomb + mosaic" if combine_recomb_mosaic else "Chromosome mosaic")
+        if task_hints:
+            reporter.set_column_hints({"task": task_hints})
+        reporter.begin_tasks()
 
-    ext_map = None
-    if args.map:
-        map_path = safe_expanduser(str(args.map))
-        if not map_path.is_file():
-            raise FileNotFoundError(f"Genetic map file not found: {args.map}")
-        ext_map = _read_plink_map(map_path)
-
-    parent_colors = _build_parent_colors(len(data["reference_sample_ids"]))
-    all_outputs: list[Path] = []
-
-    sample_qc_rows: list[dict[str, Any]] = list(data.get("sample_qc", []))
-    if sample_qc_rows:
-        qc_path = Path(f"{out_prefix}.sample_qc.tsv")
-        qc_sorted = sorted(
-            sample_qc_rows,
-            key=lambda r: (
-                -float(r.get("out_of_panel_frac", 0.0)),
-                -float(r.get("missing_frac", 0.0)),
-                str(r.get("sample_id", "")),
-            ),
-        )
-        with qc_path.open("w", encoding="utf-8") as fh:
-            fh.write(
-                "sample_id\tn_haps\tcalled_frac\tout_of_panel_frac\tmissing_frac\ttotal_breakpoints\n"
+        if want_recomb:
+            task_label = "Recombination"
+            task_t0 = time.monotonic()
+            stage_msg = (
+                "Computing tables & empirical map"
+                if combine_recomb_mosaic
+                else "Computing map & hotspot plot"
             )
-            for r in qc_sorted:
-                fh.write(
-                    f"{r['sample_id']}\t{int(r['n_haps'])}\t"
-                    f"{float(r['called_frac']):.6f}\t{float(r['out_of_panel_frac']):.6f}\t"
-                    f"{float(r['missing_frac']):.6f}\t{int(r['total_breakpoints'])}\n"
+            with reporter.task(task_label) as task:
+                with task.stage(stage_msg):
+                    recomb_paths, recomb_ctx = _run_recomb_outputs(
+                        data=data,
+                        out_prefix=out_prefix,
+                        fmt=args.fmt,
+                        dpi=args.dpi,
+                        ext_map=ext_map,
+                        generations=args.generations,
+                        logger=logger,
+                        write_plot=not combine_recomb_mosaic,
+                    )
+                for p in recomb_paths:
+                    task.artifact(str(p), _postibd_artifact_kind(p))
+                task.result(
+                    task=task_label,
+                    outputs=len(recomb_paths),
+                    time_s=max(0.0, time.monotonic() - task_t0),
+                    rss_bytes=_sample_rss(),
                 )
-        all_outputs.append(qc_path)
-        logger.info("Sample QC table written: %s", qc_path)
-    combine_recomb_mosaic = bool(
-        not args.paper_style
-        and want_recomb
-        and want_mosaic
-        and data.get("recomb_windows")
-        and data.get("pop_mosaics")
-    )
-    recomb_ctx: Optional[dict[str, Any]] = None
 
-    if want_recomb:
-        status_msg = (
-            "Computing recombination rate tables & empirical map..."
-            if combine_recomb_mosaic
-            else "Generating recombination rate map & hotspot plot..."
-        )
-        with CliStatus(status_msg, enabled=use_spinner) as task:
-            try:
-                recomb_paths, recomb_ctx = _run_recomb_outputs(
-                    data=data,
-                    out_prefix=out_prefix,
-                    fmt=args.fmt,
-                    dpi=args.dpi,
-                    ext_map=ext_map,
-                    generations=args.generations,
-                    logger=logger,
-                    write_plot=not combine_recomb_mosaic,
-                )
-                all_outputs.extend(recomb_paths)
-            except Exception:
-                task.fail("Generating recombination outputs ...Failed")
-                raise
-            task.complete("Generating recombination outputs ...Finished")
-
-    if want_segregation:
-        with CliStatus("Generating founder contribution table & plot...", enabled=use_spinner) as task:
-            try:
-                all_outputs.extend(
-                    _run_segregation_outputs(
+        if want_segregation:
+            task_label = "Segregation"
+            task_t0 = time.monotonic()
+            with reporter.task(task_label) as task:
+                with task.stage("Computing founder contributions"):
+                    seg_paths = _run_segregation_outputs(
                         data=data,
                         out_prefix=out_prefix,
                         fmt=args.fmt,
@@ -2164,24 +2228,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         parent_colors=parent_colors,
                         logger=logger,
                     )
+                for p in seg_paths:
+                    task.artifact(str(p), _postibd_artifact_kind(p))
+                task.result(
+                    task=task_label,
+                    outputs=len(seg_paths),
+                    time_s=max(0.0, time.monotonic() - task_t0),
+                    rss_bytes=_sample_rss(),
                 )
-            except Exception:
-                task.fail("Generating founder contribution outputs ...Failed")
-                raise
-            task.complete("Generating founder contribution outputs ...Finished")
 
-    if want_mosaic:
-        if args.paper_style:
-            order_override = None
-            if args.paper_parent_order:
-                order_path = safe_expanduser(str(args.paper_parent_order))
-                if not order_path.is_file():
-                    raise FileNotFoundError(f"Paper parent order file not found: {args.paper_parent_order}")
-                order_override = _read_paper_parent_order_file(order_path)
-            with CliStatus("Rendering Fig. S5 paper-style mosaic...", enabled=use_spinner) as task:
-                try:
-                    all_outputs.extend(
-                        _run_paper_mosaic_outputs(
+        if want_mosaic:
+            if args.paper_style:
+                order_override = None
+                if args.paper_parent_order:
+                    order_path = safe_expanduser(str(args.paper_parent_order))
+                    if not order_path.is_file():
+                        raise FileNotFoundError(
+                            f"Paper parent order file not found: {args.paper_parent_order}"
+                        )
+                    order_override = _read_paper_parent_order_file(order_path)
+                task_label = "Paper mosaic"
+                task_t0 = time.monotonic()
+                with reporter.task(task_label) as task:
+                    with task.stage("Rendering Fig. S5 mosaic"):
+                        mosaic_paths = _run_paper_mosaic_outputs(
                             data=data,
                             out_prefix=out_prefix,
                             fmt=args.fmt,
@@ -2192,21 +2262,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             logger=logger,
                             split_uncalled=bool(args.split_uncalled),
                         )
+                    for p in mosaic_paths:
+                        task.artifact(str(p), _postibd_artifact_kind(p))
+                    task.result(
+                        task=task_label,
+                        outputs=len(mosaic_paths),
+                        time_s=max(0.0, time.monotonic() - task_t0),
+                        rss_bytes=_sample_rss(),
                     )
-                except Exception:
-                    task.fail("Rendering Fig. S5 paper-style mosaic ...Failed")
-                    raise
-                task.complete("Rendering Fig. S5 paper-style mosaic ...Finished")
-        else:
-            mosaic_status = (
-                "Rendering aligned recombination + chromosome mosaic figure..."
-                if combine_recomb_mosaic
-                else "Rendering chromosome mosaic paintings..."
-            )
-            with CliStatus(mosaic_status, enabled=use_spinner) as task:
-                try:
-                    all_outputs.extend(
-                        _run_mosaic_outputs(
+            else:
+                task_label = "Recomb + mosaic" if combine_recomb_mosaic else "Chromosome mosaic"
+                task_t0 = time.monotonic()
+                stage_msg = (
+                    "Rendering aligned recomb + mosaic"
+                    if combine_recomb_mosaic
+                    else "Rendering chromosome mosaic"
+                )
+                with reporter.task(task_label) as task:
+                    with task.stage(stage_msg):
+                        mosaic_paths = _run_mosaic_outputs(
                             data=data,
                             out_prefix=out_prefix,
                             fmt=args.fmt,
@@ -2219,22 +2293,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             generations=args.generations,
                             split_uncalled=bool(args.split_uncalled),
                         )
+                    for p in mosaic_paths:
+                        task.artifact(str(p), _postibd_artifact_kind(p))
+                    task.result(
+                        task=task_label,
+                        outputs=len(mosaic_paths),
+                        time_s=max(0.0, time.monotonic() - task_t0),
+                        rss_bytes=_sample_rss(),
                     )
-                except Exception:
-                    task.fail("Rendering chromosome mosaic paintings ...Failed")
-                    raise
-                task.complete("Rendering chromosome mosaic paintings ...Finished")
-
-    elapsed = max(0.0, time.perf_counter() - t0)
-    lt = time.localtime()
-    log_success(
-        logger,
-        f"\nFinished. Total wall time: {elapsed:.2f} seconds\n"
-        f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-        f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}",
-    )
+    except KeyboardInterrupt:
+        run_status = "CANCELLED"
+        run_error = "Interrupted by user (Ctrl+C)"
+        raise
+    except SystemExit as exc:
+        if exc.code not in (None, 0) and run_status is None:
+            run_status = "FAILED"
+        raise
+    except Exception as exc:
+        run_status = "FAILED"
+        run_error = str(exc) or exc.__class__.__name__
+        logger.error("Post-IBD failed: %s", exc)
+        raise
+    finally:
+        reporter.finish(
+            status=run_status,
+            error=run_error,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+        )
     return 0
 
 
 if __name__ == "__main__":
+    from janusx.script._common.interrupt import install_interrupt_handlers
+
+    install_interrupt_handlers()
     raise SystemExit(main())

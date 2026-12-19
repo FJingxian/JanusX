@@ -535,6 +535,7 @@ static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 struct StagedOutputs {
     tsv_tmp: PathBuf,
     json_tmp: PathBuf,
+    tsv_bak: PathBuf,
     committed: bool,
 }
 
@@ -545,28 +546,78 @@ impl StagedOutputs {
         let suffix = format!("tmp.{pid}.{seq}");
         let tsv_tmp = PathBuf::from(format!("{}.{suffix}", tsv_path.display()));
         let json_tmp = PathBuf::from(format!("{}.{suffix}", json_path.display()));
+        let tsv_bak = PathBuf::from(format!("{}.bak.{pid}.{seq}", tsv_path.display()));
         Self {
             tsv_tmp,
             json_tmp,
+            tsv_bak,
             committed: false,
         }
     }
 
+    fn backup_existing_tsv(&self, tsv_path: &Path) -> Result<bool, String> {
+        if !tsv_path.exists() {
+            return Ok(false);
+        }
+        if fs::hard_link(tsv_path, &self.tsv_bak).is_err() {
+            fs::copy(tsv_path, &self.tsv_bak).map_err(|e| {
+                format!(
+                    "backup CT TSV {} -> {}: {e}",
+                    tsv_path.display(),
+                    self.tsv_bak.display()
+                )
+            })?;
+        }
+        Ok(true)
+    }
+
     fn commit(&mut self, tsv_path: &Path, json_path: &Path) -> Result<(), String> {
-        fs::rename(&self.tsv_tmp, tsv_path).map_err(|e| {
-            format!(
+        self.commit_with(tsv_path, json_path, |src, dst| fs::rename(src, dst))
+    }
+
+    fn commit_with<F>(
+        &mut self,
+        tsv_path: &Path,
+        json_path: &Path,
+        mut rename_fn: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&Path, &Path) -> std::io::Result<()>,
+    {
+        let had_tsv = self.backup_existing_tsv(tsv_path)?;
+        if let Err(e) = rename_fn(&self.tsv_tmp, tsv_path) {
+            if had_tsv {
+                let _ = fs::remove_file(&self.tsv_bak);
+            }
+            return Err(format!(
                 "publish CT TSV {} -> {}: {e}",
                 self.tsv_tmp.display(),
                 tsv_path.display()
-            )
-        })?;
-        fs::rename(&self.json_tmp, json_path).map_err(|e| {
-            format!(
+            ));
+        }
+        if let Err(e) = rename_fn(&self.json_tmp, json_path) {
+            let rollback_err = if had_tsv {
+                fs::rename(&self.tsv_bak, tsv_path).err()
+            } else {
+                fs::remove_file(tsv_path).err()
+            };
+            if let Some(rb) = rollback_err {
+                return Err(format!(
+                    "publish CT JSON {} -> {}: {e} (and failed to roll back TSV {}: {rb})",
+                    self.json_tmp.display(),
+                    json_path.display(),
+                    tsv_path.display()
+                ));
+            }
+            return Err(format!(
                 "publish CT JSON {} -> {}: {e}",
                 self.json_tmp.display(),
                 json_path.display()
-            )
-        })?;
+            ));
+        }
+        if had_tsv {
+            let _ = fs::remove_file(&self.tsv_bak);
+        }
         self.committed = true;
         Ok(())
     }
@@ -577,6 +628,7 @@ impl Drop for StagedOutputs {
         if !self.committed {
             let _ = fs::remove_file(&self.tsv_tmp);
             let _ = fs::remove_file(&self.json_tmp);
+            let _ = fs::remove_file(&self.tsv_bak);
         }
     }
 }
@@ -1791,49 +1843,7 @@ pub(crate) fn ct_run<'py>(
                     n_pwald_dd_testable,
                 ))
             }
-            Err(error) => {
-                let timings = make_profile_timings(
-                    profile_timings,
-                    started.elapsed(),
-                    input_prepare_duration,
-                    global_null_duration,
-                    scan_duration,
-                    &candidate_profile,
-                    final_tsv_flush_duration,
-                    None,
-                );
-                let failed = build_summary(
-                    "failed",
-                    Some(&error),
-                    model_kind,
-                    condition_mode,
-                    dxd_mode,
-                    phenotype,
-                    source_summary,
-                    &sample_ids,
-                    window_bp,
-                    core_bp,
-                    topk,
-                    snp_maf,
-                    snp_geno,
-                    scan_config.pair_qc,
-                    alpha,
-                    threads,
-                    &global_null,
-                    None,
-                    n_rows,
-                    n_pwald1_testable,
-                    n_pwald2_testable,
-                    n_pwald_dd_testable,
-                    started.elapsed().as_secs_f64(),
-                    timings,
-                );
-                write_json(&staged.json_tmp, &failed).map_err(rust_error)?;
-                staged.commit(&tsv_path, &json_path).map_err(rust_error)?;
-                Err(PyRuntimeError::new_err(format!(
-                    "CT scan failed; partial TSV and failed JSON written: {error}"
-                )))
-            }
+            Err(error) => Err(PyRuntimeError::new_err(format!("CT scan failed: {error}"))),
         }
     })?;
     let result = PyDict::new(py);
@@ -2193,5 +2203,85 @@ mod tests {
             serde_json::Value::Null
         );
         assert_eq!(dxd_summary["results"]["testable_rows"], 2);
+    }
+
+    #[test]
+    fn staged_outputs_commit_rolls_back_tsv_when_json_publish_fails() {
+        let unique = format!(
+            "janusx_ct_staged_rollback_{}_{}",
+            std::process::id(),
+            super::STAGING_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: prior official TSV and JSON exist; second rename fails -> both restored.
+        let tsv_path = dir.join("run.ct.tsv");
+        let json_path = dir.join("run.ct.json");
+        std::fs::write(&tsv_path, b"old_tsv_content\n").unwrap();
+        std::fs::write(&json_path, b"{\"status\":\"complete\"}\n").unwrap();
+        {
+            let mut staged = super::StagedOutputs::new(&tsv_path, &json_path);
+            std::fs::write(&staged.tsv_tmp, b"new_tsv_content\n").unwrap();
+            std::fs::write(&staged.json_tmp, b"{\"status\":\"new\"}\n").unwrap();
+            let err = staged
+                .commit_with(&tsv_path, &json_path, |src, dst| {
+                    if dst == json_path.as_path() {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "injected json rename failure",
+                        ))
+                    } else {
+                        std::fs::rename(src, dst)
+                    }
+                })
+                .unwrap_err();
+            assert!(err.contains("publish CT JSON"), "unexpected error: {err}");
+        }
+        assert_eq!(std::fs::read(&tsv_path).unwrap(), b"old_tsv_content\n");
+        assert_eq!(
+            std::fs::read(&json_path).unwrap(),
+            b"{\"status\":\"complete\"}\n"
+        );
+
+        // Case 2: fresh prefix (no prior files); second rename fails -> orphan TSV removed.
+        let fresh_tsv = dir.join("fresh.ct.tsv");
+        let fresh_json = dir.join("fresh.ct.json");
+        {
+            let mut staged = super::StagedOutputs::new(&fresh_tsv, &fresh_json);
+            std::fs::write(&staged.tsv_tmp, b"fresh_tsv_content\n").unwrap();
+            std::fs::write(&staged.json_tmp, b"{\"status\":\"new\"}\n").unwrap();
+            let err = staged
+                .commit_with(&fresh_tsv, &fresh_json, |src, dst| {
+                    if dst == fresh_json.as_path() {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "injected json rename failure",
+                        ))
+                    } else {
+                        std::fs::rename(src, dst)
+                    }
+                })
+                .unwrap_err();
+            assert!(err.contains("publish CT JSON"), "unexpected error: {err}");
+        }
+        assert!(
+            !fresh_tsv.exists(),
+            "orphan fresh TSV should be rolled back"
+        );
+        assert!(!fresh_json.exists());
+
+        // Verify zero leftover .tmp.* or .bak.* files in dir.
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp.") || name.contains(".bak."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover staging files: {leftovers:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

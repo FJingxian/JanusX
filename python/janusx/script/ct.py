@@ -6,9 +6,11 @@ import argparse
 import csv
 import gzip
 import logging
+import os
 import re
+import time
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 
@@ -23,7 +25,16 @@ from ._common.cli_args import (
     resolve_common_runtime,
 )
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
+from ._common.config_render import emit_cli_config_and_log
+from ._common.log import setup_logging
 from ._common.outprefix import validate_output_prefix_arg
+from ._common.pathcheck import format_path_for_display
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
+)
 
 
 def build_parser() -> CliArgumentParser:
@@ -540,96 +551,170 @@ def _trait_output_prefix(
     return f"{prefix}.{trait_index + 1:04d}.{slug}"
 
 
-def _run(args: argparse.Namespace, logger: logging.Logger) -> int:
-    import time
-    t_wall_start = time.monotonic()
+def _run(
+    args: argparse.Namespace,
+    logger: logging.Logger,
+    *,
+    reporter: RunReporter | None = None,
+    sample_rss: Callable[[], int | None] | None = None,
+) -> int:
     from janusx import janusx as jxrs
 
-    source_args = _resolve_source_args(args)
-    source_kind = str(source_args["kind"])
-    source_ids = read_source_ids(
-        source_kind,
-        args.vcf,
-        hmp_path=args.hmp,
-        cross_path=source_args["cross_path"],
-    )
-    phenotype, all_covariates, all_covariate_ids = _load_gwas_tables(args, source_ids, logger)
-    if phenotype.shape[1] == 0:
-        raise ValueError("no phenotype traits were selected")
+    from contextlib import nullcontext
 
-    if args.model == "fvlmm" and Path(args.grm).suffix.lower() != ".npy":
-        raise ValueError("CT FvLMM v1 accepts .npy GRMs only; this avoids creating a conversion cache")
+    prep_ctx = (
+        reporter.prep_stage("Loading genotype source and phenotype tables")
+        if reporter is not None
+        else nullcontext()
+    )
+    with prep_ctx:
+        source_args = _resolve_source_args(args)
+        source_kind = str(source_args["kind"])
+        source_ids = read_source_ids(
+            source_kind,
+            args.vcf,
+            hmp_path=args.hmp,
+            cross_path=source_args["cross_path"],
+        )
+        phenotype, all_covariates, all_covariate_ids = _load_gwas_tables(args, source_ids, logger)
+        if phenotype.shape[1] == 0:
+            raise ValueError("no phenotype traits were selected")
+
+        if args.model == "fvlmm" and Path(args.grm).suffix.lower() != ".npy":
+            raise ValueError("CT FvLMM v1 accepts .npy GRMs only; this avoids creating a conversion cache")
+
+    if reporter is not None:
+        reporter.total_tasks = int(phenotype.shape[1])
+        trait_preview = ", ".join(str(c) for c in phenotype.columns[:5])
+        if phenotype.shape[1] > 5:
+            trait_preview += ", ..."
+        reporter.prep(f"Genotype source ({source_kind}): {len(source_ids):,} sample(s)")
+        reporter.prep(f"Selected traits: {phenotype.shape[1]} ({trait_preview})")
+        if sample_rss is not None:
+            sample_rss()
+        reporter.begin_tasks()
 
     multiple_traits = phenotype.shape[1] > 1
     for trait_index, trait in enumerate(phenotype.columns):
+        trait_label = str(trait)
         if all_covariates is None:
             covariate_ids = None
             covariates = None
         else:
             covariate_ids = np.asarray(all_covariate_ids, dtype=str).tolist()
             covariates = np.asarray(all_covariates, dtype=np.float64)
-        sample_ids, y, cov = select_complete_samples(
-            source_ids,
-            phenotype.index.astype(str).tolist(),
-            phenotype[trait].to_numpy(dtype=np.float64),
-            covariate_ids,
-            covariates,
-        )
-        aligned_grm = None
-        if args.model == "fvlmm":
-            from ._common.grmio import load_and_align_grm
 
-            aligned_grm, grm_id_path = load_and_align_grm(args.grm, sample_ids, label="CT GRM")
-            if grm_id_path is None:
-                raise ValueError(
-                    "CT FvLMM requires a GRM ID sidecar so child sample order can be verified"
+        def _execute_trait(task=None) -> None:
+            t0 = time.monotonic()
+            if task is not None:
+                task.begin_stage(f"Running CT ({args.model})")
+            sample_ids, y, cov = select_complete_samples(
+                source_ids,
+                phenotype.index.astype(str).tolist(),
+                phenotype[trait].to_numpy(dtype=np.float64),
+                covariate_ids,
+                covariates,
+            )
+            aligned_grm = None
+            if args.model == "fvlmm":
+                from ._common.grmio import load_and_align_grm
+
+                aligned_grm, grm_id_path = load_and_align_grm(args.grm, sample_ids, label="CT GRM")
+                if grm_id_path is None:
+                    raise ValueError(
+                        "CT FvLMM requires a GRM ID sidecar so child sample order can be verified"
+                    )
+            output_prefix = _trait_output_prefix(
+                args.out, trait, multiple_traits, trait_index=trait_index
+            )
+            result = jxrs.ct_run(
+                source_kind=source_kind,
+                sample_ids=sample_ids,
+                y=np.ascontiguousarray(y, dtype=np.float64),
+                covariates=np.ascontiguousarray(cov, dtype=np.float64),
+                output_prefix=output_prefix,
+                vcf_path=args.vcf,
+                hmp_path=args.hmp,
+                father_prefix=source_args["father_prefix"],
+                mother_prefix=source_args["mother_prefix"],
+                cross_path=source_args["cross_path"],
+                grm=aligned_grm,
+                grm_ids=sample_ids if aligned_grm is not None else None,
+                model=args.model,
+                phenotype=trait_label,
+                window_bp=args.window_bp,
+                core_bp=args.core_bp,
+                topk=args.topk,
+                snp_maf=args.snp_maf,
+                snp_geno=args.snp_geno,
+                phase_minor_freq=args.maf,
+                pair_geno=args.geno,
+                min_cis=args.min_cis,
+                min_trans=args.min_trans,
+                alpha=args.alpha,
+                threads=args.thread,
+                scan_mode="dxd" if args.dxd else "phase",
+            )
+            elapsed = max(time.monotonic() - t0, 0.0)
+            rss = sample_rss() if sample_rss is not None else None
+            if task is not None:
+                tsv_path = result.get("tsv_path")
+                json_path = result.get("json_path")
+                if tsv_path and os.path.exists(str(tsv_path)):
+                    task.artifact(str(tsv_path), kind="table")
+                if json_path and os.path.exists(str(json_path)):
+                    task.artifact(str(json_path), kind="summary")
+                task.diagnostic_section(
+                    "CT Summary",
+                    [
+                        ("Trait", trait_label),
+                        ("Model", args.model),
+                        ("Scan mode", "dxd" if args.dxd else "phase"),
+                        ("Samples", len(sample_ids)),
+                        ("Pairs tested (M)", result.get("M")),
+                        ("Rows written", result.get("rows_written")),
+                    ],
                 )
-        output_prefix = _trait_output_prefix(
-            args.out, trait, multiple_traits, trait_index=trait_index
-        )
-        logger.info("CT trait %s: %d fixed samples", trait, len(sample_ids))
-        result = jxrs.ct_run(
-            source_kind=source_kind,
-            sample_ids=sample_ids,
-            y=np.ascontiguousarray(y, dtype=np.float64),
-            covariates=np.ascontiguousarray(cov, dtype=np.float64),
-            output_prefix=output_prefix,
-            vcf_path=args.vcf,
-            hmp_path=args.hmp,
-            father_prefix=source_args["father_prefix"],
-            mother_prefix=source_args["mother_prefix"],
-            cross_path=source_args["cross_path"],
-            grm=aligned_grm,
-            grm_ids=sample_ids if aligned_grm is not None else None,
-            model=args.model,
-            phenotype=str(trait),
-            window_bp=args.window_bp,
-            core_bp=args.core_bp,
-            topk=args.topk,
-            snp_maf=args.snp_maf,
-            snp_geno=args.snp_geno,
-            phase_minor_freq=args.maf,
-            pair_geno=args.geno,
-            min_cis=args.min_cis,
-            min_trans=args.min_trans,
-            alpha=args.alpha,
-            threads=args.thread,
-            scan_mode="dxd" if args.dxd else "phase",
-        )
-        logger.info(
-            "CT summary: M=%s, rows=%s, TSV=%s, JSON=%s",
-            result.get("M"),
-            result.get("rows_written"),
-            result.get("tsv_path"),
-            result.get("json_path"),
-        )
-    from ._common.config_render import format_cli_finished_message
-    from ._common.progress import log_success
-    log_success(logger, format_cli_finished_message(time.monotonic() - t_wall_start))
+                task.result(
+                    status="SUCCESS",
+                    trait=trait_label,
+                    samples=len(sample_ids),
+                    pairs=int(result.get("M") or 0),
+                    rows=int(result.get("rows_written") or 0),
+                    time_s=elapsed,
+                    rss_bytes=rss,
+                )
+            else:
+                logger.info(
+                    "CT summary: M=%s, rows=%s, TSV=%s, JSON=%s",
+                    result.get("M"),
+                    result.get("rows_written"),
+                    result.get("tsv_path"),
+                    result.get("json_path"),
+                )
+
+        if reporter is not None:
+            with reporter.task(trait_label) as task:
+                _execute_trait(task=task)
+        else:
+            _execute_trait(task=None)
     return 0
 
 
+def _describe_ct_source(args: argparse.Namespace) -> str:
+    if args.vcf:
+        return format_path_for_display(str(args.vcf))
+    if args.hmp:
+        return format_path_for_display(str(args.hmp))
+    if args.bfile:
+        return ", ".join(format_path_for_display(str(p)) for p in args.bfile)
+    if args.bfile_list:
+        return format_path_for_display(str(args.bfile_list))
+    return "None"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    t_wall_start = time.monotonic()
     parser = build_parser()
     args = parser.parse_args(argv)
     resolve_common_runtime(args, parser, apply_device=False)
@@ -637,18 +722,107 @@ def main(argv: Sequence[str] | None = None) -> int:
         validate_args(args)
     except ValueError as error:
         parser.error(str(error))
+    out_prefix = str(args.out)
+    out_dir = str(Path(out_prefix).parent)
     try:
-        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_prefix).parent.mkdir(parents=True, exist_ok=True)
     except OSError as error:
         parser.error(f"Cannot create output directory: {error}")
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
-    logger = logging.getLogger("janusx.ct")
+
+    log_path = f"{out_prefix}.ct.log"
+    logger = setup_logging(log_path)
+
+    general_rows: list[tuple[str, object]] = [
+        ("Genotype source", _describe_ct_source(args)),
+        ("Phenotype", format_path_for_display(str(args.pheno))),
+        ("Model", args.model),
+        ("Scan mode", "dxd" if args.dxd else "phase"),
+        ("Window / Core (bp)", f"{args.window_bp} / {args.core_bp}"),
+        ("Top-K", args.topk),
+        ("SNP MAF / GENO", f"{args.snp_maf} / {args.snp_geno}"),
+        ("Pair MAF / GENO", f"{args.maf} / {args.geno}"),
+        ("Min cis / trans", f"{args.min_cis} / {args.min_trans}"),
+        ("Alpha", args.alpha),
+    ]
+    if args.cross:
+        general_rows.insert(1, ("Parent map", format_path_for_display(str(args.cross))))
+    if args.grm:
+        general_rows.append(("GRM", format_path_for_display(str(args.grm))))
+
+    emit_cli_config_and_log(
+        logger,
+        module_name="ct",
+        config_title="CT CONFIG",
+        args=args,
+        sections=[("General", general_rows)],
+        using_threads=int(args.thread),
+        output_prefix=out_prefix,
+        default_prog="jx ct",
+        line_max_chars=60,
+    )
+
+    columns = [
+        Column("trait", "Trait", align="left", min_width=10, max_width=24),
+        Column("samples", "Samples", align="right", fmt="int", min_width=8, optional=True),
+        Column("pairs", "Pairs", align="right", fmt="int", min_width=7, optional=True),
+        Column("rows", "Rows", align="right", fmt="int", min_width=6, optional=True),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=7, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+    reporter = RunReporter(
+        module="ct",
+        logger=logger,
+        columns=columns,
+        total_tasks=1,
+        output_dir=out_dir,
+        output_prefix=out_prefix,
+        log_path=log_path,
+        task_unit="trait",
+        suppress_legacy_file_info=True,
+        run_start_ts=t_wall_start,
+        progress_mode=getattr(args, "progress", None),
+    )
+
+    peak_rss_bytes: int | None = None
+
+    def _sample_rss_bytes() -> int | None:
+        nonlocal peak_rss_bytes
+        cur, _peak = get_process_rss_bytes()
+        if cur is not None:
+            peak_rss_bytes = cur if peak_rss_bytes is None else max(peak_rss_bytes, cur)
+        return cur
+
+    run_status = "SUCCESS"
+    run_error: str | None = None
+    exit_code = 0
+
     try:
-        return _run(args, logger)
+        exit_code = _run(args, logger, reporter=reporter, sample_rss=_sample_rss_bytes)
+    except KeyboardInterrupt:
+        run_status = "CANCELLED"
+        run_error = "Interrupted by user (Ctrl+C)."
+        exit_code = 130
     except Exception as error:
-        logger.error("CT failed: %s", error)
-        return 1
+        run_status = "FAILED"
+        run_error = str(error)
+        exit_code = 1
+    finally:
+        _sample_rss_bytes()
+        reporter.finish(
+            status=run_status,
+            error=run_error,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+        )
+    return exit_code
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from janusx.script._common.interrupt import force_exit, install_interrupt_handlers
+    install_interrupt_handlers()
+    try:
+        rc = main()
+    except BrokenPipeError:
+        raise SystemExit(1)
+    except KeyboardInterrupt:
+        force_exit(130, "Interrupted by user (Ctrl+C).")
+    raise SystemExit(rc)

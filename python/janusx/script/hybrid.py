@@ -24,8 +24,9 @@ Notes
 
 from __future__ import annotations
 
-import sys
 import os
+import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator, Sequence
@@ -33,7 +34,12 @@ from typing import Callable, Iterator, Sequence
 import numpy as np
 import pandas as pd
 
-from janusx.gfreader import SiteInfo, inspect_genotype_file, load_genotype_chunks, save_genotype_streaming
+from janusx.gfreader import SiteInfo, inspect_genotype_file, load_genotype_chunks
+from janusx.gfreader.gfreader import (
+    PlinkStreamWriter,
+    VcfStreamWriter,
+    _to_i8_snp_major,
+)
 
 from ._common.cli_args import (
     add_common_genotype_source_args,
@@ -41,21 +47,27 @@ from ._common.cli_args import (
     add_common_runtime_args,
     resolve_common_runtime,
 )
+from ._common.config_render import emit_cli_config_and_log
 from ._common.genoio import (
     GENOTYPE_SUFFIXES,
     GENOTYPE_TEXT_SUFFIXES,
     determine_genotype_source_from_args as determine_genotype_source,
     find_duplicates,
     output_prefix_from_path,
-    write_npy_output,
-    write_text_output,
+    write_id_file,
+    write_site_file,
 )
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.genocache import configure_genotype_cache_from_out
 from ._common.log import setup_logging
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.pathcheck import format_output_display, format_path_for_display, safe_expanduser
-from ._common.progress import CliStatus, print_success, print_warning, stdout_is_tty
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
+)
 
 
 @dataclass
@@ -642,6 +654,7 @@ def _validate_parent_ids(
     p2_ids: Sequence[str],
     *,
     logger=None,
+    reporter=None,
 ) -> tuple[list[str], list[str], list[str], list[str]]:
     available = set(source.sample_ids)
     missing_p1 = [sid for sid in p1_ids if sid not in available]
@@ -653,10 +666,10 @@ def _validate_parent_ids(
         if missing_p2:
             msg_parts.append(f"P2 missing={', '.join(missing_p2[:10])}")
         warn_msg = "Parent IDs not found in genotype source; they will be skipped. " + " | ".join(msg_parts)
-        if logger is not None:
+        if reporter is not None:
+            reporter.warn(warn_msg)
+        elif logger is not None:
             logger.warning(warn_msg)
-        else:
-            print_warning(warn_msg)
 
     kept_p1 = [sid for sid in p1_ids if sid in available]
     kept_p2 = [sid for sid in p2_ids if sid in available]
@@ -722,26 +735,216 @@ def build_parser() -> CliArgumentParser:
     return parser
 
 
-def main() -> None:
-    import time
+def _save_hybrid_streaming_reported(
+    out: str,
+    sample_ids: Sequence[str],
+    chunks: Iterator[tuple[np.ndarray, Sequence[SiteInfo]]],
+    *,
+    fmt: str,
+    total_snps: int,
+    task=None,
+    stage: str = "Writing",
+) -> int:
+    sids = [str(s) for s in sample_ids]
+    if not sids:
+        raise ValueError("sample_ids is empty")
+    writer = PlinkStreamWriter(str(out), sids, None) if fmt == "plink" else VcfStreamWriter(str(out), sids)
+    written = 0
+    chunk_idx = 0
+    if task is not None:
+        if total_snps > 0:
+            task.progress(0, total_snps, stage=stage, kind="determinate")
+        else:
+            task.begin_stage(stage)
+    try:
+        for geno_chunk, sites in chunks:
+            gi8 = _to_i8_snp_major(geno_chunk)
+            sites_list = list(sites)
+            writer.write_chunk(gi8, sites_list)
+            written += len(sites_list)
+            if task is not None and total_snps > 0:
+                task.progress(min(written, total_snps), total_snps, stage=stage, kind="determinate")
+            chunk_idx += 1
+            if chunk_idx % 20 == 0:
+                writer.flush()
+    finally:
+        writer.close()
+    return written
+
+
+def _write_hybrid_text_reported(
+    out_path: str,
+    sample_ids: Sequence[str],
+    chunks: Iterator[tuple[np.ndarray, Sequence[SiteInfo]]],
+    *,
+    total_sites: int,
+    task=None,
+    reporter=None,
+) -> int:
+    prefix = output_prefix_from_path(out_path)
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    write_id_file(f"{prefix}.id", sample_ids)
+    written = 0
+    if task is not None:
+        if total_sites > 0:
+            task.progress(0, total_sites, stage="Writing TXT", kind="determinate")
+        else:
+            task.begin_stage("Writing TXT")
+    with open(out_path, "w", encoding="utf-8") as fw, open(f"{prefix}.site", "w", encoding="utf-8") as fsite:
+        for block, sites in chunks:
+            arr = np.asarray(block, dtype=np.float32)
+            np.savetxt(fw, arr, fmt="%.6g", delimiter="\t")
+            write_site_file(fsite, sites)
+            written += int(arr.shape[0])
+            if task is not None and total_sites > 0:
+                task.progress(min(written, total_sites), total_sites, stage="Writing TXT", kind="determinate")
+    if total_sites > 0 and written != int(total_sites) and reporter is not None:
+        reporter.warn(
+            f"Written site count mismatch for text output: {written} vs {total_sites}. "
+            f"Kept written rows={written}."
+        )
+    return written
+
+
+def _write_hybrid_npy_reported(
+    out_path: str,
+    sample_ids: Sequence[str],
+    chunks: Iterator[tuple[np.ndarray, Sequence[SiteInfo]]],
+    *,
+    total_sites: int,
+    task=None,
+    reporter=None,
+) -> int:
+    prefix = output_prefix_from_path(out_path)
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    out_mm = np.lib.format.open_memmap(
+        out_path,
+        mode="w+",
+        dtype=np.float32,
+        shape=(int(total_sites), len(sample_ids)),
+    )
+    offset = 0
+    write_id_file(f"{prefix}.id", sample_ids)
+    if task is not None:
+        if total_sites > 0:
+            task.progress(0, total_sites, stage="Writing NPY", kind="determinate")
+        else:
+            task.begin_stage("Writing NPY")
+    with open(f"{prefix}.site", "w", encoding="utf-8") as fsite:
+        for block, sites in chunks:
+            arr = np.asarray(block, dtype=np.float32)
+            n_rows = int(arr.shape[0])
+            out_mm[offset : offset + n_rows, :] = arr
+            write_site_file(fsite, sites)
+            offset += n_rows
+            if task is not None and total_sites > 0:
+                task.progress(min(offset, total_sites), total_sites, stage="Writing NPY", kind="determinate")
+    out_mm.flush()
+    expected = int(total_sites)
+    if offset != expected:
+        if offset < expected:
+            if reporter is not None:
+                reporter.warn(
+                    f"Written site count mismatch for npy output: {offset} vs {total_sites}. "
+                    f"Adjusting output shape to written rows={offset}."
+                )
+            tmp_out = f"{out_path}.tmp"
+            fixed_mm = np.lib.format.open_memmap(
+                tmp_out,
+                mode="w+",
+                dtype=np.float32,
+                shape=(int(offset), len(sample_ids)),
+            )
+            if offset > 0:
+                fixed_mm[:, :] = out_mm[:offset, :]
+            fixed_mm.flush()
+            del fixed_mm
+            del out_mm
+            os.replace(tmp_out, out_path)
+        else:
+            raise RuntimeError(
+                f"Written site count exceeded allocated NPY shape: {offset} > {expected}"
+            )
+    return offset
+
+
+def main() -> int:
     t_wall_start = time.monotonic()
     parser = build_parser()
     args = parser.parse_args()
     resolve_common_runtime(args, parser, apply_device=False)
 
     if int(args.chunksize) <= 0:
-        raise ValueError("--chunksize must be > 0")
+        parser.error("--chunksize must be > 0")
 
     out_fmt, out_prefix, out_path = _resolve_output_target(args)
     output_display = format_output_display(out_fmt, out_prefix, out_path)
+    out_dir = str(Path(out_prefix).parent)
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-    configure_genotype_cache_from_out(str(Path(out_prefix).parent))
+    configure_genotype_cache_from_out(out_dir)
     log_path = f"{out_prefix}.hybrid.log"
     logger = setup_logging(log_path)
-    status_enabled = stdout_is_tty()
 
-    with CliStatus("Inspecting genotype input...", enabled=status_enabled) as task:
-        try:
+    raw_input = args.vcf or args.bfile or args.pfile or args.file or ""
+    emit_cli_config_and_log(
+        logger,
+        module_name="hybrid",
+        config_title="HYBRID CONFIG",
+        args=args,
+        sections=[
+            (
+                "General",
+                [
+                    ("Genotype source", format_path_for_display(str(raw_input))),
+                    ("Parent-1 list", format_path_for_display(str(args.p1))),
+                    ("Parent-2 list", format_path_for_display(str(args.p2))),
+                    ("Output format", out_fmt),
+                    ("Chunk size", int(args.chunksize)),
+                ],
+            )
+        ],
+        output_prefix=out_prefix,
+        output_path=output_display,
+        default_prog="jx hybrid",
+        line_max_chars=60,
+    )
+
+    columns = [
+        Column("task", "Task", align="left", min_width=14, max_width=24),
+        Column("progeny", "Hybrids", align="right", fmt="int", min_width=8, optional=True),
+        Column("sites", "Sites", align="right", fmt="int", min_width=8, optional=True),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=7, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+    reporter = RunReporter(
+        module="hybrid",
+        logger=logger,
+        columns=columns,
+        total_tasks=1,
+        output_dir=out_dir,
+        output_prefix=out_prefix,
+        log_path=log_path,
+        task_unit="step",
+        suppress_legacy_file_info=True,
+        run_start_ts=t_wall_start,
+        progress_mode=getattr(args, "progress", None),
+    )
+
+    peak_rss_bytes: int | None = None
+
+    def _sample_rss_bytes() -> int | None:
+        nonlocal peak_rss_bytes
+        cur, _peak = get_process_rss_bytes()
+        if cur is not None:
+            peak_rss_bytes = cur if peak_rss_bytes is None else max(peak_rss_bytes, cur)
+        return cur
+
+    run_status = "SUCCESS"
+    run_error: str | None = None
+    exit_code = 0
+
+    try:
+        with reporter.prep_stage("Inspecting genotype input"):
             if args.vcf:
                 source = _build_vcf_source(args.vcf)
             elif args.bfile or args.pfile:
@@ -749,104 +952,145 @@ def main() -> None:
                 source = _build_bfile_source(plink_input)
             else:
                 source = _build_file_source(args.file)
-        except Exception:
-            task.fail("Inspecting genotype input ...Failed")
-            raise
-        task.complete("Inspecting genotype input ...Finished")
 
-    p1_ids, p1_dup = _load_parent_ids(args.p1)
-    p2_ids, p2_dup = _load_parent_ids(args.p2)
-    p1_ids, p2_ids, missing_p1, missing_p2 = _validate_parent_ids(
-        source, p1_ids, p2_ids, logger=logger
-    )
-    hybrid_ids = _make_hybrid_sample_ids(p1_ids, p2_ids)
-    require_real_sites = out_fmt in {"vcf", "plink"}
-    if require_real_sites and (not source.has_real_sites):
-        raise ValueError(
-            f"{out_fmt.upper()} output from text/npy input requires real site metadata. "
-            "Please provide a matching prefix.site or prefix.bim sidecar."
+            p1_ids, p1_dup = _load_parent_ids(args.p1)
+            p2_ids, p2_dup = _load_parent_ids(args.p2)
+            p1_ids, p2_ids, missing_p1, missing_p2 = _validate_parent_ids(
+                source, p1_ids, p2_ids, logger=logger, reporter=reporter
+            )
+            hybrid_ids = _make_hybrid_sample_ids(p1_ids, p2_ids)
+            require_real_sites = out_fmt in {"vcf", "plink"}
+            if require_real_sites and (not source.has_real_sites):
+                raise ValueError(
+                    f"{out_fmt.upper()} output from text/npy input requires real site metadata. "
+                    "Please provide a matching prefix.site or prefix.bim sidecar."
+                )
+
+        if p1_dup:
+            reporter.warn(f"P1 duplicates removed ({len(p1_dup)}): {', '.join(p1_dup[:10])}")
+        if p2_dup:
+            reporter.warn(f"P2 duplicates removed ({len(p2_dup)}): {', '.join(p2_dup[:10])}")
+        overlap = sorted(set(p1_ids) & set(p2_ids))
+        if overlap:
+            reporter.prep_info(f"P1/P2 overlap retained ({len(overlap)}): {', '.join(overlap[:10])}")
+
+        reporter.prep(f"Genotype source: {format_path_for_display(source.path)} ({len(source.sample_ids):,} samples, {int(source.n_sites):,} sites)")
+        reporter.prep(f"Parents: P1={len(p1_ids):,} x P2={len(p2_ids):,} -> {len(hybrid_ids):,} hybrids")
+        reporter.prep(f"Output format: {out_fmt.upper()}")
+        _sample_rss_bytes()
+        reporter.begin_tasks()
+
+        chunks = _make_hybrid_chunk_iterator(
+            source,
+            p1_ids,
+            p2_ids,
+            int(args.chunksize),
         )
 
-    print(f"Genotype source: {format_path_for_display(source.path)}")
-    print(f"Source samples: {len(source.sample_ids)}, sites: {source.n_sites}")
-    if p1_dup:
-        print(f"P1 duplicates removed: {', '.join(p1_dup[:10])}")
-    if p2_dup:
-        print(f"P2 duplicates removed: {', '.join(p2_dup[:10])}")
-    if missing_p1:
-        print(f"P1 missing skipped: {', '.join(missing_p1[:10])}")
-    if missing_p2:
-        print(f"P2 missing skipped: {', '.join(missing_p2[:10])}")
-    overlap = sorted(set(p1_ids) & set(p2_ids))
-    if overlap:
-        shown = ", ".join(overlap[:10])
-        print(f"P1/P2 overlap retained: {shown}")
-    print(f"P1 parents: {len(p1_ids)}")
-    print(f"P2 parents: {len(p2_ids)}")
-    print(f"Hybrid progeny: {len(hybrid_ids)}")
-    print(f"Output: {output_display}")
-
-    chunks = _make_hybrid_chunk_iterator(
-        source,
-        p1_ids,
-        p2_ids,
-        int(args.chunksize),
-    )
-
-    with CliStatus("Building hybrid genotypes...", enabled=status_enabled) as task:
-        try:
+        task_label = f"Build hybrid {out_fmt.upper()}"
+        with reporter.task(task_label) as task:
+            t0 = time.monotonic()
             if out_fmt == "vcf":
                 Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-                save_genotype_streaming(
+                written_sites = _save_hybrid_streaming_reported(
                     out_path,
                     hybrid_ids,
                     chunks,
                     fmt="vcf",
                     total_snps=int(source.n_sites),
-                    desc="Writing hybrid VCF",
+                    task=task,
+                    stage="Writing VCF",
                 )
+                artifact_paths = [out_path]
             elif out_fmt == "plink":
                 Path(out_prefix).parent.mkdir(parents=True, exist_ok=True)
-                save_genotype_streaming(
+                written_sites = _save_hybrid_streaming_reported(
                     out_prefix,
                     hybrid_ids,
                     chunks,
                     fmt="plink",
                     total_snps=int(source.n_sites),
-                    desc="Writing hybrid PLINK",
+                    task=task,
+                    stage="Writing PLINK",
                 )
+                artifact_paths = [f"{out_prefix}.bed", f"{out_prefix}.bim", f"{out_prefix}.fam"]
             elif out_fmt == "txt":
-                write_text_output(
+                written_sites = _write_hybrid_text_reported(
                     out_path,
                     hybrid_ids,
                     chunks,
                     total_sites=int(source.n_sites),
+                    task=task,
+                    reporter=reporter,
                 )
+                base = output_prefix_from_path(out_path)
+                artifact_paths = [out_path, f"{base}.id", f"{base}.site"]
             else:
-                write_npy_output(
+                written_sites = _write_hybrid_npy_reported(
                     out_path,
                     hybrid_ids,
                     chunks,
                     total_sites=int(source.n_sites),
+                    task=task,
+                    reporter=reporter,
                 )
-        except Exception:
-            task.fail("Building hybrid genotypes ...Failed")
-            raise
-        task.complete("Building hybrid genotypes ...Finished")
+                base = output_prefix_from_path(out_path)
+                artifact_paths = [out_path, f"{base}.id", f"{base}.site"]
 
-    print_success(
-        f"Hybrids written: {len(hybrid_ids)}",
-        force_color=True,
-    )
-    from ._common.config_render import format_cli_finished_message
-    print_success(format_cli_finished_message(time.monotonic() - t_wall_start), force_color=True)
+            for p in artifact_paths:
+                if os.path.exists(p):
+                    task.artifact(p, kind="genotype")
+
+            diag_fields: list[tuple[str, object]] = [
+                ("Genotype source", format_path_for_display(source.path)),
+                ("Source samples", len(source.sample_ids)),
+                ("P1 parents", len(p1_ids)),
+                ("P2 parents", len(p2_ids)),
+                ("Hybrid progeny", len(hybrid_ids)),
+                ("Sites written", int(written_sites)),
+                ("Output format", out_fmt),
+            ]
+            if missing_p1:
+                diag_fields.append(("P1 missing skipped", len(missing_p1)))
+            if missing_p2:
+                diag_fields.append(("P2 missing skipped", len(missing_p2)))
+            if overlap:
+                diag_fields.append(("P1/P2 overlap retained", len(overlap)))
+            task.diagnostic_section("Hybrid Summary", diag_fields)
+
+            rss = _sample_rss_bytes()
+            elapsed = max(time.monotonic() - t0, 0.0)
+            task.result(
+                status="SUCCESS",
+                task=task_label,
+                progeny=len(hybrid_ids),
+                sites=int(written_sites),
+                time_s=elapsed,
+                rss_bytes=rss,
+            )
+    except KeyboardInterrupt:
+        run_status = "CANCELLED"
+        run_error = "Interrupted by user (Ctrl+C)."
+        exit_code = 130
+    except Exception as exc:
+        run_status = "FAILED"
+        run_error = str(exc)
+        exit_code = 1
+    finally:
+        _sample_rss_bytes()
+        reporter.finish(
+            status=run_status,
+            error=run_error,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
+        )
+    return exit_code
 
 
 if __name__ == "__main__":
     from janusx.script._common.interrupt import force_exit, install_interrupt_handlers
     install_interrupt_handlers()
     try:
-        main()
+        rc = main()
     except BrokenPipeError:
         raise SystemExit(1)
     except KeyboardInterrupt:
@@ -854,3 +1098,4 @@ if __name__ == "__main__":
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(1)
+    raise SystemExit(rc)

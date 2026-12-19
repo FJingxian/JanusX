@@ -537,6 +537,7 @@ struct StagedOutputs {
     json_tmp: PathBuf,
     tsv_bak: PathBuf,
     committed: bool,
+    preserve_backup: bool,
 }
 
 impl StagedOutputs {
@@ -552,6 +553,7 @@ impl StagedOutputs {
             json_tmp,
             tsv_bak,
             committed: false,
+            preserve_backup: false,
         }
     }
 
@@ -597,11 +599,21 @@ impl StagedOutputs {
         }
         if let Err(e) = rename_fn(&self.json_tmp, json_path) {
             let rollback_err = if had_tsv {
-                fs::rename(&self.tsv_bak, tsv_path).err()
+                rename_fn(&self.tsv_bak, tsv_path).err()
             } else {
                 fs::remove_file(tsv_path).err()
             };
             if let Some(rb) = rollback_err {
+                if had_tsv {
+                    self.preserve_backup = true;
+                    return Err(format!(
+                        "publish CT JSON {} -> {}: {e} (and failed to roll back TSV {}: {rb}; previous TSV backup preserved at {})",
+                        self.json_tmp.display(),
+                        json_path.display(),
+                        tsv_path.display(),
+                        self.tsv_bak.display()
+                    ));
+                }
                 return Err(format!(
                     "publish CT JSON {} -> {}: {e} (and failed to roll back TSV {}: {rb})",
                     self.json_tmp.display(),
@@ -628,7 +640,9 @@ impl Drop for StagedOutputs {
         if !self.committed {
             let _ = fs::remove_file(&self.tsv_tmp);
             let _ = fs::remove_file(&self.json_tmp);
-            let _ = fs::remove_file(&self.tsv_bak);
+            if !self.preserve_backup {
+                let _ = fs::remove_file(&self.tsv_bak);
+            }
         }
     }
 }
@@ -2280,6 +2294,50 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "leftover staging files: {leftovers:?}"
+        );
+
+        // Case 3: JSON publish fails AND TSV rollback also fails -> backup preserved and reported.
+        let bak_path: std::path::PathBuf;
+        {
+            let mut staged = super::StagedOutputs::new(&tsv_path, &json_path);
+            bak_path = staged.tsv_bak.clone();
+            std::fs::write(&staged.tsv_tmp, b"new_tsv_content\n").unwrap();
+            std::fs::write(&staged.json_tmp, b"{\"status\":\"new\"}\n").unwrap();
+            let err = staged
+                .commit_with(&tsv_path, &json_path, |src, dst| {
+                    if dst == json_path.as_path() {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "injected json rename failure",
+                        ))
+                    } else if src == bak_path.as_path() {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "injected tsv rollback failure",
+                        ))
+                    } else {
+                        std::fs::rename(src, dst)
+                    }
+                })
+                .unwrap_err();
+            assert!(
+                err.contains(&bak_path.display().to_string()),
+                "error should report preserved backup path: {err}"
+            );
+        }
+        assert!(
+            bak_path.exists(),
+            "backup file must be preserved when rollback fails"
+        );
+        assert_eq!(std::fs::read(&bak_path).unwrap(), b"old_tsv_content\n");
+        let leftover_tmps: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "tmp files should still be cleaned up: {leftover_tmps:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

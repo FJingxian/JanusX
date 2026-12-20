@@ -9,9 +9,12 @@ import ctypes
 import json
 import os
 import platform
+import shutil
 import sys
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
+
+from janusx.script._common.interrupt import readonly_cli
 
 from janusx.script._common.cli_args import (
     _DEVICE_DISABLE_TOKENS,
@@ -235,7 +238,7 @@ def _truncate(text: str, width: int) -> str:
     return text[: width - 3] + "..."
 
 
-def _format_nvidia_smi_table(payload: dict[str, Any]) -> str:
+def _format_nvidia_smi_table(payload: dict[str, Any], *, width: int | None = None) -> str:
     c_id = 6
     c_name = 32
     c_backend = 8
@@ -315,6 +318,19 @@ def _format_nvidia_smi_table(payload: dict[str, Any]) -> str:
     cpu_free_s = _fmt_mib(cpu["free_bytes"])
     lines.append(_row(cpu["id"], cpu["name"], cpu["backend"], cpu_mem, cpu_free_s, cpu["status"]))
     lines.append(border_bot)
+    if width is not None and width < len(border_top):
+        lines = [left_hdr, right_hdr]
+        if not devices:
+            lines.append("No GPU/NPU device detected")
+        for dev in [*devices, cpu]:
+            lines.extend([
+                "",
+                f"{dev['id']}: {dev['name']}",
+                f"Backend: {dev['backend']}    State: {dev['status']}",
+                f"Memory-Usage: {_fmt_mib(dev['used_bytes'])} / {_fmt_mib(dev['total_bytes'])}",
+                f"Free: {_fmt_mib(dev['free_bytes'])}",
+            ])
+        lines.append("")
     if not devices and payload.get("note"):
         lines.append(f"Note: {payload['note']}")
     if any(dev["backend"] == "metal" for dev in devices):
@@ -362,6 +378,10 @@ def _format_nvidia_smi_table(payload: dict[str, Any]) -> str:
     lines.append(
         f"Available -device values: {', '.join(choices)} (or 'auto'; e.g. `jx grm -bfile data -device {choices[-1]}`)"
     )
+    if width is not None:
+        from janusx.script._common.config_render import _wrap_line_display_width
+
+        lines = [part for line in lines for part in _wrap_line_display_width(line, width)]
     return "\n".join(lines)
 
 
@@ -387,6 +407,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@readonly_cli
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -394,7 +415,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
-        print(_format_nvidia_smi_table(payload))
+        width = shutil.get_terminal_size().columns if sys.stdout.isatty() else None
+        print(_format_nvidia_smi_table(payload, width=width))
     return 0
 
 

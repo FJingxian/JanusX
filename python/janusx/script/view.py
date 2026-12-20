@@ -5,7 +5,6 @@ import array
 import io
 import json
 import math
-import os
 import shutil
 import struct
 import subprocess
@@ -21,6 +20,7 @@ from ._common.binsidecar import (
     LEGACY_BSITE_VERSION,
 )
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
+from ._common.interrupt import readonly_cli
 from ._common.pathcheck import safe_expanduser
 
 _ALLELE_2 = tuple(
@@ -996,6 +996,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@readonly_cli
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
@@ -1057,12 +1058,7 @@ def main() -> int:
                 raise RuntimeError(f"Unsupported file type for '{p}'.")
         return 0
     except BrokenPipeError:
-        try:
-            devnull = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(devnull, sys.stdout.fileno())
-        except Exception:
-            pass
-        return 0
+        raise
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

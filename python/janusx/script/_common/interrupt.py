@@ -7,11 +7,37 @@ import multiprocessing as mp
 import os
 import signal
 import sys
-from typing import Optional
+from functools import wraps
+from typing import Callable, Optional, ParamSpec
 
 _FORCE_EXITING = False
 _HANDLERS_INSTALLED = False
 _SIGINT_RECEIVED = False
+_P = ParamSpec("_P")
+
+
+def readonly_cli(main: Callable[_P, int]) -> Callable[_P, int]:
+    """Handle cancellation and closed stdout for read-only CLI commands."""
+    @wraps(main)
+    def run(*args: _P.args, **kwargs: _P.kwargs) -> int:
+        try:
+            try:
+                return main(*args, **kwargs)
+            finally:
+                # Short output (including argparse help) may still be buffered.
+                sys.stdout.flush()
+        except BrokenPipeError:
+            # Prevent another flush of the broken pipe at interpreter shutdown.
+            try:
+                with open(os.devnull, "wb") as sink:
+                    os.dup2(sink.fileno(), sys.stdout.fileno())
+            except (AttributeError, OSError, ValueError):
+                pass
+            return 0
+        except KeyboardInterrupt:
+            return 130
+
+    return run
 
 
 def _terminate_active_children() -> None:

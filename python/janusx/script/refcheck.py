@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
+from ._common.interrupt import readonly_cli
 from ._common.pathcheck import safe_expanduser
 
 
@@ -247,14 +248,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@readonly_cli
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-    path = safe_expanduser(args.input).resolve()
-    if not path.is_file():
-        raise FileNotFoundError(f"RIS file not found: {path}")
-
-    entries = _parse_ris(path)
+    path = safe_expanduser(args.input)
+    try:
+        path = path.resolve()
+        if not path.is_file():
+            print(f"Error: RIS file not found: {path}", file=sys.stderr)
+            return 1
+        entries = _parse_ris(path)
+    except (OSError, UnicodeError) as exc:
+        print(f"Error: cannot read RIS file {path}: {exc}", file=sys.stderr)
+        return 1
     issues: dict[int, list[str]] = {}
     for entry in entries:
         found = _local_issues(entry)

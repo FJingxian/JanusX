@@ -8,11 +8,9 @@ import json
 import logging
 import math
 import os
-import socket
 import sys
 import time
 from collections.abc import Sequence
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from janusx import janusx as jxrs
@@ -24,67 +22,19 @@ from ._common.cli_core import (
     minimal_help_epilog,
 )
 from ._common.config_render import (
-    build_repro_log_rows,
-    emit_command_to_log,
-    emit_cli_configuration,
-    format_config_value_for_display,
+    emit_cli_config_and_log,
     set_verbose_debug,
 )
 from ._common.log import get_log_path, setup_logging
-from ._common.pathcheck import safe_expanduser
-from ._common.progress import (
-    CliStatus,
-    _emit_to_file_handlers,
-    build_rich_progress,
-    format_elapsed,
-    log_success,
-    rich_progress_available,
-    stdout_is_tty,
+from ._common.pathcheck import format_path_for_display, safe_expanduser
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    TaskReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
 )
 from ._common.threads import detect_effective_threads
-
-
-_REPORT_RULE = "=" * 72
-_TERMINAL_SECTION_WIDTH = 60
-_IBD_PROGRESS_BAR_WIDTH = 12
-
-
-def _janusx_version() -> str:
-    try:
-        return version("janusx")
-    except PackageNotFoundError:
-        return "unknown"
-
-
-def _report_banner(logger: logging.Logger, title: str) -> None:
-    logger.info(_REPORT_RULE)
-    logger.info(str(title))
-    logger.info(_REPORT_RULE)
-    logger.info("")
-
-
-def _report_block(logger: logging.Logger, title: str) -> None:
-    logger.info(f"[ {title} ]")
-
-
-def _report_kv(logger: logging.Logger, key: str, value: object) -> None:
-    logger.info(f"  {str(key):<20} : {value}")
-
-
-def _logger_handlers(
-    logger: logging.Logger,
-    name: str,
-    *,
-    file_handlers: bool,
-) -> logging.Logger:
-    child = logging.getLogger(name)
-    child.handlers.clear()
-    child.setLevel(logging.INFO)
-    child.propagate = False
-    for handler in list(logger.handlers):
-        if isinstance(handler, logging.FileHandler) == bool(file_handlers):
-            child.addHandler(handler)
-    return child
 
 
 def _strip_input_suffix(path: Path, suffixes: tuple[str, ...]) -> Path:
@@ -960,23 +910,8 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
 
 
 def _process_rss_bytes() -> int:
-    current_rss = 0
-    statm = Path("/proc/self/statm")
-    if statm.is_file():
-        try:
-            resident_pages = int(statm.read_text().split()[1])
-            current_rss = resident_pages * int(os.sysconf("SC_PAGE_SIZE"))
-        except (OSError, ValueError, IndexError):
-            current_rss = 0
-    try:
-        import resource
-
-        maximum_rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-        if sys.platform.startswith("linux"):
-            maximum_rss *= 1024
-    except (ImportError, OSError, ValueError):
-        maximum_rss = 0
-    return max(current_rss, maximum_rss)
+    cur, peak = get_process_rss_bytes()
+    return int(max(cur or 0, peak or 0))
 
 
 def _open_text_input(path: Path):
@@ -1201,21 +1136,8 @@ def _estimate_peak_rss_bytes(
     return max(_process_rss_bytes(), 0) + calibrated_dynamic
 
 
-def _emit_memory_preflight(
-    logger: logging.Logger,
-    *,
-    chromosomes: int,
-    estimated_peak_rss_bytes: int,
-) -> None:
-    logger.info(f"chromosomes                   {chromosomes:,}")
-    logger.info(
-        "estimated peak RSS            "
-        f"{estimated_peak_rss_bytes / (1024.0**3):.1f} GiB"
-    )
-
-
 class _IbdProgressReporter:
-    """Rich progress on TTY and state-change-only progress records elsewhere (aligned with imp.py)."""
+    """Bridge Rust IBD progress callbacks into RunReporter/TaskReporter."""
 
     _STAGE_LABELS = {
         "prepare": "Preparing",
@@ -1234,39 +1156,15 @@ class _IbdProgressReporter:
 
     def __init__(
         self,
-        logger: logging.Logger,
+        task: TaskReporter,
         *,
         total: int | None = None,
-        task_label: str = "IBD",
+        sample_rss=None,
     ) -> None:
-        self.logger = logger
+        self._task = task
         self._total = None if total is None or total <= 0 else int(total)
-        self._task_label = str(task_label).strip() or "IBD"
-        self._started = time.monotonic()
-        self._progress = None
-        self._task_id = None
-        self._last_signature = None
-        if stdout_is_tty() and rich_progress_available():
-            self._progress = build_rich_progress(
-                description_template="[green]{task.description:<16}",
-                show_spinner=True,
-                show_bar=True,
-                show_percentage=self._total is not None,
-                show_elapsed=True,
-                show_remaining=self._total is not None,
-                field_templates=[],
-                bar_width=_IBD_PROGRESS_BAR_WIDTH,
-                transient=True,
-            )
-
-    def elapsed_seconds(self) -> float:
-        return max(0.0, time.monotonic() - self._started)
-
-    def _ensure_started(self) -> None:
-        if self._progress is None or self._task_id is not None:
-            return
-        self._progress.start()
-        self._task_id = self._progress.add_task(self._task_label, total=self._total)
+        self._sample_rss = sample_rss
+        self._last_stage: str | None = None
 
     def __call__(
         self,
@@ -1280,66 +1178,147 @@ class _IbdProgressReporter:
     ) -> None:
         stage = str(stage)
         chrom = str(chrom)
-        chrom_index = int(max(0, chrom_index))
-        chrom_markers = int(max(0, chrom_markers))
         raw_markers_done = int(max(0, raw_markers_done))
-        analyzed_markers_done = int(max(0, analyzed_markers_done))
-        segments_found = int(max(0, segments_found))
         stage_label = self._STAGE_LABELS.get(stage, stage)
         desc = f"{stage_label} {chrom}".strip() if chrom else stage_label
-
-        self._ensure_started()
-        if self._progress is not None and self._task_id is not None:
-            update_kwargs: dict[str, object] = {"description": desc[:16]}
-            if self._total is not None:
-                update_kwargs["completed"] = (
-                    self._total
-                    if stage == "complete"
-                    else min(self._total, raw_markers_done)
-                )
-            self._progress.update(self._task_id, **update_kwargs)
-
-        signature = (
-            stage,
-            chrom,
-            chrom_index,
-            chrom_markers,
-            raw_markers_done,
-            analyzed_markers_done,
-            segments_found,
-        )
-        if signature == self._last_signature:
-            return
-        self._last_signature = signature
-
-        parts = [f"stage={stage_label}"]
-        if chrom:
-            parts.append(f"chromosome={chrom}")
-        if chrom_markers and stage != "complete":
-            parts.append(f"chrom_markers={chrom_markers:,}")
+        if self._sample_rss is not None:
+            self._sample_rss()
+        if desc != self._last_stage and stage != "complete":
+            self._last_stage = desc
+            self._task.begin_stage(desc)
         if self._total is not None:
-            done_val = min(self._total, raw_markers_done)
-            pct = 100.0 * float(done_val) / float(self._total)
-            parts.append(f"scanned={done_val:,}/{self._total:,} ({pct:.1f}%)")
-        elif raw_markers_done:
-            parts.append(f"scanned={raw_markers_done:,}")
-        if analyzed_markers_done:
-            parts.append(f"analyzed={analyzed_markers_done:,}")
-        if segments_found:
-            parts.append(f"segments={segments_found:,}")
-        parts.append(f"elapsed={format_elapsed(self.elapsed_seconds())}")
-        message = "  Progress             : " + " | ".join(parts)
-        if self._progress is not None:
-            _emit_to_file_handlers(self.logger, logging.INFO, message)
-        else:
-            self.logger.info(message)
+            done_val = (
+                self._total
+                if stage == "complete"
+                else min(self._total, raw_markers_done)
+            )
+            self._task.progress(done_val, self._total, stage=desc)
 
-    def close(self) -> None:
-        if self._progress is not None:
-            if self._task_id is not None:
-                self._progress.stop()
-            self._progress = None
-            self._task_id = None
+
+def _build_advanced_parameter_rows(
+    args: argparse.Namespace,
+    resolved_mode: str,
+) -> list[tuple[str, object]]:
+    rows: list[tuple[str, object]] = [
+        ("Min seed cM", float(args.min_seed_cm)),
+        ("Min output cM", float(args.min_output_cm)),
+        ("Max gap cM", float(args.max_gap_cm)),
+        ("Max mismatch rate", float(args.max_mismatch_rate)),
+        ("Min markers", int(args.min_markers)),
+        ("Inbred het threshold", float(args.inbred_het_threshold)),
+        ("cM per Mb", float(args.cm_per_mb)),
+    ]
+    if resolved_mode == "ancestry":
+        model_name = str(args.ancestry_model)
+        rows.append(("Ancestry model", model_name))
+        if model_name == "mott":
+            rows.extend(
+                [
+                    ("Mott generations", float(args.mott_generations)),
+                    ("Mott parent match", float(args.mott_parent_match_prob)),
+                    ("Mott map scale cM", float(args.mott_map_scale_cm)),
+                    ("Mott unknown fold", float(args.mott_unknown_fold)),
+                    ("Mott max markers", int(args.mott_max_markers_per_chrom)),
+                    (
+                        "Mott posterior TSV",
+                        "Yes" if bool(args.mott_write_posterior) else "No",
+                    ),
+                    (
+                        "Mott diagnostics",
+                        "Yes" if bool(args.mott_write_diagnostics) else "No",
+                    ),
+                    ("Mott ambiguity delta", float(args.mott_ambiguity_delta)),
+                ]
+            )
+        elif model_name == "naohmm":
+            rows.extend(
+                [
+                    ("Ancestry step cM", float(args.ancestry_step_cm)),
+                    ("Ancestry error rate", float(args.ancestry_error_rate)),
+                    ("Top donors", int(args.ancestry_top_donors)),
+                    ("NAOHMM unknown prior", float(args.naohmm_unknown_prior)),
+                    ("NAOHMM overdispersion", float(args.naohmm_overdispersion)),
+                    ("NAOHMM recomb rate", float(args.naohmm_recomb_rate)),
+                    ("NAOHMM unknown thresh", float(args.naohmm_unknown_threshold)),
+                    ("NAOHMM ambiguity margin", float(args.naohmm_ambiguity_margin)),
+                    ("NAOHMM min posterior", float(args.naohmm_min_posterior)),
+                    ("NAOHMM burst prob", float(args.naohmm_burst_prob)),
+                    ("NAOHMM unknown LLR bias", float(args.naohmm_unknown_llr_bias)),
+                    ("NAOHMM min switch cM", float(args.naohmm_min_switch_cm)),
+                    (
+                        "NAOHMM emit ambig MAP",
+                        "Yes" if bool(args.naohmm_emit_ambiguous_map) else "No",
+                    ),
+                    ("NAOHMM max adaptive err", float(args.naohmm_max_adaptive_err)),
+                    ("NAOHMM decode", str(args.naohmm_decode)),
+                ]
+            )
+            if str(args.naohmm_decode) == "path":
+                rows.append(
+                    ("NAOHMM decode switch cM", float(args.naohmm_decode_switch_cost))
+                )
+            rows.extend(
+                [
+                    ("NAOHMM near-bg weight", float(args.naohmm_near_bg_weight)),
+                    (
+                        "NAOHMM diagnostics",
+                        "Yes" if bool(args.naohmm_write_diagnostics) else "No",
+                    ),
+                    (
+                        "NAOHMM step post",
+                        "Yes" if bool(args.naohmm_write_step_posteriors) else "No",
+                    ),
+                ]
+            )
+        elif model_name == "fb":
+            rows.extend(
+                [
+                    ("Ancestry step cM", float(args.ancestry_step_cm)),
+                    ("Ancestry error rate", float(args.ancestry_error_rate)),
+                    ("Top donors", int(args.ancestry_top_donors)),
+                    ("FB dosage encoding", str(args.fb_dosage_encoding)),
+                    (
+                        "FB Viterbi gate",
+                        "Yes" if bool(args.fb_viterbi_gate) else "No",
+                    ),
+                    (
+                        "FB same-founder gap bridge",
+                        "Yes" if bool(args.fb_bridge_same_founder_gaps) else "No",
+                    ),
+                    (
+                        "FB near background",
+                        "Yes" if bool(args.fb_near_background) else "No",
+                    ),
+                ]
+            )
+        else:
+            rows.extend(
+                [
+                    ("Ancestry step cM", float(args.ancestry_step_cm)),
+                    (
+                        "Step max markers",
+                        int(args.ancestry_step_max_markers)
+                        if int(args.ancestry_step_max_markers) > 0
+                        else "unscaled (0)",
+                    ),
+                    ("Ancestry error rate", float(args.ancestry_error_rate)),
+                    ("Switch penalty", float(args.ancestry_switch_penalty)),
+                    ("Top donors", int(args.ancestry_top_donors)),
+                ]
+            )
+            if bool(args.viterbi_emit_posterior):
+                rows.append(("Viterbi posterior", f"Yes ({args.fb_dosage_encoding})"))
+            if bool(args.discover_oop):
+                rows.extend(
+                    [
+                        ("Discover OOP", "Yes"),
+                        ("OOP window bp", int(args.oop_window_bp)),
+                        ("OOP max tracks", int(args.oop_max_tracks)),
+                        ("OOP min cluster", int(args.oop_min_cluster_size)),
+                        ("OOP min founder dist", float(args.oop_min_founder_dist)),
+                    ]
+                )
+    return rows
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1381,23 +1360,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     log_path = f"{output_prefix}.log"
     logger: logging.Logger = setup_logging(log_path)
     log_path = get_log_path(logger) or log_path
-    terminal_rich = bool(stdout_is_tty() and rich_progress_available())
-    if terminal_rich:
-        report_logger = _logger_handlers(
-            logger, "janusx.ibd.file_only", file_handlers=True
-        )
-        terminal_logger = _logger_handlers(
-            logger, "janusx.ibd.stream_only", file_handlers=False
-        )
-    else:
-        report_logger = logger
-        terminal_logger = logger
 
-    target_display = str(target)
+    target_display = format_path_for_display(str(target))
     progress_target_label = (
         target_display
         if len(target_display) <= 56
-        else os.path.basename(target_display.rstrip("/\\"))
+        else os.path.basename(str(target).rstrip("/\\"))
     )
     input_format = {
         "bfile": "PLINK BED",
@@ -1408,11 +1376,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode_label = (
         "Multi-parent ancestry" if resolved_mode == "ancestry" else "Pairwise IBD"
     )
-    general_config_rows = [
+    general_config_rows: list[tuple[str, object]] = [
         ("Genotype file", target_display),
         ("Input format", input_format),
-        ("Reference", "None" if reference is None else str(reference)),
-        ("Genetic map", "None" if args.map is None else str(safe_expanduser(args.map))),
+        (
+            "Reference",
+            "None" if reference is None else format_path_for_display(str(reference)),
+        ),
+        (
+            "Genetic map",
+            "None"
+            if args.map is None
+            else format_path_for_display(str(safe_expanduser(args.map))),
+        ),
         ("Mode", mode_label),
     ]
     if resolved_mode == "ancestry":
@@ -1426,38 +1402,55 @@ def main(argv: Sequence[str] | None = None) -> int:
             ("Ploidy", str(args.ploidy)),
             ("Min IBD length", f"{float(args.min_output_cm):g} cM"),
             ("Write TSV", "Yes" if bool(args.write_tsv) else "No"),
-            ("Threads", int(args.threads)),
         ]
     )
-    config_rows = [
-        *general_config_rows,
-        ("Output", f"{output_prefix}.jhibd"),
-        ("Version", _janusx_version()),
+
+    emit_cli_config_and_log(
+        logger,
+        module_name="ibd",
+        config_title="IBD CONFIG",
+        args=args,
+        sections=[("General", general_config_rows)],
+        using_threads=int(args.threads),
+        output_prefix=str(output_prefix),
+        command_argv=argv_tokens,
+        default_prog="jx ibd",
+        line_max_chars=60,
+        include_vram_limit=False,
+    )
+
+    columns = [
+        Column("task", "Task", align="left", min_width=12, max_width=24),
+        Column("chroms", "Chroms", align="right", fmt="int", min_width=6, optional=True),
+        Column("markers", "Markers", align="right", fmt="int", min_width=11, optional=True),
+        Column("segments", "Segments", align="right", fmt="int", min_width=12, optional=True),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=7, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
     ]
-    host = socket.gethostname()
-    if terminal_rich:
-        emit_cli_configuration(
-            terminal_logger,
-            app_title="JanusX - IBD",
-            config_title="IBD CONFIG",
-            host=host,
-            sections=[("General", general_config_rows)],
-            footer_rows=[("Output prefix", str(output_prefix))],
-            line_max_chars=_TERMINAL_SECTION_WIDTH,
-        )
-    _report_banner(report_logger, "JanusX - IBD Pipeline Analysis")
-    _report_block(report_logger, "System Context")
-    _report_kv(report_logger, "Host", host)
-    for _rk, _rv in build_repro_log_rows():
-        _report_kv(report_logger, _rk, _rv)
-    _report_kv(report_logger, "Threads", int(args.threads))
-    report_logger.info("")
-    _report_block(report_logger, "Configuration")
-    for key, value in config_rows:
-        _report_kv(report_logger, key, format_config_value_for_display(key, value))
-    emit_command_to_log(report_logger, default_prog="jx ibd", argv=argv)
-    report_logger.info("")
-    _report_block(report_logger, "Stage Progress")
+    reporter = RunReporter(
+        module="ibd",
+        logger=logger,
+        columns=columns,
+        total_tasks=1,
+        output_dir=str(output_prefix.parent),
+        output_prefix=str(output_prefix),
+        log_path=log_path,
+        table_title="IBD tasks",
+        task_unit="task",
+        suppress_legacy_file_info=True,
+        run_start_ts=wall_started,
+        progress_mode=getattr(args, "progress", None),
+        verbose=bool(getattr(args, "verbose", False)),
+    )
+
+    peak_rss_bytes: int | None = None
+
+    def _sample_rss_bytes() -> int | None:
+        nonlocal peak_rss_bytes
+        cur, _peak = get_process_rss_bytes()
+        if cur is not None:
+            peak_rss_bytes = cur if peak_rss_bytes is None else max(peak_rss_bytes, cur)
+        return cur
 
     options = {
         "target": str(target),
@@ -1531,349 +1524,183 @@ def main(argv: Sequence[str] | None = None) -> int:
         options["fb_bridge_same_founder_gaps"] = bool(args.fb_bridge_same_founder_gaps)
         options["fb_near_background"] = bool(args.fb_near_background)
 
-    inspected_samples: int | None = None
-    progress_total: int | None = None
-    inspected_chroms: int | None = None
-    max_chrom_markers: int | None = None
-    estimated_peak_rss_bytes: int = 0
-    count_task = None
-    if terminal_rich:
-        count_task = CliStatus(
-            f"Loading genotype from {progress_target_label}...",
-            enabled=True,
-            use_process=True,
-        )
-        count_task.__enter__()
+    run_status = "SUCCESS"
+    run_error: str | None = None
+    exit_code = 0
+
     try:
-        (
-            inspected_samples,
-            progress_total,
-            inspected_chroms,
-            max_chrom_markers,
-        ) = _inspect_target_dimensions(target_kind, target)
-        if progress_total is not None:
-            report_logger.info(
-                f"  Progress denominator : {progress_total:,} target markers"
-            )
-        if (
-            inspected_samples is not None
-            and max_chrom_markers is not None
-            and inspected_chroms is not None
-        ):
-            ref_samples, ref_max_chrom_markers = _inspect_reference_dimensions(reference)
-            ref_lower = "" if reference is None else str(reference).lower()
-            ref_is_vcf = ref_lower.endswith((".vcf", ".vcf.gz"))
-            # Only emit peak-RSS preflight when BOTH reference sample count and
-            # reference max-chromosome marker count (if -ref is set) are known,
-            # avoiding silent underestimates on unindexed VCF/HapMap references.
-            if reference is None or (
-                ref_samples is not None and ref_max_chrom_markers is not None
+        inspected_samples: int | None = None
+        progress_total: int | None = None
+        inspected_chroms: int | None = None
+        max_chrom_markers: int | None = None
+        estimated_peak_rss_bytes: int = 0
+        with reporter.prep_stage(f"Inspecting target {progress_target_label}"):
+            (
+                inspected_samples,
+                progress_total,
+                inspected_chroms,
+                max_chrom_markers,
+            ) = _inspect_target_dimensions(target_kind, target)
+            if (
+                inspected_samples is not None
+                and max_chrom_markers is not None
+                and inspected_chroms is not None
             ):
-                estimated_peak_rss_bytes = _estimate_peak_rss_bytes(
-                    samples=inspected_samples,
-                    max_chrom_markers=max_chrom_markers,
-                    ploidy=str(args.ploidy),
-                    threads=int(args.threads),
-                    ref_samples=ref_samples,
-                    ref_max_chrom_markers=ref_max_chrom_markers,
-                    target_is_vcf=(target_kind == "vcf"),
-                    ref_is_vcf=ref_is_vcf,
-                )
-        if count_task is not None:
-            if inspected_samples is not None and progress_total is not None:
-                count_task.complete(
-                    f"Loading genotype from {progress_target_label} "
-                    f"(n={inspected_samples:,}, nSNP={progress_total:,})"
-                )
-            else:
-                count_task.complete(f"Loading genotype from {progress_target_label}")
-    finally:
-        if count_task is not None:
-            count_task.close(show_done=False)
-    if estimated_peak_rss_bytes and inspected_chroms is not None:
-        _emit_memory_preflight(
-            report_logger,
-            chromosomes=inspected_chroms,
-            estimated_peak_rss_bytes=estimated_peak_rss_bytes,
-        )
-        if terminal_logger is not report_logger:
-            _emit_memory_preflight(
-                terminal_logger,
-                chromosomes=inspected_chroms,
-                estimated_peak_rss_bytes=estimated_peak_rss_bytes,
-            )
+                ref_samples, ref_max_chrom_markers = _inspect_reference_dimensions(reference)
+                ref_lower = "" if reference is None else str(reference).lower()
+                ref_is_vcf = ref_lower.endswith((".vcf", ".vcf.gz"))
+                if reference is None or (
+                    ref_samples is not None and ref_max_chrom_markers is not None
+                ):
+                    estimated_peak_rss_bytes = _estimate_peak_rss_bytes(
+                        samples=inspected_samples,
+                        max_chrom_markers=max_chrom_markers,
+                        ploidy=str(args.ploidy),
+                        threads=int(args.threads),
+                        ref_samples=ref_samples,
+                        ref_max_chrom_markers=ref_max_chrom_markers,
+                        target_is_vcf=(target_kind == "vcf"),
+                        ref_is_vcf=ref_is_vcf,
+                    )
 
-    reporter = _IbdProgressReporter(
-        report_logger if terminal_rich else logger,
-        total=progress_total,
-        task_label=mode_label,
-    )
-    try:
-        summary = json.loads(jxrs.haploid_ibd_run(json.dumps(options), reporter))
-    except Exception as exc:
-        reporter.close()
-        logger.error(str(exc))
-        return 1
-    processing_elapsed = reporter.elapsed_seconds()
-    reporter.close()
-
-    generated_outputs = [Path(str(summary["output_path"]))]
-    if summary.get("tsv_path"):
-        generated_outputs.append(Path(str(summary["tsv_path"])))
-    if summary.get("posterior_path"):
-        generated_outputs.append(Path(str(summary["posterior_path"])))
-    if summary.get("mott_diagnostics_path"):
-        generated_outputs.append(Path(str(summary["mott_diagnostics_path"])))
-    if summary.get("naohmm_diagnostics_path"):
-        generated_outputs.append(Path(str(summary["naohmm_diagnostics_path"])))
-    if summary.get("naohmm_step_posteriors_path"):
-        generated_outputs.append(Path(str(summary["naohmm_step_posteriors_path"])))
-    if summary.get("oop_tracks_path"):
-        generated_outputs.append(Path(str(summary["oop_tracks_path"])))
-
-    report_logger.info("")
-    _report_block(report_logger, "Outputs Generated")
-    for path in generated_outputs:
-        _report_kv(report_logger, "Output", path)
-    _report_kv(report_logger, "Log", log_path)
-    report_logger.info("")
-    _report_block(report_logger, "Advanced Parameters")
-    _report_kv(report_logger, "Min seed cM", float(args.min_seed_cm))
-    _report_kv(report_logger, "Min output cM", float(args.min_output_cm))
-    _report_kv(report_logger, "Max gap cM", float(args.max_gap_cm))
-    _report_kv(report_logger, "Max mismatch rate", float(args.max_mismatch_rate))
-    _report_kv(report_logger, "Min markers", int(args.min_markers))
-    _report_kv(report_logger, "Inbred het threshold", float(args.inbred_het_threshold))
-    _report_kv(report_logger, "cM per Mb", float(args.cm_per_mb))
-    if resolved_mode == "ancestry":
-        _report_kv(report_logger, "Ancestry model", str(args.ancestry_model))
-        if str(args.ancestry_model) == "mott":
-            _report_kv(report_logger, "Mott generations", float(args.mott_generations))
-            _report_kv(
-                report_logger,
-                "Mott parent match",
-                float(args.mott_parent_match_prob),
+        if inspected_samples is not None and progress_total is not None:
+            reporter.prep(
+                f"Target {progress_target_label} ({input_format}): "
+                f"{inspected_samples:,} samples, {progress_total:,} markers"
             )
-            _report_kv(report_logger, "Mott map scale cM", float(args.mott_map_scale_cm))
-            _report_kv(report_logger, "Mott unknown fold", float(args.mott_unknown_fold))
-            _report_kv(
-                report_logger,
-                "Mott max markers",
-                int(args.mott_max_markers_per_chrom),
-            )
-            _report_kv(
-                report_logger,
-                "Mott posterior TSV",
-                "Yes" if bool(args.mott_write_posterior) else "No",
-            )
-            _report_kv(
-                report_logger,
-                "Mott diagnostics",
-                "Yes" if bool(args.mott_write_diagnostics) else "No",
-            )
-            _report_kv(
-                report_logger,
-                "Mott ambiguity delta",
-                float(args.mott_ambiguity_delta),
-            )
-        elif str(args.ancestry_model) == "naohmm":
-            _report_kv(report_logger, "Ancestry step cM", float(args.ancestry_step_cm))
-            _report_kv(report_logger, "Ancestry error rate", float(args.ancestry_error_rate))
-            _report_kv(report_logger, "Top donors", int(args.ancestry_top_donors))
-            _report_kv(
-                report_logger,
-                "NAOHMM unknown prior",
-                float(args.naohmm_unknown_prior),
-            )
-            _report_kv(
-                report_logger,
-                "NAOHMM overdispersion",
-                float(args.naohmm_overdispersion),
-            )
-            _report_kv(
-                report_logger,
-                "NAOHMM recomb rate",
-                float(args.naohmm_recomb_rate),
-            )
-            _report_kv(
-                report_logger,
-                "NAOHMM unknown thresh",
-                float(args.naohmm_unknown_threshold),
-            )
-            _report_kv(
-                report_logger,
-                "NAOHMM ambiguity margin",
-                float(args.naohmm_ambiguity_margin),
-            )
-            _report_kv(
-                report_logger,
-                "NAOHMM min posterior",
-                float(args.naohmm_min_posterior),
-            )
-            _report_kv(
-                report_logger,
-                "NAOHMM burst prob",
-                float(args.naohmm_burst_prob),
-            )
-            _report_kv(
-                report_logger,
-                "NAOHMM unknown LLR bias",
-                float(args.naohmm_unknown_llr_bias),
-            )
-            _report_kv(
-                report_logger,
-                "NAOHMM min switch cM",
-                float(args.naohmm_min_switch_cm),
-            )
-            _report_kv(
-                report_logger,
-                "NAOHMM emit ambig MAP",
-                "Yes" if bool(args.naohmm_emit_ambiguous_map) else "No",
-            )
-            _report_kv(
-                report_logger,
-                "NAOHMM max adaptive err",
-                float(args.naohmm_max_adaptive_err),
-            )
-            _report_kv(report_logger, "NAOHMM decode", str(args.naohmm_decode))
-            if str(args.naohmm_decode) == "path":
-                _report_kv(
-                    report_logger,
-                    "NAOHMM decode switch cM",
-                    float(args.naohmm_decode_switch_cost),
-                )
-            _report_kv(
-                report_logger,
-                "NAOHMM near-bg weight",
-                float(args.naohmm_near_bg_weight),
-            )
-            _report_kv(
-                report_logger,
-                "NAOHMM diagnostics",
-                "Yes" if bool(args.naohmm_write_diagnostics) else "No",
-            )
-            _report_kv(
-                report_logger,
-                "NAOHMM step post",
-                "Yes" if bool(args.naohmm_write_step_posteriors) else "No",
-            )
-        elif str(args.ancestry_model) == "fb":
-            _report_kv(report_logger, "Ancestry step cM", float(args.ancestry_step_cm))
-            _report_kv(report_logger, "Ancestry error rate", float(args.ancestry_error_rate))
-            _report_kv(report_logger, "Top donors", int(args.ancestry_top_donors))
-            _report_kv(report_logger, "FB dosage encoding", str(args.fb_dosage_encoding))
-            _report_kv(
-                report_logger,
-                "FB Viterbi gate",
-                "Yes" if bool(args.fb_viterbi_gate) else "No",
-            )
-            _report_kv(
-                report_logger,
-                "FB same-founder gap bridge",
-                "Yes" if bool(args.fb_bridge_same_founder_gaps) else "No",
-            )
-            _report_kv(report_logger, "FB near background", "Yes" if args.fb_near_background else "No")
         else:
-            _report_kv(report_logger, "Ancestry step cM", float(args.ancestry_step_cm))
-            _report_kv(
-                report_logger,
-                "Step max markers",
-                int(args.ancestry_step_max_markers)
-                if int(args.ancestry_step_max_markers) > 0
-                else "unscaled (0)",
+            reporter.prep(f"Target {progress_target_label} ({input_format})")
+        if estimated_peak_rss_bytes and inspected_chroms is not None:
+            reporter.prep(
+                f"Preflight: {inspected_chroms:,} chromosomes, "
+                f"estimated peak RSS {estimated_peak_rss_bytes / (1024.0**3):.1f} GiB"
             )
-            _report_kv(report_logger, "Ancestry error rate", float(args.ancestry_error_rate))
-            _report_kv(report_logger, "Switch penalty", float(args.ancestry_switch_penalty))
-            _report_kv(report_logger, "Top donors", int(args.ancestry_top_donors))
-            if bool(args.viterbi_emit_posterior):
-                _report_kv(report_logger, "Viterbi posterior", f"Yes ({args.fb_dosage_encoding})")
-            if bool(args.discover_oop):
-                _report_kv(report_logger, "Discover OOP", "Yes")
-                _report_kv(report_logger, "OOP window bp", int(args.oop_window_bp))
-                _report_kv(report_logger, "OOP max tracks", int(args.oop_max_tracks))
-                _report_kv(report_logger, "OOP min cluster", int(args.oop_min_cluster_size))
-                _report_kv(report_logger, "OOP min founder dist", float(args.oop_min_founder_dist))
-    report_logger.info("")
-    _report_block(report_logger, "Execution Summary")
-    _report_kv(report_logger, "Status", "done")
-    _report_kv(report_logger, "Mode", str(summary["mode"]))
-    _report_kv(report_logger, "Chromosomes", f"{int(summary['chromosomes']):,}")
-    _report_kv(report_logger, "Markers analyzed", f"{int(summary['markers_processed']):,}")
-    if resolved_mode == "ancestry":
-        exact_n = int(summary.get("aligned_exact_markers", 0))
-        swapped_n = int(summary.get("aligned_swapped_markers", 0))
-        incompat_n = int(summary.get("aligned_incompatible_markers", 0))
-        if exact_n or swapped_n or incompat_n:
-            _report_kv(
-                report_logger,
-                "Aligned markers",
-                f"exact={exact_n:,}, swapped={swapped_n:,}, incompatible={incompat_n:,}",
-            )
-        if str(args.ancestry_model) == "mott":
-            info_n = int(summary.get("mott_informative_markers", 0))
-            sel_n = int(summary.get("mott_selected_markers", 0))
-            _report_kv(
-                report_logger,
-                "Mott marker pool",
-                f"informative={info_n:,}, selected={sel_n:,}",
-            )
-    _report_kv(
-        report_logger,
-        "Target samples",
-        f"{int(summary['target_samples']):,} "
-        f"(inbred={int(summary['inbred_samples']):,}, diploid={int(summary['diploid_samples']):,})",
-    )
-    if int(summary["reference_samples"]) > 0:
-        _report_kv(
-            report_logger,
-            "Reference samples",
-            f"{int(summary['reference_samples']):,}",
-        )
-    if int(summary.get("oop_tracks_discovered", 0)) > 0:
-        _report_kv(
-            report_logger,
-            "OOP tracks discovered",
-            f"{int(summary['oop_tracks_discovered']):,}",
-        )
-    _report_kv(report_logger, "Segments", f"{int(summary['segments_written']):,}")
-    if int(summary["sparse_bins_written"]) > 0:
-        _report_kv(
-            report_logger, "Sparse bins", f"{int(summary['sparse_bins_written']):,}"
-        )
-    _report_kv(report_logger, "Sparse nnz", f"{int(summary['sparse_nnz']):,}")
-    elapsed_seconds = max(time.monotonic() - wall_started, 0.0)
-    _report_kv(report_logger, "Total wall time", f"{elapsed_seconds:.2f}s")
-    report_logger.info(f"IBD run status: done; log: {log_path}")
+        _sample_rss_bytes()
+        column_hints: dict[str, list[object]] = {"task": [mode_label]}
+        if inspected_chroms is not None:
+            column_hints["chroms"] = [inspected_chroms]
+        if progress_total is not None:
+            column_hints["markers"] = [progress_total]
+        reporter.set_column_hints(column_hints)
+        reporter.begin_tasks()
 
-    if terminal_rich:
-        log_success(
-            terminal_logger,
-            f"{mode_label} ...Finished "
-            f"({int(summary['segments_written']):,} segments, "
-            f"{int(summary['markers_processed']):,} markers) "
-            f"[{format_elapsed(processing_elapsed)}]",
-            force_color=True,
+        with reporter.task(mode_label) as task:
+            t0 = time.monotonic()
+            progress_cb = _IbdProgressReporter(
+                task,
+                total=progress_total,
+                sample_rss=_sample_rss_bytes,
+            )
+            summary = json.loads(jxrs.haploid_ibd_run(json.dumps(options), progress_cb))
+            elapsed = max(time.monotonic() - t0, 0.0)
+            rss = _sample_rss_bytes()
+
+            artifact_specs = [
+                ("output_path", "archive"),
+                ("tsv_path", "tsv"),
+                ("posterior_path", "posterior"),
+                ("mott_diagnostics_path", "diagnostics"),
+                ("naohmm_diagnostics_path", "diagnostics"),
+                ("naohmm_step_posteriors_path", "posterior"),
+                ("oop_tracks_path", "tracks"),
+            ]
+            for key, kind in artifact_specs:
+                art_val = summary.get(key)
+                if art_val:
+                    task.artifact(str(art_val), kind=kind)
+
+            task.diagnostic_section(
+                "Advanced Parameters",
+                _build_advanced_parameter_rows(args, resolved_mode),
+            )
+
+            exec_rows: list[tuple[str, object]] = [
+                ("Mode", str(summary["mode"])),
+                ("Chromosomes", f"{int(summary['chromosomes']):,}"),
+                ("Markers analyzed", f"{int(summary['markers_processed']):,}"),
+            ]
+            if resolved_mode == "ancestry":
+                exact_n = int(summary.get("aligned_exact_markers", 0))
+                swapped_n = int(summary.get("aligned_swapped_markers", 0))
+                incompat_n = int(summary.get("aligned_incompatible_markers", 0))
+                if exact_n or swapped_n or incompat_n:
+                    exec_rows.append(
+                        (
+                            "Aligned markers",
+                            f"exact={exact_n:,}, swapped={swapped_n:,}, incompatible={incompat_n:,}",
+                        )
+                    )
+                if str(args.ancestry_model) == "mott":
+                    info_n = int(summary.get("mott_informative_markers", 0))
+                    sel_n = int(summary.get("mott_selected_markers", 0))
+                    exec_rows.append(
+                        (
+                            "Mott marker pool",
+                            f"informative={info_n:,}, selected={sel_n:,}",
+                        )
+                    )
+            exec_rows.append(
+                (
+                    "Target samples",
+                    f"{int(summary['target_samples']):,} "
+                    f"(inbred={int(summary['inbred_samples']):,}, "
+                    f"diploid={int(summary['diploid_samples']):,})",
+                )
+            )
+            if int(summary["reference_samples"]) > 0:
+                exec_rows.append(
+                    ("Reference samples", f"{int(summary['reference_samples']):,}")
+                )
+            if int(summary.get("oop_tracks_discovered", 0)) > 0:
+                exec_rows.append(
+                    (
+                        "OOP tracks discovered",
+                        f"{int(summary['oop_tracks_discovered']):,}",
+                    )
+                )
+            exec_rows.append(("Segments", f"{int(summary['segments_written']):,}"))
+            if int(summary["sparse_bins_written"]) > 0:
+                exec_rows.append(
+                    ("Sparse bins", f"{int(summary['sparse_bins_written']):,}")
+                )
+            exec_rows.append(("Sparse nnz", f"{int(summary['sparse_nnz']):,}"))
+            task.diagnostic_section("Execution Summary", exec_rows)
+
+            task.result(
+                status="SUCCESS",
+                task=mode_label,
+                chroms=int(summary["chromosomes"]),
+                markers=int(summary["markers_processed"]),
+                segments=int(summary["segments_written"]),
+                time_s=elapsed,
+                rss_bytes=rss,
+            )
+    except KeyboardInterrupt:
+        run_status = "CANCELLED"
+        run_error = "Interrupted by user (Ctrl+C)."
+        exit_code = 130
+    except Exception as exc:
+        run_status = "FAILED"
+        run_error = str(exc)
+        exit_code = 1
+    finally:
+        _sample_rss_bytes()
+        reporter.finish(
+            status=run_status,
+            error=run_error,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
         )
-        saved_lines = "\n".join(f"  {path}" for path in generated_outputs)
-        terminal_logger.info(f"Saved IBD outputs:\n{saved_lines}")
-        lt = time.localtime()
-        endinfo = (
-            f"\nFinished. Total wall time: {max(elapsed_seconds, 0.0):.2f} seconds\n"
-            f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-            f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
-        )
-        _emit_to_file_handlers(report_logger, logging.INFO, endinfo)
-        log_success(terminal_logger, endinfo)
-    else:
-        log_success(
-            report_logger,
-            f"Finished {mode_label}: {int(summary['segments_written']):,} segments "
-            f"across {int(summary['chromosomes']):,} chromosomes "
-            f"({int(summary['markers_processed']):,} markers, "
-            f"{int(summary['target_samples']):,} samples).",
-        )
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from janusx.script._common.interrupt import force_exit, install_interrupt_handlers
+
+    install_interrupt_handlers()
+    try:
+        rc = main()
+    except BrokenPipeError:
+        raise SystemExit(1)
+    except KeyboardInterrupt:
+        force_exit(130, "Interrupted by user (Ctrl+C).")
+    raise SystemExit(rc)

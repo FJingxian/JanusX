@@ -10,18 +10,17 @@ import json
 import logging
 import math
 import os
-import socket
 import sys
 import time
 from array import array
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from janusx import janusx as jxrs
 from janusx._plink import open_text_auto, pvar_path_for_prefix
+from ._common import interrupt as _interrupt_mod
 from ._common.cli_args import add_common_runtime_args, resolve_common_runtime
 from ._common.cli_core import (
     CliArgumentParser,
@@ -36,47 +35,25 @@ from ._common.cli_ranges import (
     parse_cli_ranges,
 )
 from ._common.config_render import (
-    build_repro_log_rows,
-    emit_command_to_log,
-    emit_cli_configuration,
-    format_config_value_for_display,
+    emit_cli_config_and_log,
     set_verbose_debug,
 )
 from ._common.grmio import genotype_cache_prefix
 from ._common.log import get_log_path, setup_logging
-from ._common.pathcheck import safe_expanduser
-from ._common.progress import (
-    CliStatus,
-    _emit_to_file_handlers,
-    build_rich_progress,
-    format_elapsed,
-    log_success,
-    rich_progress_available,
-    stdout_is_tty,
+from ._common.pathcheck import format_path_for_display, safe_expanduser
+from ._common.reporting import (
+    Column,
+    RunReporter,
+    StageReporter,
+    TaskReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
 )
 from ._common.threads import detect_effective_threads
 
 
-_REPORT_RULE = "=" * 72
-_TERMINAL_SECTION_WIDTH = 60
-_IMP_PROGRESS_BAR_WIDTH = 12
 _IMP_PREFLIGHT_RSS_NUMERATOR = 5
 _IMP_PREFLIGHT_RSS_DENOMINATOR = 3
-
-
-def _report_banner(logger: logging.Logger, title: str) -> None:
-    logger.info(_REPORT_RULE)
-    logger.info(str(title))
-    logger.info(_REPORT_RULE)
-    logger.info("")
-
-
-def _report_block(logger: logging.Logger, title: str) -> None:
-    logger.info(f"[ {title} ]")
-
-
-def _report_kv(logger: logging.Logger, key: str, value: object) -> None:
-    logger.info(f"  {str(key):<20} : {value}")
 
 
 def _format_mode(mode: str) -> str:
@@ -873,37 +850,8 @@ def _inspect_reference_dimensions(
 
 
 def _process_rss_bytes() -> int:
-    current_rss = 0
-    statm = Path("/proc/self/statm")
-    if statm.is_file():
-        try:
-            resident_pages = int(statm.read_text().split()[1])
-            current_rss = resident_pages * int(os.sysconf("SC_PAGE_SIZE"))
-        except (OSError, ValueError, IndexError):
-            current_rss = 0
-    try:
-        import resource
-
-        maximum_rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-        if sys.platform.startswith("linux"):
-            maximum_rss *= 1024
-    except (ImportError, OSError, ValueError):
-        maximum_rss = 0
-    return max(current_rss, maximum_rss)
-
-
-def _emit_memory_preflight(
-    logger: logging.Logger,
-    inspection: _WindowInspection,
-) -> None:
-    suffix = " (sampled)" if inspection.estimated else ""
-    if inspection.windows > 0:
-        win_prefix = "~" if inspection.estimated else ""
-        logger.info(f"windows                       {win_prefix}{inspection.windows:,}{suffix}")
-    logger.info(
-        "estimated peak RSS            "
-        f"{inspection.estimated_peak_rss_bytes / (1024.0**3):.1f} GiB{suffix}"
-    )
+    cur, peak = get_process_rss_bytes()
+    return int(max(cur or 0, peak or 0))
 
 
 def _set_preflight_estimate(
@@ -962,29 +910,6 @@ def _set_preflight_estimate(
         mode=inspection.mode,
         index_status=inspection.index_status,
     )
-
-def _janusx_version() -> str:
-    try:
-        return version("janusx")
-    except PackageNotFoundError:
-        return "unknown"
-
-
-def _logger_handlers(
-    logger: logging.Logger,
-    name: str,
-    *,
-    file_handlers: bool,
-) -> logging.Logger:
-    child = logging.getLogger(name)
-    child.handlers.clear()
-    child.setLevel(logging.INFO)
-    child.propagate = False
-    for handler in list(logger.handlers):
-        if isinstance(handler, logging.FileHandler) == bool(file_handlers):
-            child.addHandler(handler)
-    return child
-
 
 def _output_destination(prefix: Path, output_format: str) -> Path:
     prefix = safe_expanduser(prefix)
@@ -1128,111 +1053,70 @@ def _validate_modes(
     return "phasing-imputation"
 
 
-class _ImpProgressReporter:
-    """Rich progress on TTY and state-change-only progress records elsewhere."""
+def _is_interrupt_exception(exc: BaseException) -> bool:
+    """Return True if `exc` represents a user SIGINT/KeyboardInterrupt (including PyO3-wrapped)."""
+    if isinstance(exc, KeyboardInterrupt):
+        return True
+    if bool(getattr(_interrupt_mod, "_SIGINT_RECEIVED", False)):
+        return True
+    if isinstance(exc, RuntimeError) and "KeyboardInterrupt" in str(exc):
+        return True
+    return False
+
+
+class _ImpPrepProgressBridge:
+    """Bridge Rust HMP->PFILE conversion callbacks into a Preparation StageReporter."""
 
     def __init__(
         self,
-        logger: logging.Logger,
+        stage: StageReporter,
         *,
         total: int | None = None,
-        task_label: str = "IMP",
-        imputation_mode: bool = False,
+        sample_rss=None,
     ) -> None:
-        self.logger = logger
-        self._total = None if total is None else int(max(0, total))
-        self._task_label = str(task_label).strip() or "IMP"
-        self._imputation_mode = bool(imputation_mode)
-        self._started = time.monotonic()
-        self._progress = None
-        self._task_id = None
-        self._observed_phasing = False
-        self._last_progress_signature = None
-        if stdout_is_tty() and rich_progress_available():
-            self._progress = build_rich_progress(
-                description_template="[green]{task.description:<16}",
-                show_spinner=True,
-                show_bar=True,
-                show_percentage=self._total is not None,
-                show_elapsed=True,
-                show_remaining=self._total is not None,
-                field_templates=[],
-                bar_width=_IMP_PROGRESS_BAR_WIDTH,
-                transient=True,
-            )
+        self._stage = stage
+        self._total = None if total is None or total <= 0 else int(total)
+        self._sample_rss = sample_rss
 
-    def elapsed_seconds(self) -> float:
-        return max(0.0, time.monotonic() - self._started)
-
-    def _start_progress(self) -> None:
-        if self._progress is None or self._task_id is not None:
-            return
-        self._progress.start()
-        self._task_id = self._progress.add_task(
-            self._task_label,
-            total=self._total,
-        )
-
-    def _log_progress_change(
+    def __call__(
         self,
-        *,
         stage: str,
-        stage_label: str,
         chrom: str,
         window_index: int,
         markers: int,
         variants_written: int,
         samples: int,
     ) -> None:
-        if stage not in {
-            "prepare",
-            "direct",
-            "phase",
-            "impute",
-            "window_done",
-            "complete",
-        }:
-            return
-        completed = (
-            self._total
-            if stage == "complete" and self._total is not None
-            else min(self._total, variants_written)
-            if self._total is not None
-            else variants_written
-        )
-        signature = (
-            stage_label,
-            chrom,
-            window_index,
-            markers,
-            completed,
-            samples,
-        )
-        if signature == self._last_progress_signature:
-            return
-        self._last_progress_signature = signature
-        parts = [f"stage={stage_label}"]
-        if chrom:
-            parts.append(f"chromosome={chrom}")
-        if stage not in {"prepare", "complete"}:
-            parts.append(f"window={window_index + 1:,}")
-        if markers and stage != "complete":
-            parts.append(f"window_markers={markers:,}")
-        if self._total is not None:
-            percent = 100.0 * float(completed) / float(self._total)
-            parts.append(
-                f"completed={int(completed):,}/{self._total:,} "
-                f"({percent:.1f}%)"
+        if self._sample_rss is not None:
+            self._sample_rss()
+        if self._total is not None and str(stage) not in {"prepare"}:
+            done_val = (
+                self._total
+                if str(stage) in {"cache_done", "complete"}
+                else min(self._total, int(max(0, variants_written)))
             )
-        elif completed:
-            parts.append(f"completed={int(completed):,}")
-        if samples and stage in {"prepare", "complete"}:
-            parts.append(f"samples={samples:,}")
-        message = "  Progress             : " + " | ".join(parts)
-        if self._progress is not None:
-            _emit_to_file_handlers(self.logger, logging.INFO, message)
-        else:
-            self.logger.info(message)
+            self._stage.progress(done_val, self._total)
+
+
+class _ImpProgressReporter:
+    """Bridge Rust IMP progress callbacks into RunReporter/TaskReporter."""
+
+    def __init__(
+        self,
+        task: TaskReporter,
+        *,
+        total: int | None = None,
+        task_label: str = "IMP",
+        imputation_mode: bool = False,
+        sample_rss=None,
+    ) -> None:
+        self._task = task
+        self._total = None if total is None or total <= 0 else int(total)
+        self._task_label = str(task_label).strip() or "IMP"
+        self._imputation_mode = bool(imputation_mode)
+        self._sample_rss = sample_rss
+        self._observed_phasing = False
+        self._last_stage: str | None = None
 
     def __call__(
         self,
@@ -1245,10 +1129,7 @@ class _ImpProgressReporter:
     ) -> None:
         stage = str(stage)
         chrom = str(chrom)
-        window_index = int(max(0, window_index))
-        markers = int(max(0, markers))
         variants_written = int(max(0, variants_written))
-        samples = int(max(0, samples))
         if stage in {"cache", "cache_done"}:
             stage_label = "Caching"
         elif stage == "complete":
@@ -1273,39 +1154,21 @@ class _ImpProgressReporter:
             )
         else:
             stage_label = self._task_label
-        self._start_progress()
-        if self._progress is not None and self._task_id is not None:
-            update_fields = {
-                "description": stage_label,
-            }
-            if self._total is not None:
-                cache_stage = stage in {"prepare", "cache", "cache_done"}
-                update_fields["completed"] = (
-                    self._total
-                    if stage == "complete"
-                    else (
-                        0
-                        if cache_stage
-                        else min(self._total, variants_written)
-                    )
-                )
-            self._progress.update(self._task_id, **update_fields)
-        self._log_progress_change(
-            stage=stage,
-            stage_label=stage_label,
-            chrom=chrom,
-            window_index=window_index,
-            markers=markers,
-            variants_written=variants_written,
-            samples=samples,
-        )
 
-    def close(self) -> None:
-        if self._progress is not None:
-            if self._task_id is not None:
-                self._progress.stop()
-            self._progress = None
-            self._task_id = None
+        desc = f"{stage_label} {chrom}".strip() if chrom else stage_label
+        if self._sample_rss is not None:
+            self._sample_rss()
+        if desc != self._last_stage and stage != "complete":
+            self._last_stage = desc
+            self._task.begin_stage(desc)
+        if self._total is not None:
+            cache_stage = stage in {"prepare", "cache", "cache_done"}
+            done_val = (
+                self._total
+                if stage == "complete"
+                else (0 if cache_stage else min(self._total, variants_written))
+            )
+            self._task.progress(done_val, self._total, stage=desc)
 
 
 def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
@@ -1632,10 +1495,11 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
     return parser
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     wall_started = time.monotonic()
-    parser = build_parser()
-    args = parser.parse_args()
+    argv_tokens = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser(argv_tokens)
+    args = parser.parse_args(argv_tokens)
     resolve_common_runtime(args, parser, apply_device=False)
     set_verbose_debug(bool(getattr(args, "verbose", False)))
     if args.threads is None:
@@ -1670,26 +1534,12 @@ def main() -> int:
     log_path = str(output_prefix) + ".log"
     logger: logging.Logger = setup_logging(log_path)
     log_path = get_log_path(logger) or log_path
-    terminal_rich = bool(stdout_is_tty() and rich_progress_available())
-    if terminal_rich:
-        report_logger = _logger_handlers(
-            logger,
-            "janusx.imp.file_only",
-            file_handlers=True,
-        )
-        terminal_logger = _logger_handlers(
-            logger,
-            "janusx.imp.stream_only",
-            file_handlers=False,
-        )
-    else:
-        report_logger = logger
-        terminal_logger = logger
-    target_display = str(target)
+
+    target_display = format_path_for_display(str(target))
     progress_target_label = (
         target_display
         if len(target_display) <= 56
-        else os.path.basename(target_display.rstrip("/\\"))
+        else os.path.basename(str(target).rstrip("/\\"))
     )
     input_format = {
         "bfile": "PLINK BED",
@@ -1697,7 +1547,9 @@ def main() -> int:
         "vcf": "VCF",
         "hmp": "HapMap",
     }.get(target_kind, target_kind.upper())
-    reference_label = "None" if reference is None else str(reference)
+    reference_label = (
+        "None" if reference is None else format_path_for_display(str(reference))
+    )
     region_label = (
         "Whole input" if not regions else format_normalized_ranges(regions)
     )
@@ -1707,7 +1559,7 @@ def main() -> int:
         if bool(args.only_phase)
         else "Phasing&Imputing"
     )
-    general_config_rows = [
+    general_config_rows: list[tuple[str, object]] = [
         ("Genotype file", target_display),
         ("Input format", input_format),
         ("Reference", reference_label),
@@ -1720,37 +1572,55 @@ def main() -> int:
         ("Phase states", f"{int(args.phase_states):,}"),
         ("Imputation states", f"{int(args.imp_states):,}"),
         ("Seed", int(args.seed)),
-        ("Threads", int(args.threads)),
     ]
-    config_rows = [
-        *general_config_rows,
-        ("Output", str(output)),
-        ("Version", _janusx_version()),
+
+    emit_cli_config_and_log(
+        logger,
+        module_name="imp",
+        config_title="IMP CONFIG",
+        args=args,
+        sections=[("General", general_config_rows)],
+        using_threads=int(args.threads),
+        output_prefix=str(output_prefix),
+        command_argv=argv_tokens,
+        default_prog="jx imp",
+        line_max_chars=60,
+        include_vram_limit=False,
+    )
+
+    columns = [
+        Column("task", "Task", align="left", min_width=12, max_width=24),
+        Column("samples", "Samples", align="right", fmt="int", min_width=8, optional=True),
+        Column("variants", "Variants", align="right", fmt="int", min_width=11, optional=True),
+        Column("windows", "Windows", align="right", fmt="int", min_width=8, optional=True),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=7, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
     ]
-    host = socket.gethostname()
-    if terminal_rich:
-        emit_cli_configuration(
-            terminal_logger,
-            app_title="JanusX - IMP",
-            config_title="IMP CONFIG",
-            host=host,
-            sections=[("General", general_config_rows)],
-            footer_rows=[("Output prefix", str(output_prefix))],
-            line_max_chars=_TERMINAL_SECTION_WIDTH,
-        )
-    _report_banner(report_logger, "JanusX - IMP Pipeline Analysis")
-    _report_block(report_logger, "System Context")
-    _report_kv(report_logger, "Host", host)
-    for _rk, _rv in build_repro_log_rows():
-        _report_kv(report_logger, _rk, _rv)
-    _report_kv(report_logger, "Threads", int(args.threads))
-    report_logger.info("")
-    _report_block(report_logger, "Configuration")
-    for key, value in config_rows:
-        _report_kv(report_logger, key, format_config_value_for_display(key, value))
-    emit_command_to_log(report_logger, default_prog="jx imp")
-    report_logger.info("")
-    _report_block(report_logger, "Stage Progress")
+    reporter = RunReporter(
+        module="imp",
+        logger=logger,
+        columns=columns,
+        total_tasks=1,
+        output_dir=str(output_prefix.parent),
+        output_prefix=str(output_prefix),
+        log_path=log_path,
+        table_title="Imputation tasks",
+        task_unit="task",
+        suppress_legacy_file_info=True,
+        run_start_ts=wall_started,
+        progress_mode=getattr(args, "progress", None),
+        verbose=bool(getattr(args, "verbose", False)),
+    )
+
+    peak_rss_bytes: int | None = None
+
+    def _sample_rss_bytes() -> int | None:
+        nonlocal peak_rss_bytes
+        cur, _peak = get_process_rss_bytes()
+        if cur is not None:
+            peak_rss_bytes = cur if peak_rss_bytes is None else max(peak_rss_bytes, cur)
+        return cur
+
     options = {
         "target": str(target),
         "reference": None if reference is None else str(reference),
@@ -1802,68 +1672,32 @@ def main() -> int:
         "assume_global_phase": bool(args.assume_global_phase),
         "diagnostic_site": diagnostic_site,
     }
-    progress_total = None
-    inspection: _WindowInspection | None = None
-    count_task = None
-    if terminal_rich:
-        count_task = CliStatus(
-            f"Loading genotype from {progress_target_label}...",
-            enabled=True,
-            use_process=True,
-        )
-        count_task.__enter__()
+
+    run_status = "SUCCESS"
+    run_error: str | None = None
+    exit_code = 0
+
     try:
-        inspection = _inspect_target_dimensions(
-            target_kind,
-            target,
-            regions,
-            map_path=None
-            if args.map is None
-            else safe_expanduser(args.map),
-            window_cm=float(args.window),
-            overlap_cm=float(args.overlap),
-            window_markers=int(args.window_markers),
-            threads=int(args.threads),
-        )
-        def _emit_index_status(label: str, status: str | None) -> None:
+        cache_progress_total: int | None = None
+        inspection: _WindowInspection | None = None
+        reference_inspection: _WindowInspection | None = None
+        prep_notes: list[str] = []
+        prep_warnings: list[str] = []
+
+        def _record_index_status(label: str, status: str | None) -> None:
             if not status:
                 return
             msg = f"{label} {status}"
-            is_warn = status.startswith("not created:")
-            (report_logger.warning if is_warn else report_logger.info)(msg)
-            if terminal_logger is not report_logger:
-                (terminal_logger.warning if is_warn else terminal_logger.info)(msg)
-
-        _emit_index_status("VCF coordinate index", inspection.index_status)
-        # Sampled preflight uses an unbounded progress bar so an approximate
-        # marker count never causes progress to stall at 100% early or jump.
-        progress_total = (
-            None
-            if inspection.estimated
-            else (int(inspection.markers) if inspection.markers > 0 else None)
-        )
-        if progress_total is not None:
-            report_logger.info(
-                f"  Progress denominator : {progress_total:,} target markers"
-            )
-        elif inspection.estimated and inspection.markers > 0:
-            report_logger.info(
-                f"  Estimated markers    : ~{inspection.markers:,} target markers (sampled; unbounded progress)"
-            )
-        try:
-            if inspection.markers == 0 and not inspection.estimated:
-                raise ValueError(
-                    "no markers remain inside the requested -bimrange"
-                )
-            if inspection.estimated and inspection.max_window_markers == 0:
-                message = (
-                    f"Peak-memory preflight skipped for large sampled .vcf.gz ({inspection.mode}); "
-                    "set JX_IMP_PREFLIGHT_EXACT=1 for exact window and peak-RSS preflight."
-                )
-                report_logger.info(message)
+            if status.startswith("not created:"):
+                prep_warnings.append(msg)
             else:
-                reference_inspection = _inspect_reference_dimensions(
-                    reference,
+                prep_notes.append(msg)
+
+        with reporter.prep_stage(f"Inspecting target {progress_target_label}"):
+            try:
+                inspection = _inspect_target_dimensions(
+                    target_kind,
+                    target,
                     regions,
                     map_path=None
                     if args.map is None
@@ -1873,340 +1707,394 @@ def main() -> int:
                     window_markers=int(args.window_markers),
                     threads=int(args.threads),
                 )
-                if reference_inspection is not None:
-                    _emit_index_status(
-                        "Reference VCF coordinate index",
-                        reference_inspection.index_status,
-                    )
-                if (
-                    reference_inspection is not None
-                    and reference_inspection.estimated
-                    and reference_inspection.max_window_markers == 0
-                ):
-                    report_logger.info(
-                        f"Peak-memory preflight skipped for large sampled reference .vcf.gz "
-                        f"({reference_inspection.mode}); set JX_IMP_PREFLIGHT_EXACT=1 for exact preflight."
-                    )
-                else:
-                    inspection = _set_preflight_estimate(
-                        inspection,
-                        options=options,
-                        reference_inspection=reference_inspection,
-                    )
-        except Exception as exc:
-            message = f"Peak-memory preflight unavailable: {exc}"
-            report_logger.warning(message)
-            terminal_logger.warning(message)
-        if count_task is not None:
+                _record_index_status("VCF coordinate index", inspection.index_status)
+                cache_progress_total = (
+                    None
+                    if inspection.estimated
+                    else (int(inspection.markers) if inspection.markers > 0 else None)
+                )
+                try:
+                    if inspection.markers == 0 and not inspection.estimated:
+                        raise ValueError(
+                            "no markers remain inside the requested -bimrange"
+                        )
+                    if inspection.estimated and inspection.max_window_markers == 0:
+                        prep_notes.append(
+                            f"Peak-memory preflight skipped for large sampled .vcf.gz ({inspection.mode}); "
+                            "set JX_IMP_PREFLIGHT_EXACT=1 for exact window and peak-RSS preflight."
+                        )
+                    else:
+                        reference_inspection = _inspect_reference_dimensions(
+                            reference,
+                            regions,
+                            map_path=None
+                            if args.map is None
+                            else safe_expanduser(args.map),
+                            window_cm=float(args.window),
+                            overlap_cm=float(args.overlap),
+                            window_markers=int(args.window_markers),
+                            threads=int(args.threads),
+                        )
+                        if reference_inspection is not None:
+                            _record_index_status(
+                                "Reference VCF coordinate index",
+                                reference_inspection.index_status,
+                            )
+                        if (
+                            reference_inspection is not None
+                            and reference_inspection.estimated
+                            and reference_inspection.max_window_markers == 0
+                        ):
+                            prep_notes.append(
+                                f"Peak-memory preflight skipped for large sampled reference .vcf.gz "
+                                f"({reference_inspection.mode}); set JX_IMP_PREFLIGHT_EXACT=1 for exact preflight."
+                            )
+                        else:
+                            inspection = _set_preflight_estimate(
+                                inspection,
+                                options=options,
+                                reference_inspection=reference_inspection,
+                            )
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:
+                    if _is_interrupt_exception(exc):
+                        raise KeyboardInterrupt("Interrupted by user (Ctrl+C).") from exc
+                    prep_warnings.append(f"Peak-memory preflight unavailable: {exc}")
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                if _is_interrupt_exception(exc):
+                    raise KeyboardInterrupt("Interrupted by user (Ctrl+C).") from exc
+                prep_warnings.append(
+                    f"Genotype dimensions unavailable for startup planning. {exc}"
+                )
+
+        if inspection is not None:
             if inspection.markers > 0:
                 snp_label = (
                     f"~{inspection.markers:,}"
                     if inspection.estimated
                     else f"{inspection.markers:,}"
                 )
-                dim_summary = f"(n={inspection.samples:,}, nSNP={snp_label})"
+                reporter.prep(
+                    f"Target {progress_target_label} ({input_format}): "
+                    f"{inspection.samples:,} samples, {snp_label} markers"
+                )
             else:
-                dim_summary = f"(n={inspection.samples:,})"
-            count_task.complete(
-                f"Loading genotype from {progress_target_label} {dim_summary}"
-            )
-    except Exception as exc:
-        message = (
-            "Genotype dimensions unavailable for startup planning. "
-            f"{exc}"
-        )
-        report_logger.warning(message)
-        terminal_logger.warning(message)
-    finally:
-        if count_task is not None:
-            count_task.close(show_done=False)
-    if inspection is not None and inspection.estimated_peak_rss_bytes:
-        _emit_memory_preflight(report_logger, inspection)
-        if terminal_logger is not report_logger:
-            _emit_memory_preflight(terminal_logger, inspection)
-    reporter = _ImpProgressReporter(
-        report_logger if terminal_rich else logger,
-        total=progress_total,
-        task_label=progress_label,
-        imputation_mode=(not bool(args.only_phase)),
-    )
-    if target_kind == "hmp":
-        cache_prefix = _hmp_cache_prefix(target)
-        cache_prefix.parent.mkdir(parents=True, exist_ok=True)
-        if _pfile_cache_complete(cache_prefix):
-            report_logger.info(f"Using HMP PFILE cache: {cache_prefix}")
+                reporter.prep(
+                    f"Target {progress_target_label} ({input_format}): "
+                    f"{inspection.samples:,} samples"
+                )
+            if inspection.estimated_peak_rss_bytes:
+                suffix = " (sampled)" if inspection.estimated else ""
+                win_prefix = "~" if inspection.estimated else ""
+                if inspection.windows > 0:
+                    reporter.prep(
+                        f"Preflight: {win_prefix}{inspection.windows:,} windows{suffix}, "
+                        f"estimated peak RSS {inspection.estimated_peak_rss_bytes / (1024.0**3):.1f} GiB{suffix}"
+                    )
+                else:
+                    reporter.prep(
+                        f"Preflight: estimated peak RSS "
+                        f"{inspection.estimated_peak_rss_bytes / (1024.0**3):.1f} GiB{suffix}"
+                    )
         else:
-            report_logger.info(f"Creating HMP PFILE cache: {cache_prefix}")
-            try:
-                jxrs.imp_convert_to_pgen(
-                    str(target),
-                    str(cache_prefix),
-                    reporter,
-                )
-            except Exception as exc:
-                reporter.close()
-                logger.error(str(exc))
-                return 1
-        target = cache_prefix
-        options["target"] = str(target)
+            reporter.prep(f"Target {progress_target_label} ({input_format})")
 
-    try:
-        summary = json.loads(jxrs.imp_run(json.dumps(options), reporter))
-    except Exception as exc:
-        reporter.close()
-        logger.error(str(exc))
-        return 1
-    reporter(
-        "complete",
-        "",
-        0,
-        int(summary["variants_written"]),
-        int(summary["variants_written"]),
-        int(summary["samples_written"]),
-    )
-    processing_elapsed = reporter.elapsed_seconds()
-    reporter.close()
-    harmonized_mono = int(summary.get("harmonized_monomorphic_markers") or 0)
-    if harmonized_mono > 0:
-        mono_msg = (
-            f"Harmonized {harmonized_mono:,} monomorphic target marker(s) "
-            "(missing allele placeholder e.g. 0/.) against reference alleles."
-        )
-        report_logger.info(mono_msg)
-        if terminal_logger is not report_logger:
-            terminal_logger.info(mono_msg)
-    skipped_mismatch = int(summary.get("skipped_allele_mismatch_markers") or 0)
-    if skipped_mismatch > 0:
-        examples = list(summary.get("skipped_allele_mismatch_examples") or [])
-        example_suffix = (
-            f" (e.g. {', '.join(examples)})" if examples else ""
-        )
-        action_note = (
-            "excluded from reference phasing"
-            if bool(args.only_phase)
-            else "imputed from reference panel"
-        )
-        mismatch_msg = (
-            f"Skipped {skipped_mismatch:,} target/reference allele-mismatched marker(s)"
-            f"{example_suffix}; {action_note}."
-        )
-        report_logger.warning(mismatch_msg)
-        if terminal_logger is not report_logger:
-            terminal_logger.warning(mismatch_msg)
-    skipped_dup_target = int(summary.get("skipped_duplicate_target_markers") or 0)
-    if skipped_dup_target > 0:
-        examples = list(summary.get("skipped_duplicate_target_examples") or [])
-        example_suffix = f" (e.g. {', '.join(examples)})" if examples else ""
-        dup_msg = (
-            f"Skipped {skipped_dup_target:,} duplicate-position target marker(s)"
-            f"{example_suffix}; kept highest-call-rate record."
-        )
-        report_logger.warning(dup_msg)
-        if terminal_logger is not report_logger:
-            terminal_logger.warning(dup_msg)
-    skipped_dup_ref = int(summary.get("skipped_duplicate_reference_markers") or 0)
-    if skipped_dup_ref > 0:
-        examples = list(summary.get("skipped_duplicate_reference_examples") or [])
-        example_suffix = f" (e.g. {', '.join(examples)})" if examples else ""
-        dup_ref_msg = (
-            f"Skipped {skipped_dup_ref:,} duplicate-position reference marker(s)"
-            f"{example_suffix}; kept first record."
-        )
-        report_logger.warning(dup_ref_msg)
-        if terminal_logger is not report_logger:
-            terminal_logger.warning(dup_ref_msg)
-    skipped_inv_ref = int(summary.get("skipped_invalid_reference_markers") or 0)
-    if skipped_inv_ref > 0:
-        examples = list(summary.get("skipped_invalid_reference_examples") or [])
-        example_suffix = f" (e.g. {', '.join(examples)})" if examples else ""
-        inv_ref_msg = (
-            f"Skipped {skipped_inv_ref:,} invalid reference marker(s)"
-            f"{example_suffix}; reference requires phased nonmissing biallelic variants."
-        )
-        report_logger.warning(inv_ref_msg)
-        if terminal_logger is not report_logger:
-            terminal_logger.warning(inv_ref_msg)
-    skipped_multi_target = int(summary.get("skipped_multiallelic_target_markers") or 0)
-    if skipped_multi_target > 0:
-        examples = list(summary.get("skipped_multiallelic_target_examples") or [])
-        example_suffix = f" (e.g. {', '.join(examples)})" if examples else ""
-        multi_msg = (
-            f"Skipped {skipped_multi_target:,} target-only multiallelic marker(s)"
-            f"{example_suffix}; imputation requires biallelic variants."
-        )
-        report_logger.warning(multi_msg)
-        if terminal_logger is not report_logger:
-            terminal_logger.warning(multi_msg)
-    if str(args.format).lower() == "pfile":
-        generated_outputs = [
-            Path(f"{output}.pgen"),
-            Path(f"{output}.pvar"),
-            Path(f"{output}.psam"),
-        ]
-    else:
-        generated_outputs = [output]
-    if summary.get("hmm_trace"):
-        hmm_trace_path = Path(f"{output}.imp.hmm.tsv")
-        with hmm_trace_path.open("w", newline="") as handle:
-            trace_writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-            trace_writer.writerow(
-                (
-                    "CHROM",
-                    "POS",
-                    "SAMPLE",
-                    "WINDOW",
-                    "ROUND",
-                    "TRANSITION",
-                    "STATE_ALLELES",
-                    "EMISSION",
-                    "FORWARD",
-                    "BACKWARD",
-                    "POSTERIOR_NORM",
-                    "PHASE_SWAP",
-                    "PHASE_LOG_ODDS",
-                    "PHASE_THRESHOLD",
-                    "SELECTED_ALLELES",
+        for note in prep_notes:
+            reporter.log_info(note)
+        for warning in prep_warnings:
+            reporter.warn(warning)
+
+        if target_kind == "hmp":
+            cache_prefix = _hmp_cache_prefix(target)
+            cache_prefix.parent.mkdir(parents=True, exist_ok=True)
+            if _pfile_cache_complete(cache_prefix):
+                reporter.prep(
+                    f"Using HMP PFILE cache: {format_path_for_display(str(cache_prefix))}"
                 )
+            else:
+                with reporter.prep_stage(
+                    "Converting HMP to PFILE cache",
+                    kind=("determinate" if cache_progress_total else "indeterminate"),
+                    total=cache_progress_total,
+                ) as cache_stage:
+                    cache_cb = _ImpPrepProgressBridge(
+                        cache_stage,
+                        total=cache_progress_total,
+                        sample_rss=_sample_rss_bytes,
+                    )
+                    try:
+                        jxrs.imp_convert_to_pgen(
+                            str(target),
+                            str(cache_prefix),
+                            cache_cb,
+                        )
+                    except KeyboardInterrupt:
+                        raise
+                    except Exception as exc:
+                        if _is_interrupt_exception(exc):
+                            raise KeyboardInterrupt("Interrupted by user (Ctrl+C).") from exc
+                        raise
+                reporter.prep(
+                    f"Created HMP PFILE cache: {format_path_for_display(str(cache_prefix))}"
+                )
+            target = cache_prefix
+            options["target"] = str(target)
+
+        _sample_rss_bytes()
+        column_hints: dict[str, list[object]] = {"task": [mode_label]}
+        if inspection is not None:
+            if inspection.samples > 0:
+                column_hints["samples"] = [inspection.samples]
+            variant_hint = inspection.markers
+            if (
+                reference_inspection is not None
+                and reference_inspection.markers > variant_hint
+            ):
+                variant_hint = reference_inspection.markers
+            if variant_hint > 0:
+                column_hints["variants"] = [variant_hint]
+            if inspection.windows > 0:
+                column_hints["windows"] = [inspection.windows]
+        reporter.set_column_hints(column_hints)
+        reporter.begin_tasks()
+
+        # Reference imputation outputs target + imputed reference variants while
+        # Rust callbacks report cumulative output variants_written; avoid an
+        # inaccurate target-marker denominator by using an indeterminate spinner.
+        task_progress_total = (
+            None if mode == "reference-imputation" else cache_progress_total
+        )
+        with reporter.task(mode_label) as task:
+            t0 = time.monotonic()
+            progress_cb = _ImpProgressReporter(
+                task,
+                total=task_progress_total,
+                task_label=progress_label,
+                imputation_mode=(not bool(args.only_phase)),
+                sample_rss=_sample_rss_bytes,
             )
-            for row in summary["hmm_trace"]:
-                trace_writer.writerow(
+            try:
+                summary = json.loads(jxrs.imp_run(json.dumps(options), progress_cb))
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                if _is_interrupt_exception(exc):
+                    raise KeyboardInterrupt("Interrupted by user (Ctrl+C).") from exc
+                raise
+            elapsed = max(time.monotonic() - t0, 0.0)
+            rss = _sample_rss_bytes()
+
+            harmonized_mono = int(summary.get("harmonized_monomorphic_markers") or 0)
+            if harmonized_mono > 0:
+                reporter.log_info(
+                    f"Harmonized {harmonized_mono:,} monomorphic target marker(s) "
+                    "(missing allele placeholder e.g. 0/.) against reference alleles."
+                )
+
+            skipped_mismatch = int(summary.get("skipped_allele_mismatch_markers") or 0)
+            if skipped_mismatch > 0:
+                examples = list(summary.get("skipped_allele_mismatch_examples") or [])
+                example_suffix = f" (e.g. {', '.join(examples)})" if examples else ""
+                action_note = (
+                    "excluded from reference phasing"
+                    if bool(args.only_phase)
+                    else "imputed from reference panel"
+                )
+                reporter.warn(
+                    f"Skipped {skipped_mismatch:,} target/reference allele-mismatched marker(s)"
+                    f"{example_suffix}; {action_note}."
+                )
+
+            skipped_dup_target = int(summary.get("skipped_duplicate_target_markers") or 0)
+            if skipped_dup_target > 0:
+                examples = list(summary.get("skipped_duplicate_target_examples") or [])
+                example_suffix = f" (e.g. {', '.join(examples)})" if examples else ""
+                reporter.warn(
+                    f"Skipped {skipped_dup_target:,} duplicate-position target marker(s)"
+                    f"{example_suffix}; kept highest-call-rate record."
+                )
+
+            skipped_dup_ref = int(summary.get("skipped_duplicate_reference_markers") or 0)
+            if skipped_dup_ref > 0:
+                examples = list(summary.get("skipped_duplicate_reference_examples") or [])
+                example_suffix = f" (e.g. {', '.join(examples)})" if examples else ""
+                reporter.warn(
+                    f"Skipped {skipped_dup_ref:,} duplicate-position reference marker(s)"
+                    f"{example_suffix}; kept first record."
+                )
+
+            skipped_inv_ref = int(summary.get("skipped_invalid_reference_markers") or 0)
+            if skipped_inv_ref > 0:
+                examples = list(summary.get("skipped_invalid_reference_examples") or [])
+                example_suffix = f" (e.g. {', '.join(examples)})" if examples else ""
+                reporter.warn(
+                    f"Skipped {skipped_inv_ref:,} invalid reference marker(s)"
+                    f"{example_suffix}; reference requires phased nonmissing biallelic variants."
+                )
+
+            skipped_multi_target = int(summary.get("skipped_multiallelic_target_markers") or 0)
+            if skipped_multi_target > 0:
+                examples = list(summary.get("skipped_multiallelic_target_examples") or [])
+                example_suffix = f" (e.g. {', '.join(examples)})" if examples else ""
+                reporter.warn(
+                    f"Skipped {skipped_multi_target:,} target-only multiallelic marker(s)"
+                    f"{example_suffix}; imputation requires biallelic variants."
+                )
+
+            if str(args.format).lower() == "pfile":
+                for geno_path in (
+                    Path(f"{output}.pgen"),
+                    Path(f"{output}.pvar"),
+                    Path(f"{output}.psam"),
+                ):
+                    task.artifact(str(geno_path), kind="genotype")
+            else:
+                task.artifact(str(output), kind="genotype")
+
+            if summary.get("hmm_trace"):
+                hmm_trace_path = Path(f"{output}.imp.hmm.tsv")
+                with hmm_trace_path.open("w", newline="") as handle:
+                    trace_writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+                    trace_writer.writerow(
+                        (
+                            "CHROM",
+                            "POS",
+                            "SAMPLE",
+                            "WINDOW",
+                            "ROUND",
+                            "TRANSITION",
+                            "STATE_ALLELES",
+                            "EMISSION",
+                            "FORWARD",
+                            "BACKWARD",
+                            "POSTERIOR_NORM",
+                            "PHASE_SWAP",
+                            "PHASE_LOG_ODDS",
+                            "PHASE_THRESHOLD",
+                            "SELECTED_ALLELES",
+                        )
+                    )
+                    for row in summary["hmm_trace"]:
+                        trace_writer.writerow(
+                            (
+                                row["chrom"],
+                                row["position"],
+                                row["sample"],
+                                row["window_index"],
+                                row["round"],
+                                row["transition_probability"],
+                                json.dumps(row["state_alleles"], separators=(",", ":")),
+                                json.dumps(row["emission_probabilities"], separators=(",", ":")),
+                                json.dumps(row["forward_probabilities"], separators=(",", ":")),
+                                json.dumps(row["backward_probabilities"], separators=(",", ":")),
+                                json.dumps(row["posterior_normalization"], separators=(",", ":")),
+                                row["phase_swap"],
+                                row["phase_log_odds"],
+                                row["phase_threshold"],
+                                json.dumps(row["selected_alleles"], separators=(",", ":")),
+                            )
+                        )
+                task.artifact(str(hmm_trace_path), kind="diagnostics")
+
+            task.diagnostic_section(
+                "Advanced Parameters",
+                [
+                    ("Seed", int(args.seed)),
+                    ("Window cM", float(args.window)),
+                    ("Overlap cM", float(args.overlap)),
+                    ("Window markers", int(args.window_markers)),
+                    ("Phase states", int(args.phase_states)),
+                    ("Imputation states", int(args.imp_states)),
+                    ("Adaptive states", bool(args.adaptive_states)),
+                    ("EM", bool(args.em)),
+                    ("Assume global phase", bool(args.assume_global_phase)),
+                    ("Peak active bytes", int(summary["peak_window_bytes"])),
+                ],
+            )
+
+            parameter_trace = summary.get("parameter_trace", [])
+            if parameter_trace:
+                trace_lines = ["CHROM\tWINDOW\tSTAGE\tROUND\tNE\tERR"]
+                for row in parameter_trace:
+                    trace_lines.append(
+                        f"{row['chrom']}\t{int(row['window_index'])}\t{row['stage']}"
+                        f"\t{int(row['round'])}\t{int(row['ne'])}\t{float(row['err']):.6g}"
+                    )
+                task.diagnostic_section(
+                    "EM Parameter Trace",
+                    [("", "\n".join(trace_lines))],
+                )
+
+            exec_rows: list[tuple[str, object]] = [
+                ("Variants written", f"{int(summary['variants_written']):,}"),
+                ("Samples", f"{int(summary['samples_written']):,}"),
+                ("Total windows", f"{int(summary['total_target_windows']):,}"),
+                ("Direct-imputation", f"{int(summary['direct_imputation_windows']):,}"),
+                ("Normal phasing", f"{int(summary['normal_phasing_windows']):,}"),
+                (
+                    "Reference-assisted phasing",
+                    f"{int(summary.get('reference_phasing_windows', 0)):,}",
+                ),
+                ("Imputation windows", f"{int(summary['imputation_windows']):,}"),
+                (
+                    "Direct bypass",
+                    f"{100.0 * float(summary['direct_bypass_fraction']):.1f}%",
+                ),
+            ]
+            if harmonized_mono > 0:
+                exec_rows.append(("Harmonized monomorphic", f"{harmonized_mono:,}"))
+            if summary.get("direct_fallback_reasons"):
+                exec_rows.append(
                     (
-                        row["chrom"],
-                        row["position"],
-                        row["sample"],
-                        row["window_index"],
-                        row["round"],
-                        row["transition_probability"],
-                        json.dumps(row["state_alleles"], separators=(",", ":")),
-                        json.dumps(row["emission_probabilities"], separators=(",", ":")),
-                        json.dumps(row["forward_probabilities"], separators=(",", ":")),
-                        json.dumps(row["backward_probabilities"], separators=(",", ":")),
-                        json.dumps(row["posterior_normalization"], separators=(",", ":")),
-                        row["phase_swap"],
-                        row["phase_log_odds"],
-                        row["phase_threshold"],
-                        json.dumps(row["selected_alleles"], separators=(",", ":")),
+                        "Fallback reasons",
+                        json.dumps(summary["direct_fallback_reasons"], sort_keys=True),
                     )
                 )
-        generated_outputs.append(hmm_trace_path)
-    report_logger.info("")
-    _report_block(report_logger, "Outputs Generated")
-    for path in generated_outputs:
-        _report_kv(report_logger, "Output", path)
-    _report_kv(report_logger, "Log", log_path)
-    report_logger.info("")
-    _report_block(report_logger, "Advanced Parameters")
-    _report_kv(report_logger, "Seed", int(args.seed))
-    _report_kv(report_logger, "Window cM", float(args.window))
-    _report_kv(report_logger, "Overlap cM", float(args.overlap))
-    _report_kv(report_logger, "Window markers", int(args.window_markers))
-    _report_kv(report_logger, "Phase states", int(args.phase_states))
-    _report_kv(report_logger, "Imputation states", int(args.imp_states))
-    _report_kv(report_logger, "Adaptive states", bool(args.adaptive_states))
-    _report_kv(report_logger, "EM", bool(args.em))
-    _report_kv(
-        report_logger,
-        "Assume global phase",
-        bool(args.assume_global_phase),
-    )
-    _report_kv(
-        report_logger,
-        "Peak active bytes",
-        int(summary["peak_window_bytes"]),
-    )
-    parameter_trace = summary.get("parameter_trace", [])
-    if parameter_trace:
-        report_logger.info("")
-        _report_block(report_logger, "EM Parameter Trace")
-        report_logger.info("  CHROM\tWINDOW\tSTAGE\tROUND\tNE\tERR")
-        for row in parameter_trace:
-            report_logger.info(
-                f"  {row['chrom']}\t{int(row['window_index'])}\t{row['stage']}"
-                f"\t{int(row['round'])}\t{int(row['ne'])}\t{float(row['err']):.6g}"
+            task.diagnostic_section("Execution Summary", exec_rows)
+
+            task.result(
+                status="SUCCESS",
+                task=mode_label,
+                samples=int(summary["samples_written"]),
+                variants=int(summary["variants_written"]),
+                windows=int(summary["total_target_windows"]),
+                time_s=elapsed,
+                rss_bytes=rss,
             )
-    report_logger.info("")
-    _report_block(report_logger, "Execution Summary")
-    _report_kv(report_logger, "Status", "done")
-    _report_kv(report_logger, "Variants written", int(summary["variants_written"]))
-    _report_kv(report_logger, "Samples", int(summary["samples_written"]))
-    _report_kv(
-        report_logger,
-        "Total windows",
-        int(summary["total_target_windows"]),
-    )
-    _report_kv(
-        report_logger,
-        "Direct-imputation",
-        int(summary["direct_imputation_windows"]),
-    )
-    _report_kv(
-        report_logger,
-        "Normal phasing",
-        int(summary["normal_phasing_windows"]),
-    )
-    _report_kv(
-        report_logger,
-        "Reference-assisted phasing",
-        int(summary.get("reference_phasing_windows", 0)),
-    )
-    _report_kv(
-        report_logger,
-        "Imputation windows",
-        int(summary["imputation_windows"]),
-    )
-    _report_kv(
-        report_logger,
-        "Direct bypass",
-        f"{100.0 * float(summary['direct_bypass_fraction']):.1f}%",
-    )
-    if summary.get("direct_fallback_reasons"):
-        _report_kv(
-            report_logger,
-            "Fallback reasons",
-            json.dumps(summary["direct_fallback_reasons"], sort_keys=True),
-        )
-    elapsed_seconds = max(time.monotonic() - wall_started, 0.0)
-    _report_kv(report_logger, "Total wall time", f"{elapsed_seconds:.2f}s")
-    report_logger.info(f"IMP run status: done; log: {log_path}")
-    if terminal_rich:
-        phase_performed = int(summary["normal_phasing_windows"]) > 0
-        imputation_performed = int(summary["imputation_windows"]) > 0
-        if phase_performed and imputation_performed:
-            completion_label = "Phasing&Imputing"
-        elif phase_performed:
-            completion_label = "Phasing"
-        elif imputation_performed:
-            completion_label = "Imputing"
+    except KeyboardInterrupt:
+        run_status = "CANCELLED"
+        run_error = "Interrupted by user (Ctrl+C)."
+        exit_code = 130
+    except Exception as exc:
+        if _is_interrupt_exception(exc):
+            run_status = "CANCELLED"
+            run_error = "Interrupted by user (Ctrl+C)."
+            exit_code = 130
         else:
-            completion_label = "Phasing"
-        log_success(
-            terminal_logger,
-            f"{completion_label} ...Finished "
-            f"({int(summary['variants_written']):,} markers written) "
-            f"[{format_elapsed(processing_elapsed)}]",
-            force_color=True,
+            run_status = "FAILED"
+            run_error = str(exc)
+            exit_code = 1
+    finally:
+        _sample_rss_bytes()
+        reporter.finish(
+            status=run_status,
+            error=run_error,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
         )
-        saved_lines = "\n".join(f"  {path}" for path in generated_outputs)
-        saved_format = "PFILE" if str(args.format).lower() == "pfile" else "VCF"
-        terminal_logger.info(
-            f"Saved genotype in {saved_format} format:\n{saved_lines}"
-        )
-        lt = time.localtime()
-        endinfo = (
-            f"\nFinished. Total wall time: {max(elapsed_seconds, 0.0):.2f} seconds\n"
-            f"{lt.tm_year}-{lt.tm_mon}-{lt.tm_mday} "
-            f"{lt.tm_hour}:{lt.tm_min}:{lt.tm_sec}"
-        )
-        _emit_to_file_handlers(report_logger, logging.INFO, endinfo)
-        log_success(terminal_logger, endinfo)
-    else:
-        log_success(
-            report_logger,
-            f"Phased {int(summary['variants_written'])} variants for "
-            f"{int(summary['samples_written'])} samples.",
-        )
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from janusx.script._common.interrupt import force_exit, install_interrupt_handlers
+
+    install_interrupt_handlers()
+    try:
+        rc = main()
+    except BrokenPipeError:
+        raise SystemExit(1)
+    except KeyboardInterrupt:
+        force_exit(130, "Interrupted by user (Ctrl+C).")
+    raise SystemExit(rc)

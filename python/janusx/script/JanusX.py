@@ -642,7 +642,9 @@ def main():
                     # log before finalization.  Several utility modules use
                     # ``raise SystemExit(1)`` for validation/native-worker
                     # failures, which bypasses their normal Exception path.
-                    if exc.code not in (None, 0):
+                    if exc.code not in (None, 0) and not getattr(
+                        logging.getLogger(), "_janusx_finished_reported", False
+                    ):
                         try:
                             logging.getLogger().error(
                                 "JanusX module exited before completion (status=%s).",
@@ -653,6 +655,11 @@ def main():
                     finalize_logging(success=exc.code in (None, 0))
                     raise
                 except KeyboardInterrupt:
+                    from janusx.script._common.log import finalize_logging
+
+                    if getattr(logging.getLogger(), "_janusx_cancelled_reported", False):
+                        finalize_logging(success=False)
+                        raise SystemExit(130)
                     # force_exit() records the reason before closing the
                     # active spool; finalizing first would discard that log
                     # handler and leave only stderr output.
@@ -660,8 +667,19 @@ def main():
                 except BaseException:
                     from janusx.script._common.log import finalize_logging
 
+                    root_logger = logging.getLogger()
+                    if getattr(root_logger, "_janusx_finished_reported", False):
+                        if getattr(root_logger, "_janusx_verbose_reported", False):
+                            try:
+                                root_logger.exception(
+                                    "JanusX module exited with error (verbose traceback)."
+                                )
+                            except Exception:
+                                pass
+                        finalize_logging(success=False)
+                        raise SystemExit(1)
                     try:
-                        logging.getLogger().exception(
+                        root_logger.exception(
                             "JanusX module exited unexpectedly."
                         )
                     except Exception:

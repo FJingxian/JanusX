@@ -1451,6 +1451,9 @@ def setup_logging(
     logger = logging.getLogger()
     logger.setLevel(logging.INFO)
     logger.handlers.clear()
+    setattr(logger, "_janusx_cancelled_reported", False)
+    setattr(logger, "_janusx_finished_reported", False)
+    setattr(logger, "_janusx_verbose_reported", False)
     if handler is not None:
         logger.addHandler(handler)
         setattr(logger, "_janusx_log_file_handler", handler)

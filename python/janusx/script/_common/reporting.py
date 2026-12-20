@@ -1666,7 +1666,13 @@ class RunReporter:
         self.output_spec = resolve_output_spec(output_dir=output_dir, output_prefix=output_prefix)
         self.output_dir = self.output_spec.directory
         self.output_prefix = self.output_spec.prefix
-        self.log_path = log_path
+        from .log import get_log_path as _get_log_path
+        _resolved_log_path = _get_log_path(logger) if logger is not None else ""
+        self.log_path = _resolved_log_path or log_path
+        if self.logger is not None:
+            setattr(self.logger, "_janusx_cancelled_reported", False)
+            setattr(self.logger, "_janusx_finished_reported", False)
+            setattr(self.logger, "_janusx_verbose_reported", bool(verbose))
         self.table_title = table_title or f"{self.module} tasks"
         self.table_subtitle = table_subtitle
         self.task_unit = str(task_unit or "tasks")
@@ -2941,6 +2947,10 @@ class RunReporter:
         if self._finished:
             return
         self._finished = True
+        if self.logger is not None:
+            setattr(self.logger, "_janusx_finished_reported", True)
+            if str(status).upper() == "CANCELLED":
+                setattr(self.logger, "_janusx_cancelled_reported", True)
         self._finish_start_ts = time.monotonic()
         self._unregister_active()
         self._progress_mgr.stop()

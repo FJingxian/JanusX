@@ -27,16 +27,15 @@ from janusx._plink import (
 )
 
 from janusx.assoc.workflow import (
-    _format_cli_finished_timestamp,
     _gwas_terminal_config_line_max_chars,
     _inspect_genotype_with_status,
     _load_covariates_for_models,
     _load_phenotype_with_status,
-    _terminal_saved_result_paths,
     load_or_build_grm_with_cache,
 )
 from janusx.assoc.workflow_cache import _gwas_cache_prefix_with_params
 from janusx.gfreader import prepare_bed_logic_keep_mask_pure_line
+from janusx.script._common import interrupt as _interrupt_mod
 from janusx.script._common.cli_args import (
     add_common_covariate_file_or_site_arg,
     add_common_genotype_source_args,
@@ -53,7 +52,6 @@ from janusx.script._common.cli_args import (
 )
 from janusx.script._common.config_render import (
     emit_cli_config_and_log,
-    emit_cli_finished_footer,
     is_verbose_debug,
 )
 from janusx.script._common.genoio import (
@@ -71,7 +69,7 @@ from janusx.script._common.cli_ranges import (
     format_normalized_range,
     parse_cli_ranges,
 )
-from janusx.script._common.log import setup_logging
+from janusx.script._common.log import get_log_path, setup_logging
 from janusx.script._common.memory import (
     detect_available_host_memory_bytes,
     resolve_decode_mmap_window_mb as _common_resolve_decode_mmap_window_mb,
@@ -86,25 +84,23 @@ from janusx.script._common.pathcheck import (
     ensure_all_true,
     ensure_file_exists,
     ensure_plink_prefix_exists,
-    format_path_for_display,
     safe_expanduser,
 )
 from janusx.script._common.progress import (
-    CliStatus,
-    ProgressAdapter,
-    build_rich_progress,
     format_elapsed,
-    print_failure,
-    print_success,
-    rich_progress_available,
     stdout_is_tty,
+)
+from janusx.script._common.reporting import (
+    Column,
+    RunReporter,
+    TaskReporter,
+    build_rss_stats,
+    get_process_rss_bytes,
 )
 from janusx.script._common.threads import (
     apply_outer_thread_cap,
     detect_effective_threads,
-    format_requested_thread_usage,
 )
-from janusx.assoc.workflow_ui import _emit_plain_info_line, _rich_success
 from janusx.assoc.workflow_ui import _run_fastplot_from_tsv_with_status
 from janusx.pyBLUP.assoc import FvLMM
 
@@ -694,7 +690,8 @@ def _prepare_site_keep(
     het_threshold: float,
     snps_only: bool,
     threads: int,
-    use_spinner: bool,
+    use_spinner: bool = False,
+    task: TaskReporter | None = None,
 ) -> np.ndarray:
     if len(sample_ids) == 0:
         raise ValueError("GARFIELD metadata statistics require at least one sample.")
@@ -702,9 +699,6 @@ def _prepare_site_keep(
         [int(sample_index_map[str(sid)]) for sid in sample_ids],
         dtype=np.int64,
     )
-    task_label = "Computing trait-subset row statistics..."
-    fail_label = "Computing trait-subset row statistics ...Failed"
-    done_label = "Computing trait-subset row statistics ...Finished"
     mmap_window_mb = _common_resolve_decode_mmap_window_mb(
         str(genofile),
         int(len(sample_ids)),
@@ -713,34 +707,30 @@ def _prepare_site_keep(
         needs_copy=False,
         buffers=1,
     )
-    with CliStatus(task_label, enabled=bool(use_spinner), use_process=True) as task:
-        try:
-            site_keep_raw, _n_samples, n_total_sites = prepare_bed_logic_keep_mask_pure_line(
-                str(genofile),
-                sample_indices=sample_indices,
-                maf_threshold=float(maf_threshold),
-                max_missing_rate=float(max_missing_rate),
-                het_threshold=float(het_threshold),
-                snps_only=bool(snps_only),
-                mmap_window_mb=(int(mmap_window_mb) if mmap_window_mb is not None else None),
-                threads=max(1, int(threads)),
-            )
-            site_keep = np.ascontiguousarray(
-                np.asarray(site_keep_raw, dtype=np.bool_).reshape(-1),
-                dtype=np.bool_,
-            )
-            if int(site_keep.shape[0]) != int(n_total_sites):
-                raise ValueError(
-                    "GARFIELD site_keep length mismatch: "
-                    f"mask={int(site_keep.shape[0])}, total={int(n_total_sites)}"
-                )
-            kept_n = int(np.count_nonzero(site_keep))
-            if kept_n <= 0:
-                raise ValueError("GARFIELD metadata statistics produced zero active SNPs.")
-        except BaseException:
-            task.fail(fail_label)
-            raise
-        task.complete(f"{done_label} (nSNP={kept_n})")
+    if task is not None:
+        task.begin_stage("Computing trait-subset row statistics")
+    site_keep_raw, _n_samples, n_total_sites = prepare_bed_logic_keep_mask_pure_line(
+        str(genofile),
+        sample_indices=sample_indices,
+        maf_threshold=float(maf_threshold),
+        max_missing_rate=float(max_missing_rate),
+        het_threshold=float(het_threshold),
+        snps_only=bool(snps_only),
+        mmap_window_mb=(int(mmap_window_mb) if mmap_window_mb is not None else None),
+        threads=max(1, int(threads)),
+    )
+    site_keep = np.ascontiguousarray(
+        np.asarray(site_keep_raw, dtype=np.bool_).reshape(-1),
+        dtype=np.bool_,
+    )
+    if int(site_keep.shape[0]) != int(n_total_sites):
+        raise ValueError(
+            "GARFIELD site_keep length mismatch: "
+            f"mask={int(site_keep.shape[0])}, total={int(n_total_sites)}"
+        )
+    kept_n = int(np.count_nonzero(site_keep))
+    if kept_n <= 0:
+        raise ValueError("GARFIELD metadata statistics produced zero active SNPs.")
     return site_keep
 
 
@@ -1043,7 +1033,7 @@ def _run_garfield_pseudo_fvlmm(
             outpdf=figure_path,
             threshold_n_tests=bonferroni_tests,
             plot_style="garfield",
-            use_spinner=bool(use_spinner),
+            use_spinner=False,
             emit_done_line=False,
         )
         saved_paths.append(figure_path)
@@ -1591,28 +1581,21 @@ def _dedupe_saved_paths(paths: list[object]) -> list[str]:
     return out
 
 
-def _emit_garfield_saved_paths(
-    logger,
+def _register_garfield_artifacts(
+    task: TaskReporter,
     paths: list[object],
-    *,
-    use_spinner: bool,
 ) -> None:
-    saved = _terminal_saved_result_paths(_dedupe_saved_paths(paths))
-    if len(saved) == 0:
-        return
-    if len(saved) == 1:
-        _rich_success(
-            logger,
-            f"Results saved to {format_path_for_display(saved[0])}",
-            use_spinner=bool(use_spinner),
-        )
-        return
-    body = "\n".join(f"  {format_path_for_display(path)}" for path in saved)
-    _rich_success(
-        logger,
-        f"Results saved:\n{body}",
-        use_spinner=bool(use_spinner),
-    )
+    for path in _dedupe_saved_paths(paths):
+        lower = path.lower()
+        if lower.endswith(".svg") or lower.endswith(".pdf") or lower.endswith(".png"):
+            kind = "plot"
+        elif lower.endswith(".json"):
+            kind = "summary"
+        elif "diagnostics" in lower or "provenance" in lower or "audit" in lower:
+            kind = "diagnostics"
+        else:
+            kind = "tsv"
+        task.artifact(path, kind=kind)
 
 
 def _emit_garfield_bg_noise_summary_to_log(
@@ -1737,217 +1720,79 @@ def _split_structure_prior_payload(payload):
     return (prior_payload, posterior_payload)
 
 
-class _GarfieldStageProgress:
+def _is_interrupt_exception(exc: BaseException) -> bool:
+    """Return True if `exc` represents a user SIGINT/KeyboardInterrupt."""
+    if isinstance(exc, KeyboardInterrupt):
+        return True
+    if bool(getattr(_interrupt_mod, "_SIGINT_RECEIVED", False)):
+        return True
+    if isinstance(exc, RuntimeError) and "KeyboardInterrupt" in str(exc):
+        return True
+    return False
+
+
+class _GarfieldTaskProgressBridge:
+    """Bridge Rust GARFIELD progress callbacks into RunReporter/TaskReporter."""
+
     _HIDDEN_STAGES = {"null_prep", "structure_prep", "garfield_null_summary"}
+    _STAGE_LABELS = {
+        "garfield_marker_qc": "Reading genotype metadata / applying QC",
+        "garfield_auto_grm": "Building additive GRM",
+        "garfield_residual_fit": "Fitting observed-y LMM null",
+        "garfield_projection": "Building exact GRM projection",
+        "garfield_logic_bits": "Preparing scan genotype bitsets",
+        "garfield_window_fused_scan": "Wscan",
+        "garfield_gene_fused_scan": "Gscan",
+        "max6_setup_margins": "Preparing Max6 marker margins",
+        "max6_setup_ld_tags": "Preparing Max6 LD-tag universe",
+        "max6_pair_count": "Counting Bonferroni pair universe",
+        "max6_grmmax6_scan_pairs": "Screening Max6 pair chunks",
+        "max6_screen_calibration": "Max6 screen null calibration",
+        "max6_screen_validation": "Independent Max6 screen validation",
+        "max6_screen_sample_selection": "Selecting sampled Max6 null universe",
+        "max6_screen_sample_scoring": "Scoring sampled Max6 null maxima",
+        "max6_exceedance_pair_census": "Census unique pairs by support stratum",
+        "max6_exceedance_pair_preflight": "Preflighting exceedance sample memory",
+        "max6_exceedance_pair_sample_selection": "Selecting deterministic nested pair samples",
+        "max6_screen_exceedance_full_scan": "Exact full-universe exceedance audit",
+        "null_prep": "Preparing Null Penalty",
+        "null_penalty": "Estimating Null Penalty",
+        "max6_grmmax6_permutation": "Calibrating Max6 Null Threshold",
+    }
 
-    @classmethod
-    def is_hidden_stage(cls, stage: object) -> bool:
-        return str(stage).strip().lower() in cls._HIDDEN_STAGES
+    def __init__(
+        self,
+        task: TaskReporter,
+        *,
+        scan_desc: str,
+        sample_rss=None,
+    ) -> None:
+        self._task = task
+        self._scan_desc = str(scan_desc)
+        self._sample_rss = sample_rss
+        self._last_stage: str | None = None
 
-    def __init__(self, *, scan_desc: str, enabled: bool) -> None:
-        self.scan_desc = str(scan_desc)
-        self.enabled = bool(enabled)
-        self._start_ts = time.monotonic()
-        self._closed = False
-        self._rich = None
-        self._task_id: int | None = None
-        self._task_total = 1
-        self._current_stage: str | None = None
-        self._adapter: ProgressAdapter | None = None
-        self._adapter_done = 0
-        if self.enabled and rich_progress_available():
-            self._rich = build_rich_progress(
-                show_spinner=True,
-                show_bar=True,
-                show_percentage=True,
-                show_elapsed=True,
-                show_remaining=True,
-                field_templates=[],
-                bar_width=30,
-                finished_text=" ",
-                transient=True,
-            )
-
-    def _label(self, stage: str) -> str:
-        if stage == "garfield_marker_qc":
-            return "Reading genotype metadata / applying QC"
-        if stage == "garfield_auto_grm":
-            return "Building additive GRM"
-        if stage == "garfield_residual_fit":
-            return "Fitting observed-y LMM null"
-        if stage == "garfield_projection":
-            return "Building exact GRM projection"
-        if stage == "garfield_logic_bits":
-            return "Preparing scan genotype bitsets"
-        if stage == "garfield_window_fused_scan":
-            return "Wscan"
-        if stage == "garfield_gene_fused_scan":
-            return "Gscan"
-        if stage == "max6_setup_margins":
-            return "Preparing Max6 marker margins"
-        if stage == "max6_setup_ld_tags":
-            return "Preparing Max6 LD-tag universe"
-        if stage == "max6_pair_count":
-            return "Counting Bonferroni pair universe"
-        if stage == "max6_grmmax6_scan_pairs":
-            return "Screening Max6 pair chunks"
-        if stage == "max6_screen_calibration":
-            return "Max6 screen null calibration"
-        if stage == "max6_screen_validation":
-            return "Independent Max6 screen validation"
-        if stage == "max6_screen_sample_selection":
-            return "Selecting sampled Max6 null universe"
-        if stage == "max6_screen_sample_scoring":
-            return "Scoring sampled Max6 null maxima"
-        if stage == "max6_exceedance_pair_census":
-            return "Census unique pairs by support stratum"
-        if stage == "max6_exceedance_pair_preflight":
-            return "Preflighting exceedance sample memory"
-        if stage == "max6_exceedance_pair_sample_selection":
-            return "Selecting deterministic nested pair samples"
-        if stage == "max6_screen_exceedance_full_scan":
-            return "Exact full-universe exceedance audit"
-        if stage == "max6_grmmax6_scan":
-            return self.scan_desc
-        if stage == "null_prep":
-            return "Preparing Null Penalty"
-        if stage == "null_penalty":
-            return "Estimating Null Penalty"
-        if stage == "structure_prep":
-            return self.scan_desc
-        if stage == "structure_prior":
-            return self.scan_desc
-        if stage == "max6_grmmax6_permutation":
-            return "Calibrating Max6 Null Threshold"
-        return self.scan_desc
-
-    def update(self, stage: str, done: int, total: int, meta: object | None = None) -> None:
-        stage_key = str(stage).strip().lower()
+    def __call__(self, *event) -> None:
+        if len(event) == 4:
+            stage, done, total, _meta = event
+            stage_key = str(stage).strip().lower()
+        elif len(event) == 2:
+            done, total = event
+            stage_key = "scan"
+        else:
+            raise ValueError(f"unexpected GARFIELD progress event: {event!r}")
         if stage_key in self._HIDDEN_STAGES:
             return
+        if self._sample_rss is not None:
+            self._sample_rss()
+        label = self._STAGE_LABELS.get(stage_key, self._scan_desc)
+        if label != self._last_stage:
+            self._last_stage = label
+            self._task.begin_stage(label)
+        total_i = int(total)
         done_i = max(0, int(done))
-        total_i = max(done_i, int(total))
-        self._task_total = max(1, total_i)
-        label = self._label(stage_key)
-
-        if self._rich is not None:
-            if self._task_id is None:
-                self._rich.start()
-                self._task_id = self._rich.add_task(
-                    label,
-                    total=max(1, total_i),
-                    completed=min(done_i, max(1, total_i)),
-                )
-            else:
-                self._rich.update(
-                    self._task_id,
-                    description=label,
-                    total=max(1, total_i),
-                    completed=min(done_i, max(1, total_i)),
-                )
-            self._current_stage = stage_key
-            return
-
-        if not self.enabled:
-            return
-        if self._current_stage != stage_key or self._adapter is None:
-            if self._adapter is not None:
-                self._adapter.close(show_done=False)
-            self._adapter = ProgressAdapter(
-                total=max(1, total_i),
-                desc=label,
-                show_spinner=True,
-                show_postfix=False,
-                show_remaining=True,
-                keep_display=False,
-                emit_done=False,
-                bar_width=30,
-                force_animate=True,
-            )
-            self._current_stage = stage_key
-            self._adapter_done = 0
-        else:
-            self._adapter.set_total(max(1, total_i))
-
-        delta = max(0, done_i - self._adapter_done)
-        if delta > 0:
-            self._adapter.update(delta)
-        self._adapter_done = done_i
-
-    def close(self, *, success: bool = True) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        if self._adapter is not None:
-            if success:
-                self._adapter.finish()
-            self._adapter.close(show_done=False)
-            self._adapter = None
-        if self._rich is not None:
-            if success and self._task_id is not None:
-                self._rich.update(self._task_id, completed=self._task_total)
-            if self._task_id is not None:
-                self._rich.stop()
-            self._rich = None
-        if success and self.enabled:
-            elapsed = format_elapsed(time.monotonic() - self._start_ts)
-            print_success(f"{self.scan_desc} ...Finished [{elapsed}]", force_color=True)
-
-    def emit_above(self, message: str) -> None:
-        """Print a plain line above the active live progress region."""
-        text = str(message)
-        if self._rich is not None and self._task_id is not None:
-            try:
-                self._rich.console.print(text, highlight=False, markup=False)
-                return
-            except Exception:
-                pass
-        print(text, flush=True)
-
-    @property
-    def elapsed_text(self) -> str:
-        return format_elapsed(time.monotonic() - self._start_ts)
-
-
-def _run_scan_with_progress(
-    desc: str,
-    *,
-    use_spinner: bool,
-    invoke,
-    progress: _GarfieldStageProgress | None = None,
-):
-    if not bool(use_spinner):
-        with CliStatus(f"{desc}...", enabled=False, timeout=0.1):
-            return invoke(None)
-
-    stage_progress = progress or _GarfieldStageProgress(
-        scan_desc=desc,
-        enabled=bool(use_spinner),
-    )
-
-    def _progress_cb(*event) -> None:
-        if len(event) == 4:
-            stage, done, total, meta = event
-            stage_name = str(stage)
-            if _GarfieldStageProgress.is_hidden_stage(stage_name):
-                return
-            stage_progress.update(stage_name, int(done), int(total), meta)
-            return
-        if len(event) == 2:
-            done, total = event
-            stage_progress.update("scan", int(done), int(total), None)
-            return
-        raise ValueError(f"unexpected GARFIELD progress event: {event!r}")
-
-    try:
-        out = invoke(_progress_cb)
-    except BaseException:
-        stage_progress.close(success=False)
-        print_failure(f"{desc} ...Failed [{stage_progress.elapsed_text}]", force_color=True)
-        raise
-
-    stage_progress.close()
-    return out
+        if total_i > 0:
+            self._task.progress(min(done_i, total_i), total_i, stage=label)
 
 
 def _estimate_garfield_preload_bytes(
@@ -2005,7 +1850,8 @@ def _try_preload_garfield_genotypes(
     preload_genotypes: bool,
     threads: int,
     logger: logging.Logger,
-    use_spinner: bool,
+    use_spinner: bool = False,
+    reporter: RunReporter | None = None,
 ) -> Optional[int]:
     if not bool(preload_genotypes) or gwas_memload_register is None:
         return None
@@ -2034,57 +1880,61 @@ def _try_preload_garfield_genotypes(
         and (max_preload_bytes <= 0 or est_total_bytes > max_preload_bytes)
     ):
         if budget_base_bytes is None:
-            logger.warning(
+            msg = (
                 "Skipping -pg/--preload-genotypes: host memory budget could not be determined; "
                 "falling back to streaming from disk."
             )
+            if reporter is not None:
+                reporter.warn(msg)
+            else:
+                logger.warning(msg)
         else:
             budget_label = (
                 "available/limited host memory"
                 if (eff_limit_bytes is not None or avail_ram_bytes is not None)
                 else "physical memory"
             )
-            logger.warning(
-                "Skipping -pg/--preload-genotypes: estimated RAM (%.2f GiB) exceeds 95%% of %s "
-                "(%.2f / %.2f GiB); falling back to streaming from disk.",
-                float(est_total_bytes) / float(1024**3),
-                budget_label,
-                float(max_preload_bytes) / float(1024**3),
-                float(budget_base_bytes) / float(1024**3),
+            msg = (
+                f"Skipping -pg/--preload-genotypes: estimated RAM ({float(est_total_bytes) / float(1024**3):.2f} GiB) "
+                f"exceeds 95% of {budget_label} "
+                f"({float(max_preload_bytes) / float(1024**3):.2f} / {float(budget_base_bytes) / float(1024**3):.2f} GiB); "
+                "falling back to streaming from disk."
             )
+            if reporter is not None:
+                reporter.warn(msg)
+            else:
+                logger.warning(msg)
         return None
 
     src_label = os.path.basename(memload_src)
-    preload_open = f"Preloading genotype from {src_label}..."
-    preload_fail = f"Preloading genotype from {src_label} ...Failed"
     preload_t0 = time.monotonic()
-    with CliStatus(
-        preload_open,
-        enabled=bool(use_spinner),
-        use_process=True,
-    ) as preload_task:
+    if reporter is not None:
+        try:
+            with reporter.prep_stage(f"Preloading genotype from {src_label}"):
+                ml_reg = gwas_memload_register(memload_src, int(max(1, int(threads))))
+        except Exception as exc:
+            reporter.warn(
+                f"Resident genotype preload failed ({exc}); falling back to streaming from disk."
+            )
+            return None
+    else:
         try:
             ml_reg = gwas_memload_register(memload_src, int(max(1, int(threads))))
         except Exception as exc:
-            preload_task.fail(preload_fail)
             logger.warning(
                 "Resident genotype preload failed (%s); falling back to streaming from disk.",
                 exc,
             )
             return None
-        ml_samples, ml_snps, ml_bytes = int(ml_reg[0]), int(ml_reg[1]), int(ml_reg[2])
-        token = int(ml_reg[3]) if len(ml_reg) >= 4 else None
-        ml_elapsed = time.monotonic() - preload_t0
-        preload_done = (
-            f"Preloading genotype from {src_label} "
-            f"(n={ml_samples}, nSNP={format_compact_snp_count(ml_snps)}, {_format_mem_bytes(ml_bytes)})"
-        )
-        preload_task.complete(preload_done)
-    if bool(use_spinner):
-        _emit_garfield_file_only_line(
-            logger,
-            f"{preload_done} [{format_elapsed(ml_elapsed)}]",
-        )
+    ml_samples, ml_snps, ml_bytes = int(ml_reg[0]), int(ml_reg[1]), int(ml_reg[2])
+    token = int(ml_reg[3]) if len(ml_reg) >= 4 else None
+    ml_elapsed = time.monotonic() - preload_t0
+    preload_done = (
+        f"Preloaded genotype from {src_label} "
+        f"(n={ml_samples}, nSNP={format_compact_snp_count(ml_snps)}, {_format_mem_bytes(ml_bytes)})"
+    )
+    if reporter is not None:
+        reporter.prep(preload_done)
     else:
         logger.info("%s [%s]", preload_done, format_elapsed(ml_elapsed))
     return token
@@ -2110,8 +1960,7 @@ def main() -> None:
 def _main_impl(preload_token_box: list[Optional[int]]) -> None:
     _require_rust_backend()
 
-    t_start = time.time()
-    use_spinner = stdout_is_tty()
+    t_start = time.monotonic()
     show_dev_help = _dev_help_requested()
 
     parser = CliArgumentParser(prog="jx garfield", formatter_class=cli_help_formatter())
@@ -2994,6 +2843,7 @@ def _main_impl(preload_token_box: list[Optional[int]]) -> None:
 
     log_path = f"{outprefix}.garfield.log"
     logger = setup_logging(log_path)
+    log_path = get_log_path(logger) or log_path
     apply_outer_thread_cap(int(args.thread))
     ml_skipped = args.engine in ml_skip_tokens
     engine_runtime = "none" if ml_skipped else str(args.engine)
@@ -3006,20 +2856,6 @@ def _main_impl(preload_token_box: list[Optional[int]]) -> None:
 
     genefile_display = _format_genefile_display(args.genefiles)
     gff3_effective = args.gff3 if len(args.genefiles) > 0 else None
-
-    checks: list[bool] = []
-    checks.append(ensure_plink_prefix_exists(logger, gfile, "Genotype PLINK prefix"))
-    checks.append(ensure_file_exists(logger, args.pheno, "Phenotype file"))
-    if args.grm:
-        checks.append(ensure_file_exists(logger, args.grm, "GARFIELD GRM"))
-    for genefile_path in args.genefiles:
-        checks.append(ensure_file_exists(logger, genefile_path, "Gene file"))
-    if gff3_effective:
-        checks.append(ensure_file_exists(logger, gff3_effective, "GFF3 file"))
-    if args.simbench:
-        checks.append(ensure_file_exists(logger, args.simbench, "Simulation benchmark TSV"))
-    if not ensure_all_true(checks):
-        raise SystemExit(1)
 
     input_rows: list[tuple[str, object]] = [
         ("Genotype", gfile),
@@ -3083,12 +2919,14 @@ def _main_impl(preload_token_box: list[Optional[int]]) -> None:
     emit_cli_config_and_log(
         logger,
         module_name="GARFIELD",
+        config_title="GARFIELD CONFIG",
         sections=[
             ("Input", input_rows),
             ("Data filters", filter_rows),
             ("Analysis", analysis_rows),
         ],
         args=args,
+        command_argv=sys.argv[1:],
         requested_threads=int(requested_threads),
         using_threads=int(args.thread),
         detected_threads=int(detected_threads),
@@ -3098,60 +2936,108 @@ def _main_impl(preload_token_box: list[Optional[int]]) -> None:
         default_prog="jx garfield",
         line_max_chars=_gwas_terminal_config_line_max_chars(60),
     )
-    if device_warning:
-        logger.warning("%s", device_warning)
-    if bool(args.dev) and int(args.null_repeats) < 50:
-        logger.warning(
-            "Development run uses fewer than 50 Max6 null replicates; "
-            "threshold/FWER outputs are timing diagnostics only and are not statistically interpretable."
-        )
-    # logger.info(
-    #     "Rule-ranking resolution: logic_gate=%s, source=%s -> %s",
-    #     logic_gate_runtime,
-    #     rank_schedule_source,
-    #     rank_schedule_runtime,
-    # )
 
-    pheno = _load_phenotype_with_status(
-        args.pheno,
-        args.ncol,
-        _GarfieldPhenoLogger(logger),
-        id_col=0,
-        use_spinner=use_spinner,
-    )
-
-    preload_token = _try_preload_garfield_genotypes(
-        gfile,
-        preload_genotypes=bool(getattr(args, "preload_genotypes", False)),
-        threads=int(args.thread),
+    columns = [
+        Column("trait", "Trait", align="left", min_width=10, max_width=24),
+        Column("n", "N", align="right", fmt="int", min_width=8, optional=True),
+        Column("units", "Units", align="right", fmt="int", min_width=8, optional=True),
+        Column("rules", "Rules", align="right", fmt="int", min_width=9, optional=True, agg="sum"),
+        Column("time_s", "Time", unit="s", align="left", fmt=".1f", min_width=7, agg="sum"),
+        Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
+    ]
+    reporter = RunReporter(
+        module="garfield",
         logger=logger,
-        use_spinner=use_spinner,
+        columns=columns,
+        total_tasks=1,
+        output_dir=out_dir,
+        output_prefix=outprefix,
+        log_path=log_path,
+        table_title="GARFIELD tasks",
+        task_unit="trait",
+        suppress_legacy_file_info=True,
+        run_start_ts=t_start,
+        progress_mode=getattr(args, "progress", None),
+        verbose=bool(getattr(args, "verbose", False)),
     )
-    preload_token_box[0] = preload_token
+    setattr(logger, "_janusx_run_reporter", reporter)
+    run_peak_rss_bytes: int | None = None
 
-    sample_ids, _n_snps = _inspect_genotype_with_status(
-        gfile,
-        logger,
-        use_spinner=(use_spinner and preload_token is None),
-        snps_only=False,
-        maf_threshold=float(args.maf),
-        max_missing_rate=float(args.geno),
-        het_threshold=float(args.het),
-        emit_complete=(preload_token is None),
-    )
-    sample_ids = np.asarray(sample_ids, dtype=str)
-    if len(sample_ids) == 0:
-        raise ValueError("No sample IDs found in genotype input.")
-    sample_index_map = {sid: i for i, sid in enumerate(sample_ids.tolist())}
+    def _sample_run_rss() -> int | None:
+        nonlocal run_peak_rss_bytes
+        cur, _peak = get_process_rss_bytes()
+        if cur is not None:
+            run_peak_rss_bytes = (
+                cur if run_peak_rss_bytes is None else max(run_peak_rss_bytes, cur)
+            )
+        return cur
 
-    aligned_grm = None
-    resolved_grm_id = None
-    grm_sample_ids = sample_ids.tolist()
-    grm_index_map = sample_index_map
-    if args.grm:
-        grm_src = os.path.basename(str(args.grm))
-        with CliStatus(f"Loading GRM from {grm_src}...", enabled=use_spinner) as task:
-            try:
+    _sample_run_rss()
+    run_status = "SUCCESS"
+    run_error: str | None = None
+    try:
+        if device_warning:
+            reporter.warn(str(device_warning))
+        checks: list[bool] = []
+        checks.append(ensure_plink_prefix_exists(logger, gfile, "Genotype PLINK prefix"))
+        checks.append(ensure_file_exists(logger, args.pheno, "Phenotype file"))
+        if args.grm:
+            checks.append(ensure_file_exists(logger, args.grm, "GARFIELD GRM"))
+        for genefile_path in args.genefiles:
+            checks.append(ensure_file_exists(logger, genefile_path, "Gene file"))
+        if gff3_effective:
+            checks.append(ensure_file_exists(logger, gff3_effective, "GFF3 file"))
+        if args.simbench:
+            checks.append(ensure_file_exists(logger, args.simbench, "Simulation benchmark TSV"))
+        if not ensure_all_true(checks):
+            run_error = "One or more required input files were not found."
+            raise SystemExit(1)
+        if bool(args.dev) and int(args.null_repeats) < 50:
+            reporter.warn(
+                "Development run uses fewer than 50 Max6 null replicates; "
+                "threshold/FWER outputs are timing diagnostics only and are not statistically interpretable."
+            )
+
+        pheno = _load_phenotype_with_status(
+            args.pheno,
+            args.ncol,
+            _GarfieldPhenoLogger(logger),
+            id_col=0,
+            use_spinner=False,
+        )
+
+        preload_token = _try_preload_garfield_genotypes(
+            gfile,
+            preload_genotypes=bool(getattr(args, "preload_genotypes", False)),
+            threads=int(args.thread),
+            logger=logger,
+            use_spinner=False,
+            reporter=reporter,
+        )
+        preload_token_box[0] = preload_token
+
+        sample_ids, _n_snps = _inspect_genotype_with_status(
+            gfile,
+            logger,
+            use_spinner=False,
+            snps_only=False,
+            maf_threshold=float(args.maf),
+            max_missing_rate=float(args.geno),
+            het_threshold=float(args.het),
+            emit_complete=(preload_token is None),
+        )
+        sample_ids = np.asarray(sample_ids, dtype=str)
+        if len(sample_ids) == 0:
+            raise ValueError("No sample IDs found in genotype input.")
+        sample_index_map = {sid: i for i, sid in enumerate(sample_ids.tolist())}
+
+        aligned_grm = None
+        resolved_grm_id = None
+        grm_sample_ids = sample_ids.tolist()
+        grm_index_map = sample_index_map
+        if args.grm:
+            grm_src = os.path.basename(str(args.grm))
+            with reporter.prep_stage(f"Loading GRM from {grm_src}"):
                 resolved_grm_id = resolve_grm_id_path(str(args.grm))
                 if resolved_grm_id is not None:
                     available_grm_ids = set(read_id_file(resolved_grm_id))
@@ -3165,151 +3051,143 @@ def _main_impl(preload_token_box: list[Optional[int]]) -> None:
                     grm_id_path=None,
                     label="GARFIELD GRM",
                 )
-            except BaseException:
-                task.fail(f"Loading GRM from {grm_src} ...Failed")
-                raise
-            task.complete(f"Loading GRM from {grm_src} (n={aligned_grm.shape[0]})")
+            reporter.prep(f"Loaded GRM from {grm_src} (n={aligned_grm.shape[0]})")
 
-    cov_all, cov_ids = _load_covariates_for_models(
-        cov_inputs=args.cov_inputs,
-        genofile=gfile,
-        sample_ids=sample_ids,
-        chunk_size=65536,
-        logger=logger,
-        context="streaming",
-        use_spinner=use_spinner,
-        snps_only=False,
-    )
-    if cov_all is not None:
-        cov_all = np.asarray(cov_all, dtype=np.float64, order="C")
-    if cov_ids is not None:
-        cov_ids = np.asarray(cov_ids, dtype=str)
-
-    if pheno.shape[1] == 0:
-        raise ValueError("No phenotype columns to analyze.")
-    pheno, trait_names = _normalize_trait_names_from_header(pheno, args.pheno)
-    geno_ids = sample_ids.astype(str)
-    pheno_ids_all = pheno.index.astype(str).to_numpy()
-    common = set(geno_ids) & set(pheno_ids_all)
-    if aligned_grm is not None:
-        common &= set(grm_sample_ids)
-    if cov_ids is not None:
-        common &= set(cov_ids.astype(str))
-    sample_pool = [sid for sid in geno_ids.tolist() if sid in common]
-    if len(sample_pool) == 0:
-        raise ValueError("No overlapping samples across genotype/phenotype/GRM/cov.")
-    _emit_garfield_file_only_line(
-        logger,
-        f"Sample intersection: retained {len(sample_pool)}/{len(geno_ids)} genotype samples; "
-        f"missing phenotype ID={len(set(geno_ids) - set(pheno_ids_all))}, "
-        f"missing GRM ID={len(set(geno_ids) - set(grm_sample_ids))}, "
-        f"missing covariate ID={0 if cov_ids is None else len(set(geno_ids) - set(cov_ids))} "
-        "(exclusion counts may overlap; nonfinite phenotypes are filtered per trait).",
-    )
-
-    cov_index = (
-        None
-        if cov_ids is None
-        else {sid: i for i, sid in enumerate(cov_ids.astype(str).tolist())}
-    )
-    followup_grm_full = (
-        None
-        if aligned_grm is None
-        else np.asarray(aligned_grm, dtype=np.float64, order="C")
-    )
-
-    group_labels: list[str] = []
-    group_intervals: list[list[tuple[str, int, int]]] = []
-    null_group_intervals: Optional[list[list[tuple[str, int, int]]]] = None
-    fused_max6_window = bool(
-        str(args.scan_mode).lower() == "window"
-        and _is_ld_tag_max6_backend(args.search_backend)
-        and bool(args.grm_int)
-        and not max6_audit_requested
-    )
-    fused_max6_gene = bool(
-        str(args.scan_mode).lower() in {"gene", "geneset"}
-        and _is_ld_tag_max6_backend(args.search_backend)
-        and bool(args.grm_int)
-        and not max6_audit_requested
-    )
-    fused_max6_stream = fused_max6_window or fused_max6_gene
-    use_prepared_max6 = bool(
-        _is_ld_tag_max6_backend(args.search_backend)
-        and not max6_audit_requested
-        and not fused_max6_stream
-    )
-    scan_unit_total: Optional[int] = None
-    if (
-        args.scan_mode == "window"
-        and not args.bimrange
-        and not use_prepared_max6
-        and not fused_max6_stream
-    ):
-        scan_unit_total = _count_window_scan_units_from_bim(
-            str(gfile),
-            extension=int(args.extension),
-            step=int(args.step),
+        cov_all, cov_ids = _load_covariates_for_models(
+            cov_inputs=args.cov_inputs,
+            genofile=gfile,
+            sample_ids=sample_ids,
+            chunk_size=65536,
+            logger=logger,
+            context="streaming",
+            use_spinner=False,
+            snps_only=False,
         )
-    elif args.scan_mode == "wholegenome":
-        scan_unit_total = 1
-    global_site_keep: Optional[np.ndarray] = None
-    prepared_max6_qc_mask: Optional[np.ndarray] = None
-    if args.scan_mode in {"gene", "geneset"}:
-        if len(args.genefiles) <= 0 or not args.gff3:
-            raise ValueError(
-                f"scan-mode={args.scan_mode} requires one or more -g/--genefile and -gff/--gff3."
+        if cov_all is not None:
+            cov_all = np.asarray(cov_all, dtype=np.float64, order="C")
+        if cov_ids is not None:
+            cov_ids = np.asarray(cov_ids, dtype=str)
+
+        if pheno.shape[1] == 0:
+            raise ValueError("No phenotype columns to analyze.")
+        pheno, trait_names = _normalize_trait_names_from_header(pheno, args.pheno)
+        geno_ids = sample_ids.astype(str)
+        pheno_ids_all = pheno.index.astype(str).to_numpy()
+        common = set(geno_ids) & set(pheno_ids_all)
+        if aligned_grm is not None:
+            common &= set(grm_sample_ids)
+        if cov_ids is not None:
+            common &= set(cov_ids.astype(str))
+        sample_pool = [sid for sid in geno_ids.tolist() if sid in common]
+        if len(sample_pool) == 0:
+            raise ValueError("No overlapping samples across genotype/phenotype/GRM/cov.")
+        _emit_garfield_file_only_line(
+            logger,
+            f"Sample intersection: retained {len(sample_pool)}/{len(geno_ids)} genotype samples; "
+            f"missing phenotype ID={len(set(geno_ids) - set(pheno_ids_all))}, "
+            f"missing GRM ID={len(set(geno_ids) - set(grm_sample_ids))}, "
+            f"missing covariate ID={0 if cov_ids is None else len(set(geno_ids) - set(cov_ids))} "
+            "(exclusion counts may overlap; nonfinite phenotypes are filtered per trait).",
+        )
+
+        cov_index = (
+            None
+            if cov_ids is None
+            else {sid: i for i, sid in enumerate(cov_ids.astype(str).tolist())}
+        )
+        followup_grm_full = (
+            None
+            if aligned_grm is None
+            else np.asarray(aligned_grm, dtype=np.float64, order="C")
+        )
+
+        group_labels: list[str] = []
+        group_intervals: list[list[tuple[str, int, int]]] = []
+        null_group_intervals: Optional[list[list[tuple[str, int, int]]]] = None
+        fused_max6_window = bool(
+            str(args.scan_mode).lower() == "window"
+            and _is_ld_tag_max6_backend(args.search_backend)
+            and bool(args.grm_int)
+            and not max6_audit_requested
+        )
+        fused_max6_gene = bool(
+            str(args.scan_mode).lower() in {"gene", "geneset"}
+            and _is_ld_tag_max6_backend(args.search_backend)
+            and bool(args.grm_int)
+            and not max6_audit_requested
+        )
+        fused_max6_stream = fused_max6_window or fused_max6_gene
+        use_prepared_max6 = bool(
+            _is_ld_tag_max6_backend(args.search_backend)
+            and not max6_audit_requested
+            and not fused_max6_stream
+        )
+        scan_unit_total: Optional[int] = None
+        if (
+            args.scan_mode == "window"
+            and not args.bimrange
+            and not use_prepared_max6
+            and not fused_max6_stream
+        ):
+            scan_unit_total = _count_window_scan_units_from_bim(
+                str(gfile),
+                extension=int(args.extension),
+                step=int(args.step),
             )
-        group_labels, group_intervals = _build_interval_groups(
-            args.genefiles,
-            args.gff3,
-            int(args.extension),
-            args.scan_mode,
-        )
-        if len(group_intervals) == 0:
-            raise ValueError(f"No valid groups built for scan-mode={args.scan_mode}.")
+        elif args.scan_mode == "wholegenome":
+            scan_unit_total = 1
+        global_site_keep: Optional[np.ndarray] = None
+        prepared_max6_qc_mask: Optional[np.ndarray] = None
         if args.scan_mode in {"gene", "geneset"}:
-            null_group_intervals = _build_all_gene_interval_groups(
+            if len(args.genefiles) <= 0 or not args.gff3:
+                raise ValueError(
+                    f"scan-mode={args.scan_mode} requires one or more -g/--genefile and -gff/--gff3."
+                )
+            group_labels, group_intervals = _build_interval_groups(
+                args.genefiles,
                 args.gff3,
                 int(args.extension),
+                args.scan_mode,
             )
-        scan_unit_total = len(group_intervals)
+            if len(group_intervals) == 0:
+                raise ValueError(f"No valid groups built for scan-mode={args.scan_mode}.")
+            if args.scan_mode in {"gene", "geneset"}:
+                null_group_intervals = _build_all_gene_interval_groups(
+                    args.gff3,
+                    int(args.extension),
+                )
+            scan_unit_total = len(group_intervals)
 
-    grm_n: int | str = "NA" if aligned_grm is None else int(aligned_grm.shape[0])
-    cov_n: int | str = "NA" if cov_ids is None else int(len(cov_ids))
-    prepared_max6_tags = None
-    prepared_max6_universe = None
-    prepared_sample_ids: Optional[list[str]] = None
-    if use_prepared_max6:
-        if (
-            prepare_max6_genotype_tags is None
-            or finalize_max6_genotype_universe is None
-        ):
-            raise RuntimeError(
-                "The installed JanusX native extension does not expose the shared "
-                "Max6 genotype-preparation API; rebuild the extension before using "
-                "the prepared max6-grmmax6 path."
-            ) from _RUST_IMPORT_ERROR
-        prepared_sample_ids = list(sample_pool)
-        prepared_sample_indices = [
-            int(sample_index_map[sid]) for sid in prepared_sample_ids
-        ]
-        prep_groups = (
-            group_intervals
-            if args.scan_mode not in {"window", "wholegenome"}
-            else None
-        )
-        prep_group_names = (
-            group_labels
-            if args.scan_mode not in {"window", "wholegenome"}
-            else None
-        )
-        with CliStatus(
-            MAX6_LD_TAG_LOADING_DESC,
-            enabled=use_spinner,
-            use_process=True,
-        ) as task:
-            try:
+        grm_n: int | str = "NA" if aligned_grm is None else int(aligned_grm.shape[0])
+        cov_n: int | str = "NA" if cov_ids is None else int(len(cov_ids))
+        prepared_max6_tags = None
+        prepared_max6_universe = None
+        prepared_sample_ids: Optional[list[str]] = None
+        if use_prepared_max6:
+            if (
+                prepare_max6_genotype_tags is None
+                or finalize_max6_genotype_universe is None
+            ):
+                raise RuntimeError(
+                    "The installed JanusX native extension does not expose the shared "
+                    "Max6 genotype-preparation API; rebuild the extension before using "
+                    "the prepared max6-grmmax6 path."
+                ) from _RUST_IMPORT_ERROR
+            prepared_sample_ids = list(sample_pool)
+            prepared_sample_indices = [
+                int(sample_index_map[sid]) for sid in prepared_sample_ids
+            ]
+            prep_groups = (
+                group_intervals
+                if args.scan_mode not in {"window", "wholegenome"}
+                else None
+            )
+            prep_group_names = (
+                group_labels
+                if args.scan_mode not in {"window", "wholegenome"}
+                else None
+            )
+            with reporter.prep_stage(MAX6_LD_TAG_LOADING_DESC):
                 prepared_max6_tags = prepare_max6_genotype_tags(
                     str(gfile),
                     sample_ids=prepared_sample_ids,
@@ -3330,1647 +3208,973 @@ def _main_impl(preload_token_box: list[Optional[int]]) -> None:
                         max(0.0, float(args.logic_memory_mb)) * 1024.0 * 1024.0
                     ),
                 )
-            except BaseException:
-                task.fail("Loading Max6 LD tags ...Failed")
-                raise
-            task.complete(
-                "Loading Max6 LD tags "
+            reporter.prep(
+                "Loaded Max6 LD tags "
                 f"(units={int(prepared_max6_tags.unit_count)}, "
-                f"tags={format_max6_count(prepared_max6_tags.tag_count)})...Finished"
+                f"tags={format_max6_count(prepared_max6_tags.tag_count)})"
             )
-        with CliStatus(
-            MAX6_BONFERRONI_LOADING_DESC,
-            enabled=use_spinner,
-            use_process=True,
-        ) as task:
-            try:
+            with reporter.prep_stage(MAX6_BONFERRONI_LOADING_DESC):
                 prepared_max6_universe = finalize_max6_genotype_universe(
                     prepared_max6_tags
                 )
-            except BaseException:
-                task.fail("Preparing the unique-pair Bonferroni family...Failed")
-                raise
-            task.complete(
+            reporter.prep(
                 "Unique-pair family ready "
-                f"(N_unique={format_max6_count(prepared_max6_universe.unique_pair_count)})...Finished"
+                f"(N_unique={format_max6_count(prepared_max6_universe.unique_pair_count)})"
             )
 
-        prepared_max6_tags = None
+            prepared_max6_tags = None
 
-    _emit_plain_info_line(
-        logger,
-        (
+        reporter.prep(
             f"geno={len(geno_ids)}, pheno={len(pheno_ids_all)}, "
             f"grm={grm_n}, q=NA, cov={cov_n} -> {len(sample_pool)}"
-        ),
-        use_spinner=use_spinner,
-    )
-
-    split_line = "-" * 60
-    if scan_unit_total is not None and int(scan_unit_total) > 0:
-        _emit_plain_info_line(
-            logger,
-            f"Prepared {int(scan_unit_total)} scan unit(s) for {args.scan_mode} scan.",
-            use_spinner=use_spinner,
-        )
-    _emit_plain_info_line(
-        logger,
-        split_line,
-        use_spinner=use_spinner,
-    )
-
-    used_trait_labels: dict[str, int] = {}
-    saved = 0
-    summary_rows: list[dict[str, object]] = []
-    garfield_manifest_traits: list[dict[str, object]] = []
-
-    for trait_idx, trait in enumerate(pheno.columns):
-        if trait_idx > 0:
-            logger.info("")
-
-        trait_name = str(trait)
-        pheno_col = pheno[trait].dropna()
-        pheno_col = pheno_col[np.isfinite(pheno_col.to_numpy(dtype=float))]
-        pheno_ids = set(pheno_col.index.astype(str).to_numpy())
-        common_ids = [sid for sid in sample_pool if sid in pheno_ids]
-        if len(common_ids) == 0:
-            logger.warning(f"No overlapping samples for trait '{trait_name}' after dropna; skipped.")
-            continue
-
-        if _is_max6_grm_backend(args.search_backend):
-            logic_maf_threshold, logic_maf_source = 0.0, "not_applicable_max6"
-        else:
-            logic_maf_threshold, logic_maf_source = _resolve_logic_maf_threshold(
-                args.lmaf,
-                len(common_ids),
-            )
-        y_raw = pheno_col.loc[common_ids].to_numpy(dtype=float)
-        response_mode, y_common, response_note = _detect_response_mode(y_raw)
-        _emit_plain_info_line(
-            logger,
-            f"{trait_name} (n={len(common_ids)})",
-            use_spinner=use_spinner,
-        )
-        site_keep_trait = global_site_keep
-        if prepared_max6_universe is not None and aligned_grm is not None:
-            # External-GRM Max6 only needs trait-sample QC for the frozen tag
-            # rows; the native consumer performs that bounded source-row QC.
-            site_keep_trait = None
-        elif fused_max6_stream:
-            # The fused native reader applies trait-sample QC while it packs
-            # only rows currently covered by a scan unit.
-            site_keep_trait = None
-        elif (
-            site_keep_trait is None
-            and prepared_max6_universe is not None
-            and _max6_prepared_qc_mask_reusable(
-                prepared_sample_ids,
-                list(common_ids),
-                aligned_grm is not None,
-            )
-        ):
-            if prepared_max6_qc_mask is None:
-                prepared_max6_qc_mask = np.asarray(
-                    prepared_max6_universe.global_site_keep,
-                    dtype=np.bool_,
-                )
-            site_keep_trait = prepared_max6_qc_mask
-        elif site_keep_trait is None and not fused_max6_stream:
-            site_keep_trait = _prepare_site_keep(
-                genofile=gfile,
-                sample_ids=list(common_ids),
-                sample_index_map=sample_index_map,
-                n_snps=int(_n_snps),
-                maf_threshold=float(args.maf),
-                max_missing_rate=float(args.geno),
-                het_threshold=float(args.het),
-                snps_only=False,
-                threads=int(args.thread),
-                use_spinner=use_spinner,
-            )
-        # Binary traits are accepted: LMM residualization produces continuous residuals,
-        # and centered-gain scoring is valid on any finite y (including 0/1).
-        base_trait = _safe_trait_label(trait_name)
-        count = used_trait_labels.get(base_trait, 0) + 1
-        used_trait_labels[base_trait] = count
-        suffix = base_trait if count == 1 else f"{base_trait}.{count}"
-        trait_outprefix = f"{outprefix}.{suffix}"
-        trait_seed = int(args.seed) + trait_idx
-        trait_grm = None
-        if aligned_grm is not None:
-            common_positions = np.asarray(
-                [grm_index_map[sid] for sid in common_ids],
-                dtype=np.intp,
-            )
-            trait_grm = np.asarray(
-                aligned_grm[np.ix_(common_positions, common_positions)],
-                dtype=np.float64,
-            )
-        trait_cov = None
-        if cov_all is not None and cov_index is not None:
-            cov_take = np.asarray([cov_index[sid] for sid in common_ids], dtype=np.intp)
-            trait_cov = np.asarray(cov_all[cov_take, :], dtype=np.float64, order="C")
-        scan_desc = {
-            "window": "Scan Windows",
-            "wholegenome": "Scan Whole Genome",
-            "gene": "Scan Genes",
-            "genepair": "Scan Gene Pairs",
-            "geneset": "Scan Gene Sets",
-        }.get(str(args.scan_mode), f"Rust GARFIELD search for '{trait_name}'")
-        logic_unit_kind = _scan_mode_to_logic_unit_kind(args.scan_mode)
-        rust_groups = group_intervals if args.scan_mode not in {"window", "wholegenome"} else None
-        rust_group_names = group_labels if args.scan_mode not in {"window", "wholegenome"} else None
-        rust_null_groups = null_group_intervals if args.scan_mode in {"gene", "geneset"} else None
-        trait_logic_prefix = f"{trait_outprefix}.garfield"
-        if _is_max6_grm_backend(args.search_backend):
-            min_cell_effective = max(
-                int(args.min_cell_runtime),
-                int(np.ceil(float(args.min_cell_frac) * len(common_ids))),
-            )
-            _emit_plain_info_line(
-                logger,
-                f"Max6 cell threshold: {min_cell_effective} "
-                f"(count={args.min_cell_runtime}, fraction={args.min_cell_frac:g}, "
-                f"Neff={len(common_ids)})",
-                use_spinner=use_spinner,
-            )
-
-        scan_progress = (
-            _GarfieldStageProgress(scan_desc=scan_desc, enabled=True)
-            if bool(use_spinner)
-            else None
         )
 
-        def _emit_scan_summary(message: str) -> None:
-            text = str(message)
-            if bool(use_spinner):
-                assert scan_progress is not None
-                _emit_garfield_file_only_line(logger, text)
-                scan_progress.emit_above(text)
-            else:
-                logger.info(text)
-
-        def _on_scan_stage(stage, done, total, meta):
-            if stage == "garfield_null_summary":
-                null_summary = json.loads(meta)
-                pve = null_summary.get("full_pve")
-                _emit_scan_summary(
-                    f"GARFIELD null-model PVE for '{trait_name}': "
-                    f"full={float(pve) if pve is not None else float('nan'):.4g}"
-                )
-
-        # Rust handles residualization, genotype-only LD-tag compression,
-        # exhaustive Max6 screening, and the selected interaction-only or exact
-        # GRM-Max6 scoring route.
-        result = _run_scan_with_progress(
-            scan_desc,
-            use_spinner=use_spinner,
-            progress=scan_progress,
-            invoke=lambda progress_cb: garfield_logic_search_bed(
-                gfile,
-                np.asarray(y_common, dtype=np.float64),
-                grm=trait_grm,
-                x_cov=trait_cov,
-                sample_ids=list(common_ids),
-                site_keep=site_keep_trait,
-                unit_kind=logic_unit_kind,
-                groups=rust_groups,
-                null_groups=rust_null_groups,
-                group_names=rust_group_names,
-                extension=int(args.extension),
-                step=int(args.step),
-                scan_bimranges=args.bimrange,
-                bin_mode="bin",
-                ml_method=str(engine_runtime).lower(),
-                ml_importance="imp",
-                ml_top_k=int(args.ml_top_k_runtime),
-                ml_top_frac=0.0,
-                # Rust also enforces this lower bound, but normalizing it at
-                # the CLI keeps the requested and effective repeat counts
-                # aligned in the result manifest.
-                permutation_repeats=max(50, int(args.null_repeats)),
-                permutation_scoring="auto",
-                rule_null_penalty_method=str(args.rule_null_penalty_method_runtime),
-                rule_null_quantile=float(args.rule_null_quantile_runtime),
-                rule_null_report_pvalue=bool(args.rule_null_report_pvalue_runtime),
-                n_estimators=100,
-                max_depth=int(args.layer) + 1,
-                min_samples_leaf=1,
-                min_samples_split=2,
-                bootstrap=True,
-                feature_subsample=0.0,
-                seed=trait_seed,
-                max_pick=int(args.layer),
-                exhaustive_depth=int(args.exhaustive_depth_runtime),
-                beam_width=int(args.beam_width),
-                rank_score=str(args.rank_score),
-                maf_threshold=float(args.maf),
-                logic_maf_threshold=float(logic_maf_threshold),
-                max_missing_rate=float(args.geno),
-                het_threshold=float(args.het),
-                snps_only=False,
-                block_cols=65536,
-                threads=int(args.thread),
-                low=-5.0,
-                high=5.0,
-                max_iter=50,
-                tol=1e-3,
-                add_intercept=True,
-                exact_n_max=15000,
-                require_lapack=False,
-                residual_method=str(args.residual_method),
-                pcg_max_iter=int(args.pcg_max_iter),
-                pcg_tol=float(args.pcg_tol),
-                pcg_small_n_max=int(args.pcg_small_n_max),
-                out_prefix=trait_logic_prefix,
-                simbench_path=args.simbench,
-                top_rules_per_unit=int(args.top_rules_runtime),
-                max_output_rules=int(args.max_output_rules_runtime),
-                max_output_ratio=float(args.max_output_ratio_runtime),
-                search_backend=str(args.search_backend),
-                rule_permutation=bool(args.rule_permutation_runtime),
-                prior_len=None,
-                no_clean=bool(args.no_clean),
-                raw_design=bool(args.raw_design),
-                filter_xor_substates=not bool(args.disable_xor_substate_filter),
-                xor_search=bool(args.xor_search),
-                whole_genome_dev_mode=bool(str(args.scan_mode).lower() == "wholegenome"),
-                progress_callback=progress_cb,
-                progress_every=0,
-                logic_mem_budget_bytes=int(
-                    max(0.0, float(args.logic_memory_mb)) * 1024.0 * 1024.0
-                ),
-                diagnostics=bool(args.diagnostics),
-                sampled_screen_null_diagnostic=bool(args.sampled_screen_null_diagnostic),
-                max6_screen_exceedance_audit=bool(args.max6_screen_exceedance_audit),
-                max6_screen_pot_audit=bool(args.max6_screen_pot_audit),
-                sampled_screen_pair_seed=int(args.sampled_screen_pair_seed),
-                sampled_screen_pair_seeds=str(args.sampled_screen_pair_seeds_normalized),
-                sampled_screen_maf_cutpoints=str(args.sampled_screen_maf_cutpoints),
-                sampled_screen_r2_cutpoints=str(args.sampled_screen_r2_cutpoints),
-                max6_screen_tail_audit=bool(args.max6_screen_tail_audit),
-                max6_screen_tail_audit_repeats=int(args.max6_screen_tail_audit_repeats),
-                max6_screen_tail_pair_seed=int(args.max6_screen_tail_pair_seed),
-                max6_screen_tail_support_aware=bool(args.max6_screen_tail_support_aware),
-                max6_screen_tail_support_shares=list(args.max6_screen_tail_support_shares_normalized),
-                prepared_max6_universe=prepared_max6_universe,
-                prepared_sample_ids=prepared_sample_ids,
-                grm_int_only=bool(args.grm_int),
-                min_cell=int(args.min_cell_runtime),
-                min_cell_fraction=float(args.min_cell_frac),
-                ld_tag_r2=float(args.ld_tag_r2),
-                summary_callback=_on_scan_stage,
-                write_provenance=bool(args.verbose),
-            ),
-        )
-        rust_memory_debug = result.get("memory_debug")
-        if _garfield_rss_debug_enabled() and isinstance(rust_memory_debug, dict):
-            for stage_name in (
-                "global_bits_loaded",
-                "scan",
-                "null_penalty",
-                "structure_prior",
-            ):
-                _emit_garfield_rss_checkpoint(
-                    logger,
-                    stage_name,
-                    rust_memory_debug.get(stage_name),
-                )
-        _emit_garfield_bg_noise_summary_to_log(
-            logger,
-            trait_name=trait_name,
-            bg_noise_summary=result.get("bg_noise_summary"),
-            use_spinner=use_spinner,
-        )
-        grm_int_pwald_reference = (
-            pwald_bonferroni_reference(result.get("max6_pair_universe_size", 0))
-            if args.grm_int
-            else None
-        )
-        if _is_max6_grm_backend(args.search_backend):
-            screen_method = result.get("max6_screen_threshold_method")
-            if _is_ld_tag_max6_backend(args.search_backend) and (
-                args.grm_int or not screen_method
-            ):
-                if args.grm_int:
-                    _emit_garfield_file_only_line(
-                        logger,
-                        (
-                            f"Max6 -> {grm_int_label}: topk={int(args.top_rules_runtime)} per scan unit; "
-                            "interaction-only one-df FWL score; output ranked by grm_int_chisq; "
-                            "pwald=chi2_1; Bonferroni threshold is a reference only"
-                        ),
-                    )
-                    if grm_int_pwald_reference is not None:
-                        _emit_garfield_file_only_line(
-                            logger,
-                            (
-                                f"{grm_int_label} pwald Bonferroni reference line: "
-                                f"N_unique={format_max6_count(grm_int_pwald_reference['n_unique_pairs'])}, "
-                                f"alpha={grm_int_pwald_reference['alpha']:.3g}, "
-                                f"p_cut={grm_int_pwald_reference['p_cut']:.6g}, "
-                                f"-log10(p_cut)={grm_int_pwald_reference['minus_log10_p_cut']:.3f}; "
-                                "one chi-square(1) test per unique pair; not applied to output"
-                            ),
-                        )
-                else:
-                    _emit_garfield_file_only_line(
-                        logger,
-                        (
-                            "GRM-Max6 pwald Bonferroni reference line: "
-                            f"N_unique={format_max6_count(result.get('max6_pair_universe_size', 0))}, "
-                            f"m={int(result.get('max6_bonferroni_channel_count', 0))}, "
-                            f"alpha={result.get('max6_bonferroni_alpha')}, "
-                            f"p_cut={result.get('max6_bonferroni_p_cut')}; "
-                            "pair column=pwald; "
-                            "screen=deterministic Top-5000; null calibration=inactive"
-                        ),
-                    )
-            elif screen_method:
-                _emit_garfield_file_only_line(
-                    logger,
-                    (
-                        "Max6 screen operational threshold: "
-                        f"quantile={_format_max6_score_value(args.rule_null_quantile_runtime)}, "
-                        f"empirical_q={_format_max6_score_value(result.get('max6_screen_threshold'))}, "
-                        f"gumbel_diagnostic_q={_format_max6_score_value(result.get('max6_gumbel_score_threshold'))}, "
-                        f"null_repeats={int(result.get('max6_screen_null_repeats', 0))}, "
-                        f"pair_universe_unique={format_max6_count(result.get('max6_screen_pair_universe_size', 0))}, "
-                        f"window_pair_occurrences={int(result.get('max6_screen_window_pair_occurrences', 0))}, "
-                        f"calibration={float(result.get('timing_max6_screen_calibration_wall_s', 0.0)):.3f}s "
-                        f"({float(result.get('timing_max6_screen_calibration_wall_s', 0.0)) / max(1, int(result.get('max6_screen_null_repeats', 0))):.6f}s/null), "
-                        f"validation={float(result.get('timing_max6_screen_validation_wall_s', 0.0)):.3f}s "
-                        f"({float(result.get('timing_max6_screen_validation_wall_s', 0.0)) / max(1, int(result.get('max6_screen_validation_repeats', 0))):.6f}s/null), "
-                        f"screen_candidates={int(result.get('max6_screen_candidate_count', 0))}; "
-                        f"validation={int(result.get('max6_screen_validation_rejections', 0))}/"
-                        f"{int(result.get('max6_screen_validation_repeats', 0))} null maxima, "
-                        f"FWER={_format_max6_score_value(result.get('max6_screen_validation_fwer'))}, "
-                        f"95% exact CI=[{_format_max6_score_value(result.get('max6_screen_validation_ci_lower'))}, "
-                        f"{_format_max6_score_value(result.get('max6_screen_validation_ci_upper'))}]; "
-                        f"D_final subset audit={'PASS' if result.get('max6_final_screen_subset_audit_passed') else 'NOT PASS'}, "
-                        f"checked={int(result.get('max6_final_screen_subset_audit_pairs_checked', 0))}, "
-                        f"violations={int(result.get('max6_final_screen_subset_audit_violations', 0))}; "
-                        "scope=weak_global_null; final_output=subset_of_screen_pass; "
-                        f"calibration_maxima={result.get('max6_screen_maxima_tsv') or 'not saved (enable --diagnostics)'}, "
-                        f"validation_maxima={result.get('max6_screen_validation_maxima_tsv') or 'not saved (enable --diagnostics)'}"
-                    ),
-                )
-            if result.get("max6_screen_exceedance_audit_manifest_json"):
-                _emit_garfield_file_only_line(
-                    logger,
-                    (
-                        "Max6 weighted exceedance audit completed using paired full-MaxT calibration nulls; "
-                        f"wall={float(result.get('timing_max6_screen_exceedance_audit_wall_s', 0.0)):.3f}s, "
-                        f"manifest={result.get('max6_screen_exceedance_audit_manifest_json')}"
-                    ),
-                )
-            if result.get("max6_screen_pot_audit_manifest_json"):
-                _emit_garfield_file_only_line(
-                    logger,
-                    (
-                        "Max6 marginal POT sample audit completed using calibration nulls; "
-                        f"wall={float(result.get('timing_max6_screen_pot_audit_wall_s', 0.0)):.3f}s, "
-                        f"manifest={result.get('max6_screen_pot_audit_manifest_json')}"
-                    ),
-                )
-            if not _is_ld_tag_max6_backend(args.search_backend):
-                _emit_garfield_file_only_line(
-                    logger,
-                    (
-                        "Max6 -> GRM-Max6 legacy threshold: "
-                        f"quantile={_format_max6_score_value(args.rule_null_quantile_runtime)}, "
-                        f"empirical_q={_format_max6_score_value(result.get('max6_score_threshold'))}, "
-                        f"gumbel_moment_q={_format_max6_score_value(result.get('max6_gumbel_score_threshold'))}, "
-                        f"n_permutations={int(result.get('permutation_null_repeats', 0))}, "
-                        f"pairs_per_permutation={int(result.get('max6_permutation_pairs_per_repeat', 0))}, "
-                        f"pair_pool={int(result.get('max6_permutation_pair_pool_size', 0))}, "
-                        f"n_max_scores={int(result.get('max6_permutation_score_count', 0))}; "
-                        "legacy threshold=empirical order statistic; "
-                        f"maxima={result.get('max6_permutation_maxima_tsv') or 'not saved (enable --diagnostics)'}"
-                    ),
-                )
-            if _is_ld_tag_max6_backend(args.search_backend):
-                _emit_garfield_file_only_line(
-                    logger,
-                    (
-                        "Max6 pair universe: genotype-tag exhaustive; "
-                        f"compression={result.get('max6_ld_tag_mode')}; "
-                        f"r2_threshold={result.get('max6_ld_tag_r2')}, "
-                        f"tag_map={result.get('max6_ld_tags_tsv') or 'not written'}"
-                    ),
-                )
-            if _is_max6_grm_backend(args.search_backend) and int(
-                result.get("max6_observed_units_timed", 0)
-            ):
-                observed_rerank_stages = [
-                    (
-                        "endpoint_prepare",
-                        float(result.get("timing_max6_observed_rerank_endpoint_prepare_task_sum_s", 0.0)),
-                    ),
-                    (
-                        "PCX",
-                        float(result.get("timing_max6_observed_rerank_pcx_task_sum_s", 0.0)),
-                    ),
-                    (
-                        "candidate_geometry",
-                        float(result.get("timing_max6_observed_rerank_geometry_task_sum_s", 0.0)),
-                    ),
-                    (
-                        "mincell_q",
-                        float(result.get("timing_max6_observed_rerank_q_task_sum_s", 0.0)),
-                    ),
-                    (
-                        "score_assembly",
-                        float(result.get("timing_max6_observed_rerank_score_task_sum_s", 0.0)),
-                    ),
-                    (
-                        "Top-K",
-                        float(result.get("timing_max6_observed_rerank_topk_task_sum_s", 0.0)),
-                    ),
-                    (
-                        "other",
-                        float(result.get("timing_max6_observed_rerank_other_task_sum_s", 0.0)),
-                    ),
-                ]
-                dominant_stage, dominant_seconds = max(
-                    observed_rerank_stages, key=lambda item: item[1]
-                )
-                rerank_task_sum = sum(value for _, value in observed_rerank_stages)
-                dominant_share = (
-                    100.0 * dominant_seconds / rerank_task_sum
-                    if rerank_task_sum > 0.0
-                    else 0.0
-                )
-                if args.grm_int:
-                    observed_score_summary = (
-                        f"{grm_int_label}_score_task_sum="
-                        f"{float(result.get('timing_max6_observed_grm_int_task_sum_s', 0.0)):.3f}s, "
-                        f"batches={int(result.get('max6_observed_grm_int_batches', 0))}, "
-                        "invalid_singular="
-                        f"{int(result.get('max6_observed_grm_int_singular_endpoint_design_pairs', 0))}, "
-                        "invalid_no_interaction_info="
-                        f"{int(result.get('max6_observed_grm_int_negligible_interaction_information_pairs', 0))}, "
-                        "invalid_nonfinite="
-                        f"{int(result.get('max6_observed_grm_int_nonfinite_pairs', 0))}"
-                    )
-                    scored_candidate_count = int(
-                        result.get("max6_observed_grm_int_pair_occurrences", 0)
-                    )
-                    scored_candidate_label = f"{grm_int_label}_scored_occurrences"
-                else:
-                    observed_score_summary = (
-                        f"exact_rerank_task_sum={float(result.get('timing_max6_observed_rerank_kernel_task_sum_s', 0.0)):.3f}s "
-                        f"[endpoint={observed_rerank_stages[0][1]:.3f}s, "
-                        f"PCX={observed_rerank_stages[1][1]:.3f}s, "
-                        f"geometry={observed_rerank_stages[2][1]:.3f}s, "
-                        f"q={observed_rerank_stages[3][1]:.3f}s "
-                        f"(P_C validation={float(result.get('timing_max6_observed_rerank_q_validation_task_sum_s', 0.0)):.3f}s, "
-                        f"quadratic={float(result.get('timing_max6_observed_rerank_q_quadratic_task_sum_s', 0.0)):.3f}s), "
-                        f"geometry_detail(marker_moments={float(result.get('timing_max6_observed_rerank_geometry_marker_moments_task_sum_s', 0.0)):.3f}s, "
-                        f"pairwise={float(result.get('timing_max6_observed_rerank_geometry_pairwise_task_sum_s', 0.0)):.3f}s, "
-                        f"lookup={float(result.get('timing_max6_observed_rerank_geometry_lookup_task_sum_s', 0.0)):.3f}s, "
-                        f"interaction_py={float(result.get('timing_max6_observed_rerank_geometry_interaction_py_task_sum_s', 0.0)):.3f}s, "
-                        f"fused_AU_Py={float(result.get('timing_max6_observed_au_fused_py_task_sum_s', 0.0)):.3f}s (included in pairwise if selected), "
-                        f"unclassified={float(result.get('timing_max6_observed_rerank_geometry_unclassified_task_sum_s', 0.0)):.3f}s), "
-                        f"score={observed_rerank_stages[4][1]:.3f}s, "
-                        f"Top-K={observed_rerank_stages[5][1]:.3f}s, "
-                        f"other={observed_rerank_stages[6][1]:.3f}s]; "
-                        f"largest={dominant_stage} ({dominant_share:.1f}% of measured rerank stages)"
-                    )
-                    scored_candidate_count = int(
-                        result.get("max6_observed_exact_candidate_pairs", 0)
-                    )
-                    scored_candidate_label = "exact_scored_occurrences"
-                _emit_garfield_file_only_line(
-                    logger,
-                    (
-                        f"Observed Max6 -> {grm_int_label if args.grm_int else ('LM-Max6' if args.residual_method == 'lm' else 'GRM-Max6')} timing (summed window-task elapsed time; "
-                        "parallel stages overlap): "
-                        f"scan_wall={float(result.get('timing_scan_wall_s', 0.0)):.3f}s, "
-                        f"windows={int(result.get('max6_observed_units_timed', 0))}, "
-                        f"screen_candidates={int(result.get('max6_observed_screen_candidate_pairs', 0))}, "
-                        f"screen_batches={int(result.get('max6_observed_screen_batch_count', 0))}, "
-                        f"batch_unique_pairs={int(result.get('max6_observed_screen_batch_unique_scored_pairs', 0))}, "
-                        f"batch_score_offers={int(result.get('max6_observed_screen_batch_score_offers', 0))}, "
-                        f"batch_direct_fallbacks={int(result.get('max6_observed_screen_batch_direct_fallbacks', 0))}; "
-                        f"{scored_candidate_label}={scored_candidate_count}; "
-                        f"screen_input={float(result.get('timing_max6_observed_screen_input_prepare_task_sum_s', 0.0)):.3f}s, "
-                        f"Max6_screen={float(result.get('timing_max6_observed_screen_kernel_task_sum_s', 0.0)):.3f}s, "
-                        f"candidate_setup={float(result.get('timing_max6_observed_candidate_prepare_task_sum_s', 0.0)):.3f}s, "
-                        f"{observed_score_summary}; "
-                        f"output_finalize={float(result.get('timing_max6_observed_output_finalize_task_sum_s', 0.0)):.3f}s"
-                    ),
-                )
-                batch_count = int(result.get("max6_observed_screen_batch_count", 0))
-                if batch_count and "timing_max6_batch_pair_scan_merge_wall_s" in result:
-                    wall_stages = {
-                        name: float(result.get(f"timing_max6_batch_{name}_wall_s", 0.0))
-                        for name in (
-                            "batch_prepare", "membership_prepare", "pair_scan_merge",
-                            "finalists", "grm_int", "result_drain",
-                        )
-                    }
-                    accounted_wall = sum(wall_stages.values())
-                    scan_wall = float(result.get("timing_scan_wall_s", 0.0))
-                    _emit_garfield_file_only_line(
-                        logger,
-                        "Max6 batch phase timing (disjoint wall spans): "
-                        + ", ".join(f"{name}={seconds:.3f}s" for name, seconds in wall_stages.items())
-                        + f"; accounted={accounted_wall:.3f}s, scan_wall={scan_wall:.3f}s, "
-                        + f"unaccounted={scan_wall - accounted_wall:.3f}s; "
-                        + "heap_merge_task_sum="
-                        + f"{float(result.get('timing_max6_batch_heap_merge_task_sum_s', 0.0)):.3f}s "
-                        + "(overlaps pair_scan_merge; not additive); "
-                        + f"parallel_batches={int(result.get('max6_batch_parallel_count', 0))}, "
-                        + f"serial_batches={int(result.get('max6_batch_serial_count', 0))}, "
-                        + f"shared_path_source_rows_sum={int(result.get('max6_batch_source_rows_sum', 0))}, "
-                        + f"source_rows_max={int(result.get('max6_batch_source_rows_max', 0))}, "
-                        + f"memberships_sum={int(result.get('max6_batch_memberships_sum', 0))}; "
-                        + "direct fallback timing includes its per-unit prepare/finalize work; "
-                        + "grm_int wall includes unit setup/finalization; "
-                        + "result_drain includes four-cell recount, TSV writes and progress callbacks",
-                    )
-                stream_chunks_read = int(result.get("max6_stream_chunks_read", 0))
-                if stream_chunks_read > 0:
-                    _emit_garfield_file_only_line(
-                        logger,
-                        "Max6 stream upstream timing: "
-                        + f"metadata_io={float(result.get('timing_max6_stream_metadata_io_wall_s', 0.0)):.3f}s, "
-                        + f"genotype_io={float(result.get('timing_max6_stream_genotype_io_wall_s', 0.0)):.3f}s "
-                        + "(stage 1/2 threads overlap stage 3); "
-                        + f"qc_pack={float(result.get('timing_max6_stream_qc_pack_wall_s', 0.0)):.3f}s, "
-                        + f"window_emit={float(result.get('timing_max6_stream_window_emit_wall_s', 0.0)):.3f}s, "
-                        + f"ld_select={float(result.get('timing_max6_stream_ld_select_wall_s', 0.0)):.3f}s "
-                        + "(stage 3 before batch scan); "
-                        + f"chunks={stream_chunks_read}",
-                    )
-                batch_profiles = result.get("max6_batch_scan_profiles") or []
-                if batch_profiles:
-                    def _batch_quantile(values, probability):
-                        ordered = sorted(float(value) for value in values)
-                        if not ordered:
-                            return float("nan")
-                        index = max(
-                            0,
-                            min(len(ordered) - 1, int(np.ceil(probability * len(ordered))) - 1),
-                        )
-                        return ordered[index]
-
-                    tail_values = [row[11] for row in batch_profiles]
-                    skew_values = [row[10] for row in batch_profiles]
-                    fold_max_values = [row[3] for row in batch_profiles]
-                    merge_path_values = [row[15] for row in batch_profiles]
-                    scan_reduce_path_values = [row[16] for row in batch_profiles]
-                    anchor_imbalance = [row[5] / row[4] for row in batch_profiles if row[4] > 0]
-                    worker_imbalance = [row[9] / row[7] for row in batch_profiles if row[7] > 0]
-                    topk_merge_task_sum = sum(row[12] for row in batch_profiles)
-                    topk_merge_wall_max = max(row[13] for row in batch_profiles)
-                    topk_merge_count = sum(int(row[14]) for row in batch_profiles)
-                    _emit_garfield_file_only_line(
-                        logger,
-                        "Max6 batch worker/Top-K diagnostics (per-batch p50/p95/max): "
-                        + f"post_last_fold_tail={_batch_quantile(tail_values, .50):.4f}/"
-                        + f"{_batch_quantile(tail_values, .95):.4f}/{max(tail_values):.4f}s, "
-                        + f"worker_finish_skew={_batch_quantile(skew_values, .50):.4f}/"
-                        + f"{_batch_quantile(skew_values, .95):.4f}/{max(skew_values):.4f}s, "
-                        + f"fold_task_max={_batch_quantile(fold_max_values, .50):.4f}/"
-                        + f"{_batch_quantile(fold_max_values, .95):.4f}/{max(fold_max_values):.4f}s, "
-                        + f"fold_anchor_max/min_ratio={_batch_quantile(anchor_imbalance, .50):.2f}/"
-                        + f"{_batch_quantile(anchor_imbalance, .95):.2f}/{max(anchor_imbalance, default=float('nan')):.2f}, "
-                        + f"worker_task_wall_max/min_ratio={_batch_quantile(worker_imbalance, .50):.2f}/"
-                        + f"{_batch_quantile(worker_imbalance, .95):.2f}/{max(worker_imbalance, default=float('nan')):.2f}, "
-                        + f"TopK_merge_critical_path={_batch_quantile(merge_path_values, .50):.4f}/"
-                        + f"{_batch_quantile(merge_path_values, .95):.4f}/{max(merge_path_values):.4f}s, "
-                        + f"scan_plus_merge_critical_path={_batch_quantile(scan_reduce_path_values, .50):.4f}/"
-                        + f"{_batch_quantile(scan_reduce_path_values, .95):.4f}/{max(scan_reduce_path_values):.4f}s; "
-                        + f"TopK_merge_task_sum={topk_merge_task_sum:.3f}s, "
-                        + f"max_merge_call={topk_merge_wall_max:.6f}s, calls={topk_merge_count}; "
-                        + "fold and Top-K task sums overlap wall time",
-                    )
-                    fold_worker_values = [int(row[6]) for row in batch_profiles]
-                    fold_task_count_values = [int(row[1]) for row in batch_profiles]
-                    fold_task_wall_sum = sum(float(row[2]) for row in batch_profiles)
-                    pair_scan_wall_sum = sum(float(row[0]) for row in batch_profiles)
-                    full_worker_batches = sum(
-                        workers >= int(args.thread) for workers in fold_worker_values
-                    )
-                    fold_worker_equiv = (
-                        fold_task_wall_sum / pair_scan_wall_sum
-                        if pair_scan_wall_sum > 0.0
-                        else 0.0
-                    )
-                    _emit_garfield_file_only_line(
-                        logger,
-                        "Max6 fold-worker occupancy: "
-                        + f"requested={int(args.thread)}, "
-                        + "active_workers p50/p95/max="
-                        + f"{_batch_quantile(fold_worker_values, .50):.1f}/"
-                        + f"{_batch_quantile(fold_worker_values, .95):.1f}/"
-                        + f"{max(fold_worker_values, default=0)}, "
-                        + f"full_worker_batches={full_worker_batches}/{len(fold_worker_values)}, "
-                        + "fold_tasks p50/p95/max="
-                        + f"{_batch_quantile(fold_task_count_values, .50):.1f}/"
-                        + f"{_batch_quantile(fold_task_count_values, .95):.1f}/"
-                        + f"{max(fold_task_count_values, default=0)}, "
-                        + f"fold_task_sum={fold_task_wall_sum:.3f}s, "
-                        + f"pair_scan_wall={pair_scan_wall_sum:.3f}s, "
-                        + f"fold_worker_equiv={fold_worker_equiv:.2f}",
-                    )
-                pair_scan_profiles = result.get("max6_pair_scan_subphase_profiles") or []
-                if pair_scan_profiles:
-                    pair_profile_totals = [
-                        sum(float(row[index]) for row in pair_scan_profiles)
-                        for index in range(8)
-                    ]
-                    sampled_anchors = int(pair_profile_totals[0])
-                    if sampled_anchors:
-                        sampled_phase_seconds = pair_profile_totals[4:8]
-                        sampled_phase_total = sum(sampled_phase_seconds)
-                        _emit_garfield_file_only_line(
-                            logger,
-                            "Max6 pair-scan sampled subphases (sampled worker-time sums, not wall time): "
-                            + f"anchors={sampled_anchors}, pairs={int(pair_profile_totals[1])}, "
-                            + f"scored_pairs={int(pair_profile_totals[2])}, "
-                            + f"offers={int(pair_profile_totals[3])}; "
-                            + f"cursor_merge={sampled_phase_seconds[0]:.3f}s, "
-                            + f"min_cell_gate={sampled_phase_seconds[1]:.3f}s, "
-                            + f"sufficient_stats_and_proposal={sampled_phase_seconds[2]:.3f}s, "
-                            + f"topk_offers={sampled_phase_seconds[3]:.3f}s, "
-                            + f"sampled_total={sampled_phase_total:.3f}s",
-                        )
-                reuse_diagnostic = result.get("max6_candidate_reuse_diagnostic")
-                if isinstance(reuse_diagnostic, dict) and reuse_diagnostic.get("enabled"):
-                    screen_profile = reuse_diagnostic.get("screen_microprofile") or {}
-                    _emit_garfield_file_only_line(
-                        logger,
-                        (
-                            "Max6 candidate-reuse diagnostic: "
-                            f"screen_pairs={int(reuse_diagnostic.get('screen_pairs_evaluated', 0))}, "
-                            f"screen={float(reuse_diagnostic.get('screen_kernel_task_seconds', 0.0)):.3f}s "
-                            f"({float(reuse_diagnostic.get('screen_kernel_nanoseconds_per_evaluated_pair', 0.0)):.1f} ns/evaluated pair); "
-                            f"scored_occurrences={int(reuse_diagnostic.get('scored_candidate_pair_occurrences', 0))}, "
-                            f"global_unique_pairs={int(reuse_diagnostic.get('global_unique_scored_pairs', 0))}, "
-                            f"cross_window_duplicate_fraction={float(reuse_diagnostic.get('duplicate_fraction_of_scored_occurrences', 0.0)):.3%}, "
-                            f"pair_multiplicity p50/p90/p99/max="
-                            f"{int(reuse_diagnostic.get('pair_multiplicity_p50', 0))}/"
-                            f"{int(reuse_diagnostic.get('pair_multiplicity_p90', 0))}/"
-                            f"{int(reuse_diagnostic.get('pair_multiplicity_p99', 0))}/"
-                            f"{int(reuse_diagnostic.get('pair_multiplicity_max', 0))}; "
-                            f"endpoint reuse={float(reuse_diagnostic.get('endpoint_reuse_factor', 0.0)):.3f}x, "
-                            f"pair-key buffer={int(reuse_diagnostic.get('candidate_pair_key_buffer_bytes', 0)) / (1024 * 1024):.1f} MiB, "
-                            f"dedup={float(reuse_diagnostic.get('candidate_key_sort_and_summary_wall_seconds', 0.0)):.3f}s; "
-                            f"screen profile={int(screen_profile.get('profiled_windows', 0))} windows/"
-                            f"{int(screen_profile.get('sampled_pairs', 0))} sampled pairs, "
-                            f"bitset={float((screen_profile.get('stage_seconds') or {}).get('bitset_intersection_popcount_seconds', 0.0)):.3f}s, "
-                            f"weighted-y={float((screen_profile.get('stage_seconds') or {}).get('weighted_y_lookup_seconds', 0.0)):.3f}s, "
-                            f"score={float((screen_profile.get('stage_seconds') or {}).get('score_assembly_seconds', 0.0)):.3f}s, "
-                            f"heap={float((screen_profile.get('stage_seconds') or {}).get('heap_topk_seconds', 0.0)):.3f}s"
-                        ),
-                    )
-                au_kernel = os.environ.get(
-                    "JX_GARFIELD_EXPERIMENTAL_CANDIDATE_AU_KERNEL", "reference"
-                )
-                if au_kernel != "reference":
-                    _emit_garfield_file_only_line(
-                        logger,
-                        (
-                            f"Experimental candidate A/U kernel={au_kernel}; "
-                            f"allocation={float(result.get('timing_max6_observed_au_allocation_task_sum_s', 0.0)):.3f}s, "
-                            f"X_times_Z={float(result.get('timing_max6_observed_au_materialization_task_sum_s', 0.0)):.3f}s, "
-                            f"A/H_GEMM={float(result.get('timing_max6_observed_au_gemm_task_sum_s', 0.0)):.3f}s, "
-                            f"candidate_lookup={float(result.get('timing_max6_observed_au_candidate_lookup_task_sum_s', 0.0)):.3f}s, "
-                            f"copy={float(result.get('timing_max6_observed_au_copy_task_sum_s', 0.0)):.3f}s, "
-                            f"validation={float(result.get('timing_max6_observed_au_validation_task_sum_s', 0.0)):.3f}s, "
-                            f"max_extra_workspace={int(result.get('timing_max6_observed_au_max_workspace_bytes', 0))} bytes"
-                        ),
-                    )
-            if not screen_method and not _is_ld_tag_max6_backend(args.search_backend):
-                _emit_garfield_file_only_line(
-                    logger,
-                    (
-                        "Max6 permutation timing (wall / summed task time): "
-                        f"setup={_format_max6_score_value(result.get('timing_max6_permutation_setup_wall_s'))}s, "
-                        f"score_wall={_format_max6_score_value(result.get('timing_max6_permutation_score_wall_s'))}s, "
-                        f"project_PCy={_format_max6_score_value(result.get('timing_max6_permutation_projected_y_task_sum_s'))}s, "
-                        f"endpoint_prepare={_format_max6_score_value(result.get('timing_max6_permutation_endpoint_prepare_task_sum_s'))}s, "
-                        f"rerank={_format_max6_score_value(result.get('timing_max6_permutation_rerank_kernel_task_sum_s'))}s "
-                        "[PCX="
-                        f"{_format_max6_score_value(result.get('timing_max6_permutation_rerank_pcx_task_sum_s'))}s, "
-                        f"geometry={_format_max6_score_value(result.get('timing_max6_permutation_rerank_geometry_task_sum_s'))}s, "
-                        f"q={_format_max6_score_value(result.get('timing_max6_permutation_rerank_q_task_sum_s'))}s, "
-                        f"score={_format_max6_score_value(result.get('timing_max6_permutation_rerank_score_task_sum_s'))}s, "
-                        f"topk={_format_max6_score_value(result.get('timing_max6_permutation_rerank_topk_task_sum_s'))}s, "
-                        f"other={_format_max6_score_value(result.get('timing_max6_permutation_rerank_other_task_sum_s'))}s], "
-                        f"threshold={_format_max6_score_value(result.get('timing_max6_permutation_threshold_wall_s'))}s, "
-                        f"maxima_write={_format_max6_score_value(result.get('timing_max6_permutation_maxima_write_wall_s'))}s; "
-                        f"pair_score_calls={int(result.get('timing_max6_permutation_pair_score_count', 0))}"
-                    ),
-                )
-            _emit_garfield_file_only_line(
-                logger,
-                (
-                    "Max6 -> GRM-Max6 score scale: "
-                    f"sigma_g2={_format_max6_score_value(result.get('full_sigma_g2'))}, "
-                    f"scale=1/sigma_g2={_format_max6_score_value(result.get('max6_score_scale'))}, "
-                    "source=inverse_sigma_g2; "
-                    f"scope={'conditional_interaction' if args.grm_int else 'exact_channels'}; "
-                    "screen=raw_Max6_proposal_score"
-                ),
+        if scan_unit_total is not None and int(scan_unit_total) > 0:
+            reporter.prep(
+                f"Prepared {int(scan_unit_total)} scan unit(s) for {args.scan_mode} scan."
             )
+        _sample_run_rss()
+        reporter.total_tasks = max(1, len(pheno.columns))
+        column_hints: dict[str, list[object]] = {
+            "trait": [str(t) for t in pheno.columns],
+            "n": [len(sample_pool)],
+        }
+        if scan_unit_total is not None and int(scan_unit_total) > 0:
+            column_hints["units"] = [int(scan_unit_total)]
+        reporter.set_column_hints(column_hints)
+        reporter.begin_tasks()
 
-        pseudo_path = f"{trait_logic_prefix}.pseudo"
-        posterior_tsv_path = f"{trait_logic_prefix}.posterior.tsv"
-        posterior_json_path = result.get("posterior_json")
-        run_config_path = f"{trait_outprefix}.garfield.run_config.json"
-        skipped_units = result.get("skipped_units") or []
-        skipped_messages = result.get("skipped_messages") or []
-        if len(skipped_units) > 0:
-            _emit_garfield_file_only_warning(
-                logger,
-                f"GARFIELD skipped {len(skipped_units)} unit(s) for trait '{trait_name}' because no valid initial literals remained."
-            )
-            _emit_garfield_file_only_line(
-                logger,
-                "Skipped scan units (unit_name -> max_singleton_dosage_maf):",
-            )
-            for item in skipped_units:
-                if not isinstance(item, dict):
+        used_trait_labels: dict[str, int] = {}
+        saved = 0
+        summary_rows: list[dict[str, object]] = []
+        garfield_manifest_traits: list[dict[str, object]] = []
+
+        for trait_idx, trait in enumerate(pheno.columns):
+            trait_name = str(trait)
+            task_t0 = time.monotonic()
+            task_peak_rss: int | None = None
+
+            def _sample_task_rss() -> int | None:
+                nonlocal task_peak_rss
+                cur = _sample_run_rss()
+                if cur is not None:
+                    task_peak_rss = (
+                        cur if task_peak_rss is None else max(task_peak_rss, cur)
+                    )
+                return task_peak_rss
+
+            with reporter.task(trait_name) as task:
+                pheno_col = pheno[trait].dropna()
+                pheno_col = pheno_col[np.isfinite(pheno_col.to_numpy(dtype=float))]
+                pheno_ids = set(pheno_col.index.astype(str).to_numpy())
+                common_ids = [sid for sid in sample_pool if sid in pheno_ids]
+                if len(common_ids) == 0:
+                    reporter.warn(
+                        f"No overlapping samples for trait '{trait_name}' after dropna; skipped."
+                    )
+                    task.result(
+                        status="SKIPPED",
+                        trait=trait_name,
+                        n=0,
+                        units=0,
+                        rules=0,
+                        time_s=0.0,
+                        rss_bytes=_sample_task_rss(),
+                    )
                     continue
-                unit_name = str(item.get("unit_name", "NA"))
-                max_lmaf = item.get("max_singleton_dosage_maf")
-                try:
-                    maf_txt = f"{float(max_lmaf):.4f}"
-                except Exception:
-                    maf_txt = "NA"
-                _emit_garfield_file_only_line(logger, f"  {unit_name} -> {maf_txt}")
-        elif len(skipped_messages) > 0:
-            _emit_garfield_file_only_warning(
-                logger,
-                f"GARFIELD skipped {len(skipped_messages)} unit(s) for trait '{trait_name}'."
-            )
-            for msg in skipped_messages:
-                _emit_garfield_file_only_line(logger, str(msg))
-        n_rules = int(result.get("n_rules", 0))
-        # The Max6 -> GRM-Max6 backend emits pair results rather than legacy
-        # beam-rule records.  Keep the existing control flow alive for log
-        # and manifest generation without pretending that pair rows are beam
-        # rules.
-        if n_rules <= 0 and result.get("max6_pairs_tsv"):
-            n_rules = int(result.get("max6_pair_count", 0))
-        if n_rules <= 0:
-            _remove_file_if_exists(pseudo_path)
-            _remove_file_if_exists(posterior_tsv_path)
-            _remove_file_if_exists(run_config_path)
-            _remove_file_if_exists(posterior_json_path)
-            sampled_maxima_path = result.get("max6_screen_sampled_maxima_tsv")
-            if (
-                (bool(args.sampled_screen_null_diagnostic) and sampled_maxima_path)
-                or bool(args.max6_screen_tail_audit)
-                or bool(args.max6_screen_exceedance_audit)
-                or bool(args.max6_screen_pot_audit)
-            ):
-                sampled_paths = [
-                    sampled_maxima_path,
-                    result.get("max6_screen_sample_manifest_json"),
-                    result.get("max6_screen_sample_strata_tsv"),
-                    result.get("max6_screen_full_maximizer_geometry_tsv"),
-                    result.get("max6_screen_tail_top_pairs_tsv"),
-                    result.get("max6_screen_tail_sampled_ranks_tsv"),
-                    result.get("max6_screen_tail_summary_json"),
-                    result.get("max6_screen_tail_support_aware_maxima_tsv"),
-                    result.get("max6_screen_tail_support_aware_strata_tsv"),
-                    result.get("max6_screen_tail_support_aware_summary_json"),
-                    result.get("max6_screen_exceedance_audit_per_null_tsv"),
-                    result.get("max6_screen_exceedance_audit_summary_tsv"),
-                    result.get("max6_screen_exceedance_audit_top_pairs_tsv"),
-                    result.get("max6_screen_exceedance_audit_manifest_json"),
-                    result.get("max6_screen_pot_audit_manifest_json"),
-                    result.get("max6_screen_pot_sample_scores_manifest_json"),
-                    result.get("max6_screen_maxima_tsv"),
-                    result.get("max6_screen_validation_maxima_tsv"),
-                ]
-                _emit_garfield_saved_paths(
-                    logger,
-                    sampled_paths,
-                    use_spinner=use_spinner,
-                )
-                _emit_garfield_file_only_line(
-                    logger,
-                    "No observed pair passed the unchanged production screen threshold; "
-                    "the opt-in null audit completed independently.",
-                )
-                summary_rows.append(
-                    {
-                        "trait": trait_name,
-                        "n_samples": len(common_ids),
-                        "best_score": float("nan"),
-                        "route": "rust-bed-sampled-diagnostic",
-                    }
-                )
-                saved += 1
-                continue
-            logger.warning(f"No GARFIELD rules survived Rust search for trait '{trait_name}', skipped.")
-            continue
 
-        _remove_file_if_exists(pseudo_path)
-        _remove_file_if_exists(posterior_tsv_path)
-        prior_payload, posterior_payload = _split_structure_prior_payload(
-            _load_json_if_exists(posterior_json_path)
-        )
-        pseudo_gwas_payload = None
-        followup_memory_debug = None
-        pseudo_prefix = result.get("pseudo_prefix")
-        rules_tsv = result.get("rules_tsv")
-        bonferroni_n_tests = (
-            int(args.meff)
-            if args.meff is not None
-            else max(1, int(_n_snps))
-        )
-        if pseudo_prefix:
-            def _run_followup() -> dict[str, object]:
-                nonlocal followup_grm_full
-                if followup_grm_full is None:
-                    followup_grm_full = _ensure_followup_grm(
-                        existing_grm=None,
+                if _is_max6_grm_backend(args.search_backend):
+                    logic_maf_threshold, logic_maf_source = 0.0, "not_applicable_max6"
+                else:
+                    logic_maf_threshold, logic_maf_source = _resolve_logic_maf_threshold(
+                        args.lmaf,
+                        len(common_ids),
+                    )
+                y_raw = pheno_col.loc[common_ids].to_numpy(dtype=float)
+                response_mode, y_common, response_note = _detect_response_mode(y_raw)
+                reporter.log_info(f"{trait_name} (n={len(common_ids)})")
+                site_keep_trait = global_site_keep
+                if prepared_max6_universe is not None and aligned_grm is not None:
+                    # External-GRM Max6 only needs trait-sample QC for the frozen tag
+                    # rows; the native consumer performs that bounded source-row QC.
+                    site_keep_trait = None
+                elif fused_max6_stream:
+                    # The fused native reader applies trait-sample QC while it packs
+                    # only rows currently covered by a scan unit.
+                    site_keep_trait = None
+                elif (
+                    site_keep_trait is None
+                    and prepared_max6_universe is not None
+                    and _max6_prepared_qc_mask_reusable(
+                        prepared_sample_ids,
+                        list(common_ids),
+                        aligned_grm is not None,
+                    )
+                ):
+                    if prepared_max6_qc_mask is None:
+                        prepared_max6_qc_mask = np.asarray(
+                            prepared_max6_universe.global_site_keep,
+                            dtype=np.bool_,
+                        )
+                    site_keep_trait = prepared_max6_qc_mask
+                elif site_keep_trait is None and not fused_max6_stream:
+                    site_keep_trait = _prepare_site_keep(
                         genofile=gfile,
-                        sample_ids=sample_ids,
-                        n_snps=_n_snps,
+                        sample_ids=list(common_ids),
+                        sample_index_map=sample_index_map,
+                        n_snps=int(_n_snps),
                         maf_threshold=float(args.maf),
                         max_missing_rate=float(args.geno),
                         het_threshold=float(args.het),
+                        snps_only=False,
                         threads=int(args.thread),
-                        cache_dir=args.out,
-                        logger=logger,
-                        use_spinner=use_spinner,
+                        use_spinner=False,
+                        task=task,
                     )
-                common_positions = np.asarray(
-                    [(grm_index_map if aligned_grm is not None else sample_index_map)[sid]
-                     for sid in common_ids],
-                    dtype=np.intp,
+                # Binary traits are accepted: LMM residualization produces continuous residuals,
+                # and centered-gain scoring is valid on any finite y (including 0/1).
+                base_trait = _safe_trait_label(trait_name)
+                count = used_trait_labels.get(base_trait, 0) + 1
+                used_trait_labels[base_trait] = count
+                suffix = base_trait if count == 1 else f"{base_trait}.{count}"
+                trait_outprefix = f"{outprefix}.{suffix}"
+                trait_seed = int(args.seed) + trait_idx
+                trait_grm = None
+                if aligned_grm is not None:
+                    common_positions = np.asarray(
+                        [grm_index_map[sid] for sid in common_ids],
+                        dtype=np.intp,
+                    )
+                    trait_grm = np.asarray(
+                        aligned_grm[np.ix_(common_positions, common_positions)],
+                        dtype=np.float64,
+                    )
+                trait_cov = None
+                if cov_all is not None and cov_index is not None:
+                    cov_take = np.asarray([cov_index[sid] for sid in common_ids], dtype=np.intp)
+                    trait_cov = np.asarray(cov_all[cov_take, :], dtype=np.float64, order="C")
+                scan_desc = {
+                    "window": "Scan Windows",
+                    "wholegenome": "Scan Whole Genome",
+                    "gene": "Scan Genes",
+                    "genepair": "Scan Gene Pairs",
+                    "geneset": "Scan Gene Sets",
+                }.get(str(args.scan_mode), f"Rust GARFIELD search for '{trait_name}'")
+                logic_unit_kind = _scan_mode_to_logic_unit_kind(args.scan_mode)
+                rust_groups = group_intervals if args.scan_mode not in {"window", "wholegenome"} else None
+                rust_group_names = group_labels if args.scan_mode not in {"window", "wholegenome"} else None
+                rust_null_groups = null_group_intervals if args.scan_mode in {"gene", "geneset"} else None
+                trait_logic_prefix = f"{trait_outprefix}.garfield"
+                if _is_max6_grm_backend(args.search_backend):
+                    min_cell_effective = max(
+                        int(args.min_cell_runtime),
+                        int(np.ceil(float(args.min_cell_frac) * len(common_ids))),
+                    )
+                    reporter.log_info(
+                        f"Max6 cell threshold: {min_cell_effective} "
+                        f"(count={args.min_cell_runtime}, fraction={args.min_cell_frac:g}, "
+                        f"Neff={len(common_ids)})"
+                    )
+
+                def _on_scan_stage(stage, done, total, meta):
+                    if stage == "garfield_null_summary":
+                        null_summary = json.loads(meta)
+                        pve = null_summary.get("full_pve")
+                        reporter.log_info(
+                            f"GARFIELD null-model PVE for '{trait_name}': "
+                            f"full={float(pve) if pve is not None else float('nan'):.4g}"
+                        )
+
+                progress_cb = _GarfieldTaskProgressBridge(
+                    task,
+                    scan_desc=scan_desc,
+                    sample_rss=_sample_task_rss,
                 )
-                trait_grm_followup = np.asarray(
-                    followup_grm_full[np.ix_(common_positions, common_positions)],
-                    dtype=np.float64,
-                    order="C",
-                )
-                logger.info(
-                    f"Running pseudo FvLMM follow-up for '{trait_name}' on {int(n_rules)} GARFIELD rule(s)."
-                )
-                return _run_garfield_pseudo_fvlmm(
-                    pseudo_prefix=str(pseudo_prefix),
-                    trait_label=suffix,
-                    pheno_values=np.asarray(y_common, dtype=np.float64),
-                    sample_ids=list(common_ids),
-                    trait_grm=trait_grm_followup,
-                    trait_cov=trait_cov,
-                    logic_maf_threshold=float(logic_maf_threshold),
-                    max_missing_rate=float(args.geno),
-                    het_threshold=float(args.het),
-                    threads=int(args.thread),
-                    logger=logger,
-                    use_spinner=use_spinner,
-                    bonferroni_n_tests=bonferroni_n_tests,
-                )
-            followup_sampler = (
-                _GarfieldRssSampler() if _garfield_rss_debug_enabled() else None
-            )
-            if followup_sampler is None:
-                pseudo_gwas_payload = _run_followup()
-            else:
-                with followup_sampler:
-                    pseudo_gwas_payload = _run_followup()
-                followup_memory_debug = followup_sampler.summary()
-                _emit_garfield_rss_checkpoint(
+                task.begin_stage(scan_desc)
+                # Rust handles residualization, genotype-only LD-tag compression,
+                # exhaustive Max6 screening, and the selected interaction-only or exact
+                # GRM-Max6 scoring route.
+                try:
+                    result = garfield_logic_search_bed(
+                        gfile,
+                        np.asarray(y_common, dtype=np.float64),
+                        grm=trait_grm,
+                        x_cov=trait_cov,
+                        sample_ids=list(common_ids),
+                        site_keep=site_keep_trait,
+                        unit_kind=logic_unit_kind,
+                        groups=rust_groups,
+                        null_groups=rust_null_groups,
+                        group_names=rust_group_names,
+                        extension=int(args.extension),
+                        step=int(args.step),
+                        scan_bimranges=args.bimrange,
+                        bin_mode="bin",
+                        ml_method=str(engine_runtime).lower(),
+                        ml_importance="imp",
+                        ml_top_k=int(args.ml_top_k_runtime),
+                        ml_top_frac=0.0,
+                        # Rust also enforces this lower bound, but normalizing it at
+                        # the CLI keeps the requested and effective repeat counts
+                        # aligned in the result manifest.
+                        permutation_repeats=max(50, int(args.null_repeats)),
+                        permutation_scoring="auto",
+                        rule_null_penalty_method=str(args.rule_null_penalty_method_runtime),
+                        rule_null_quantile=float(args.rule_null_quantile_runtime),
+                        rule_null_report_pvalue=bool(args.rule_null_report_pvalue_runtime),
+                        n_estimators=100,
+                        max_depth=int(args.layer) + 1,
+                        min_samples_leaf=1,
+                        min_samples_split=2,
+                        bootstrap=True,
+                        feature_subsample=0.0,
+                        seed=trait_seed,
+                        max_pick=int(args.layer),
+                        exhaustive_depth=int(args.exhaustive_depth_runtime),
+                        beam_width=int(args.beam_width),
+                        rank_score=str(args.rank_score),
+                        maf_threshold=float(args.maf),
+                        logic_maf_threshold=float(logic_maf_threshold),
+                        max_missing_rate=float(args.geno),
+                        het_threshold=float(args.het),
+                        snps_only=False,
+                        block_cols=65536,
+                        threads=int(args.thread),
+                        low=-5.0,
+                        high=5.0,
+                        max_iter=50,
+                        tol=1e-3,
+                        add_intercept=True,
+                        exact_n_max=15000,
+                        require_lapack=False,
+                        residual_method=str(args.residual_method),
+                        pcg_max_iter=int(args.pcg_max_iter),
+                        pcg_tol=float(args.pcg_tol),
+                        pcg_small_n_max=int(args.pcg_small_n_max),
+                        out_prefix=trait_logic_prefix,
+                        simbench_path=args.simbench,
+                        top_rules_per_unit=int(args.top_rules_runtime),
+                        max_output_rules=int(args.max_output_rules_runtime),
+                        max_output_ratio=float(args.max_output_ratio_runtime),
+                        search_backend=str(args.search_backend),
+                        rule_permutation=bool(args.rule_permutation_runtime),
+                        prior_len=None,
+                        no_clean=bool(args.no_clean),
+                        raw_design=bool(args.raw_design),
+                        filter_xor_substates=not bool(args.disable_xor_substate_filter),
+                        xor_search=bool(args.xor_search),
+                        whole_genome_dev_mode=bool(str(args.scan_mode).lower() == "wholegenome"),
+                        progress_callback=progress_cb,
+                        progress_every=0,
+                        logic_mem_budget_bytes=int(
+                            max(0.0, float(args.logic_memory_mb)) * 1024.0 * 1024.0
+                        ),
+                        diagnostics=bool(args.diagnostics),
+                        sampled_screen_null_diagnostic=bool(args.sampled_screen_null_diagnostic),
+                        max6_screen_exceedance_audit=bool(args.max6_screen_exceedance_audit),
+                        max6_screen_pot_audit=bool(args.max6_screen_pot_audit),
+                        sampled_screen_pair_seed=int(args.sampled_screen_pair_seed),
+                        sampled_screen_pair_seeds=str(args.sampled_screen_pair_seeds_normalized),
+                        sampled_screen_maf_cutpoints=str(args.sampled_screen_maf_cutpoints),
+                        sampled_screen_r2_cutpoints=str(args.sampled_screen_r2_cutpoints),
+                        max6_screen_tail_audit=bool(args.max6_screen_tail_audit),
+                        max6_screen_tail_audit_repeats=int(args.max6_screen_tail_audit_repeats),
+                        max6_screen_tail_pair_seed=int(args.max6_screen_tail_pair_seed),
+                        max6_screen_tail_support_aware=bool(args.max6_screen_tail_support_aware),
+                        max6_screen_tail_support_shares=list(args.max6_screen_tail_support_shares_normalized),
+                        prepared_max6_universe=prepared_max6_universe,
+                        prepared_sample_ids=prepared_sample_ids,
+                        grm_int_only=bool(args.grm_int),
+                        min_cell=int(args.min_cell_runtime),
+                        min_cell_fraction=float(args.min_cell_frac),
+                        ld_tag_r2=float(args.ld_tag_r2),
+                        summary_callback=_on_scan_stage,
+                        write_provenance=bool(args.verbose),
+                    )
+                except BaseException as exc:
+                    if _is_interrupt_exception(exc):
+                        raise KeyboardInterrupt() from exc
+                    raise
+                rust_memory_debug = result.get("memory_debug")
+                if _garfield_rss_debug_enabled() and isinstance(rust_memory_debug, dict):
+                    for stage_name in (
+                        "global_bits_loaded",
+                        "scan",
+                        "null_penalty",
+                        "structure_prior",
+                    ):
+                        _emit_garfield_rss_checkpoint(
+                            logger,
+                            stage_name,
+                            rust_memory_debug.get(stage_name),
+                        )
+                _emit_garfield_bg_noise_summary_to_log(
                     logger,
-                    "follow-up",
-                    followup_memory_debug,
+                    trait_name=trait_name,
+                    bg_noise_summary=result.get("bg_noise_summary"),
+                    use_spinner=False,
                 )
-        _remove_file_if_exists(run_config_path)
-        _remove_file_if_exists(posterior_json_path)
-        trait_memory_debug = (
-            dict(rust_memory_debug) if isinstance(rust_memory_debug, dict) else None
-        )
-        if followup_memory_debug is not None:
-            if trait_memory_debug is None:
-                trait_memory_debug = {}
-            trait_memory_debug["follow_up"] = followup_memory_debug
-        trait_manifest = {
-            "trait": trait_name,
-            "trait_output_prefix": trait_outprefix,
-            "garfield_prefix": trait_logic_prefix,
-            "pseudo_prefix": pseudo_prefix,
-            "route": "rust-bed",
-            "min_cell": int(args.min_cell_runtime),
-            "min_cell_fraction": float(args.min_cell_frac),
-            "min_cell_effective": result.get("min_cell_effective"),
-            "min_cell_neff": result.get("min_cell_neff"),
-            "evaluation_mode": str(result.get("evaluation_mode", "full_exploratory")),
-            "scan_mode": args.scan_mode,
-            "unit_kind": logic_unit_kind,
-            "response": response_mode,
-            "engine": args.engine,
-            "engine_runtime": engine_runtime,
-            "ml_skipped": ml_skipped,
-            # Keep the historical flag for downstream readers.
-            "permutation": (
-                bool(result.get("rule_permutation_active", False))
-                and not _is_ld_tag_max6_backend(args.search_backend)
-                and not args.grm_int
-            ),
-            "permutation_scope": (
-                None
-                if _is_ld_tag_max6_backend(args.search_backend) or args.grm_int
-                else "global_pair_score_threshold"
-                if _is_max6_grm_backend(args.search_backend)
-                else "rule_null_penalty"
-            ),
-            "null_calibration_scope": (
-                "screen_maxT_weak_global_null"
-                if _is_ld_tag_max6_backend(args.search_backend)
-                and args.rule_permutation_runtime
-                else None
-            ),
-            "null_generation": (
-                (
-                    "lmm_parametric_bootstrap_max6_screen"
-                    if args.rule_permutation_runtime
+                grm_int_pwald_reference = (
+                    pwald_bonferroni_reference(result.get("max6_pair_universe_size", 0))
+                    if args.grm_int
                     else None
                 )
-                if _is_ld_tag_max6_backend(args.search_backend)
-                else None
-                if _is_max6_grm_backend(args.search_backend) and args.grm_int
-                else "global_pair_score_permutation_fixed_pc"
-                if _is_max6_grm_backend(args.search_backend)
-                else str(
-                    result.get(
-                        "rule_null_generation",
-                        "lm_parametric_bootstrap"
-                        if args.residual_method == "lm"
-                        else "lmm_parametric_bootstrap",
-                    )
-                )
-            ),
-            "operational_fwer_scope": (
-                "weak_global_null_screen_subset"
-                if _is_ld_tag_max6_backend(args.search_backend)
-                and args.rule_permutation_runtime
-                else None
-            ),
-            "residual_method": str(result.get("residualization_method", args.residual_method)),
-            "lambda_source": str(result.get("lambda_source", "NA")),
-            "no_grm_boundary": bool(result.get("no_grm_boundary", False)),
-            "lambda_boundary_policy": str(
-                result.get("lambda_boundary_policy", "finite_reml_lambda")
-            ),
-            "lambda_vc": float(result.get("lambda_vc", float("nan"))),
-            "lambda_marker": float(result.get("lambda_marker", float("nan"))),
-            "residual_marker_count": int(result.get("residual_marker_count", 0)),
-            "pcg_converged": bool(result.get("pcg_converged", True)),
-            "pcg_iters": int(result.get("pcg_iters", 0)),
-            "pcg_rel_res": float(result.get("pcg_rel_res", 0.0)),
-            "lambda_converged": bool(result.get("lambda_converged", True)),
-            "lambda_iters": int(result.get("lambda_iters", 0)),
-            "lambda_rel_res": float(result.get("lambda_rel_res", 0.0)),
-            "rule_null_penalty_method": (
-                None if _is_ld_tag_max6_backend(args.search_backend)
-                and not args.rule_permutation_runtime
-                else str(args.rule_null_penalty_method_runtime)
-            ),
-            "rule_null_quantile": (
-                None if _is_ld_tag_max6_backend(args.search_backend)
-                and not args.rule_permutation_runtime
-                else float(args.rule_null_quantile_runtime)
-            ),
-            "rule_null_report_pvalue": bool(args.rule_null_report_pvalue_runtime),
-            "rule_null_quantile_spec": args.rule_null_quantile_spec_runtime,
-            "bg_noise_summary": result.get("bg_noise_summary"),
-            "scheduler_scan": result.get("scheduler_scan"),
-            "scheduler_permutation": result.get("scheduler_permutation"),
-            "rule_permutation_active": bool(result.get("rule_permutation_active", False)),
-            "null_calibration_active": bool(
-                result.get("max6_screen_null_repeats", 0)
-                or result.get("rule_permutation_active", False)
-            ),
-            "null_chunk_bp": int(result.get("null_chunk_bp", 0)),
-            "null_chunk_min_snps": int(result.get("null_chunk_min_snps", 0)),
-            "null_chunk_target": int(result.get("null_chunk_target", 0)),
-            "null_chunk_valid_total": int(result.get("null_chunk_valid_total", 0)),
-            "null_chunk_selected": int(result.get("null_chunk_selected", 0)),
-            "representative_units_target": int(result.get("representative_units_target", 0)),
-            "representative_units_used": int(result.get("representative_units_used", 0)),
-            "permutation_null_repeats": int(result.get("permutation_null_repeats", 0)),
-            "permutation_bootstrap_repeats": int(
-                result.get("permutation_bootstrap_repeats", 0)
-            ),
-            "no_clean_requested": bool(args.no_clean),
-            "structured_pruning": not bool(args.no_clean),
-            "width": int(args.width),
-            "top_rules_per_unit": int(args.top_rules_runtime),
-            "layer": int(args.layer),
-            "pair_seed_depth": int(args.exhaustive_depth_runtime),
-            "search_backend": str(args.search_backend),
-            "grm_int_mode_source": str(args.grm_int_mode_source),
-            **(
-                {
-                    "grm_int_only": True,
-                    "grm_int_test": grm_int_test_metadata,
-                    "grm_int_pvalue_calibration": "nominal_chi2_1_after_Max6_selection_unadjusted",
-                    "pwald_bonferroni_reference": grm_int_pwald_reference,
-                    "pwald_bonferroni_reference_applied": False,
-                    "pwald_bonferroni_reference_method": (
-                        "alpha_over_full_unique_pair_universe_one_df_chi2"
-                    ),
-                    "grm_int_screen_source": "Max6 proposal score; exact requested Top-K per scan unit",
-                    "grm_int_best_channel_source": "winning gate from the Max6 screen",
-                    "grm_int_output_order": f"conditional {grm_int_label} chi-square(1) within selected Top-K",
-                    "grm_int_screen_threshold_applied": False,
-                }
-                if args.grm_int
-                else {}
-            ),
-            "max6_pairs_tsv": result.get("max6_pairs_tsv"),
-            "max6_pairs_provenance_tsv": result.get("max6_pairs_provenance_tsv"),
-            "max6_ld_tags_tsv": result.get("max6_ld_tags_tsv"),
-            "max6_ld_tag_r2": result.get("max6_ld_tag_r2"),
-            "max6_ld_tag_mode": result.get("max6_ld_tag_mode"),
-            "max6_pair_universe": (
-                "ld_tag_pairs"
-                if _is_ld_tag_max6_backend(args.search_backend)
-                else "legacy_ml_prefilter_pairs"
-            ),
-            "max6_threshold_tsv": result.get("max6_threshold_tsv"),
-            "max6_screen_maxima_tsv": result.get("max6_screen_maxima_tsv"),
-            "max6_screen_validation_maxima_tsv": result.get(
-                "max6_screen_validation_maxima_tsv"
-            ),
-            "max6_screen_exceedance_audit": bool(args.max6_screen_exceedance_audit),
-            "max6_screen_exceedance_audit_per_null_tsv": result.get(
-                "max6_screen_exceedance_audit_per_null_tsv"
-            ),
-            "max6_screen_exceedance_audit_summary_tsv": result.get(
-                "max6_screen_exceedance_audit_summary_tsv"
-            ),
-            "max6_screen_exceedance_audit_top_pairs_tsv": result.get(
-                "max6_screen_exceedance_audit_top_pairs_tsv"
-            ),
-            "max6_screen_exceedance_audit_manifest_json": result.get(
-                "max6_screen_exceedance_audit_manifest_json"
-            ),
-            "max6_screen_pot_audit": bool(args.max6_screen_pot_audit),
-            "max6_screen_pot_audit_manifest_json": result.get(
-                "max6_screen_pot_audit_manifest_json"
-            ),
-            "max6_screen_pot_sample_scores_manifest_json": result.get(
-                "max6_screen_pot_sample_scores_manifest_json"
-            ),
-            "timing_max6_screen_pot_audit_wall_s": float(
-                result.get("timing_max6_screen_pot_audit_wall_s", 0.0)
-            ),
-            "timing_max6_screen_exceedance_audit_wall_s": float(
-                result.get("timing_max6_screen_exceedance_audit_wall_s", 0.0)
-            ),
-            "max6_permutation_maxima_tsv": result.get("max6_permutation_maxima_tsv"),
-            "max6_pair_pve_total_quadratic": result.get("max6_pair_pve_total_quadratic"),
-            "max6_pair_pve_definition": result.get("max6_pair_pve_definition"),
-            "max6_pair_universe_size": int(result.get("max6_pair_universe_size", 0)),
-            **(
-                {
-                    "max6_bonferroni_alpha": result.get("max6_bonferroni_alpha"),
-                    "max6_bonferroni_channel_count": result.get(
-                        "max6_bonferroni_channel_count"
-                    ),
-                    "max6_bonferroni_p_cut": result.get("max6_bonferroni_p_cut"),
-                }
-                if not args.grm_int
-                else {}
-            ),
-            "max6_pvalue_method": result.get("max6_pvalue_method"),
-            "max6_score_threshold": result.get("max6_score_threshold"),
-            "max6_gumbel_score_threshold": result.get("max6_gumbel_score_threshold"),
-            "max6_screen_threshold": result.get("max6_screen_threshold"),
-            "max6_screen_threshold_method": result.get("max6_screen_threshold_method"),
-            "max6_screen_null_repeats": int(result.get("max6_screen_null_repeats", 0)),
-            "max6_screen_validation_method": result.get("max6_screen_validation_method"),
-            "max6_screen_validation_seed_policy": result.get(
-                "max6_screen_validation_seed_policy"
-            ),
-            "max6_screen_validation_repeats": int(
-                result.get("max6_screen_validation_repeats", 0)
-            ),
-            "max6_screen_validation_rejections": int(
-                result.get("max6_screen_validation_rejections", 0)
-            ),
-            "max6_screen_validation_fwer": result.get("max6_screen_validation_fwer"),
-            "max6_screen_validation_ci_lower": result.get(
-                "max6_screen_validation_ci_lower"
-            ),
-            "max6_screen_validation_ci_upper": result.get(
-                "max6_screen_validation_ci_upper"
-            ),
-            "max6_final_screen_subset_audit_passed": result.get(
-                "max6_final_screen_subset_audit_passed"
-            ),
-            "max6_final_screen_subset_audit_pairs_checked": int(
-                result.get("max6_final_screen_subset_audit_pairs_checked", 0)
-            ),
-            "max6_final_screen_subset_audit_violations": int(
-                result.get("max6_final_screen_subset_audit_violations", 0)
-            ),
-            "max6_screen_pair_universe_size": int(
-                result.get("max6_screen_pair_universe_size", 0)
-            ),
-            "max6_screen_window_pair_occurrences": int(
-                result.get("max6_screen_window_pair_occurrences", 0)
-            ),
-            "timing_max6_screen_calibration_wall_s": float(
-                result.get("timing_max6_screen_calibration_wall_s", 0.0)
-            ),
-            "timing_max6_screen_validation_wall_s": float(
-                result.get("timing_max6_screen_validation_wall_s", 0.0)
-            ),
-            "max6_screen_candidate_count": int(
-                result.get("max6_screen_candidate_count", 0)
-            ),
-            "max6_score_scale": result.get("max6_score_scale"),
-            "max6_score_scale_source": result.get("max6_score_scale_source"),
-            "max6_threshold_method": result.get("max6_threshold_method"),
-            "max6_permutation_pair_pool_size": int(
-                result.get("max6_permutation_pair_pool_size", 0)
-            ),
-            "max6_permutation_pairs_per_repeat": int(
-                result.get("max6_permutation_pairs_per_repeat", 0)
-            ),
-            "max6_permutation_pair_draw_count": int(
-                result.get("max6_permutation_pair_draw_count", 0)
-            ),
-            "timing_max6_permutation_setup_wall_s": float(
-                result.get("timing_max6_permutation_setup_wall_s", 0.0)
-            ),
-            "timing_max6_permutation_score_wall_s": float(
-                result.get("timing_max6_permutation_score_wall_s", 0.0)
-            ),
-            "timing_max6_permutation_threshold_wall_s": float(
-                result.get("timing_max6_permutation_threshold_wall_s", 0.0)
-            ),
-            "timing_max6_permutation_maxima_write_wall_s": float(
-                result.get("timing_max6_permutation_maxima_write_wall_s", 0.0)
-            ),
-            "timing_max6_permutation_projected_y_task_sum_s": float(
-                result.get("timing_max6_permutation_projected_y_task_sum_s", 0.0)
-            ),
-            "timing_max6_permutation_endpoint_prepare_task_sum_s": float(
-                result.get("timing_max6_permutation_endpoint_prepare_task_sum_s", 0.0)
-            ),
-            "timing_max6_permutation_rerank_kernel_task_sum_s": float(
-                result.get("timing_max6_permutation_rerank_kernel_task_sum_s", 0.0)
-            ),
-            "timing_max6_permutation_rerank_pcx_task_sum_s": float(
-                result.get("timing_max6_permutation_rerank_pcx_task_sum_s", 0.0)
-            ),
-            "timing_max6_permutation_rerank_geometry_task_sum_s": float(
-                result.get("timing_max6_permutation_rerank_geometry_task_sum_s", 0.0)
-            ),
-            "timing_max6_permutation_rerank_q_task_sum_s": float(
-                result.get("timing_max6_permutation_rerank_q_task_sum_s", 0.0)
-            ),
-            "timing_max6_permutation_rerank_score_task_sum_s": float(
-                result.get("timing_max6_permutation_rerank_score_task_sum_s", 0.0)
-            ),
-            "timing_max6_permutation_rerank_topk_task_sum_s": float(
-                result.get("timing_max6_permutation_rerank_topk_task_sum_s", 0.0)
-            ),
-            "timing_max6_permutation_rerank_other_task_sum_s": float(
-                result.get("timing_max6_permutation_rerank_other_task_sum_s", 0.0)
-            ),
-            "timing_max6_permutation_pair_score_count": int(
-                result.get("timing_max6_permutation_pair_score_count", 0)
-            ),
-            "max6_observed_units_timed": int(
-                result.get("max6_observed_units_timed", 0)
-            ),
-            "max6_observed_screen_candidate_pairs": int(
-                result.get("max6_observed_screen_candidate_pairs", 0)
-            ),
-            "max6_observed_screen_pairs_evaluated": int(
-                result.get("max6_observed_screen_pairs_evaluated", 0)
-            ),
-            "max6_observed_screen_batch_count": int(
-                result.get("max6_observed_screen_batch_count", 0)
-            ),
-            "max6_observed_screen_batch_unique_scored_pairs": int(
-                result.get("max6_observed_screen_batch_unique_scored_pairs", 0)
-            ),
-            "max6_observed_screen_batch_score_offers": int(
-                result.get("max6_observed_screen_batch_score_offers", 0)
-            ),
-            "max6_observed_screen_batch_direct_fallbacks": int(
-                result.get("max6_observed_screen_batch_direct_fallbacks", 0)
-            ),
-            "max6_observed_exact_candidate_pairs": int(
-                result.get("max6_observed_exact_candidate_pairs", 0)
-            ),
-            "max6_candidate_reuse_diagnostic": result.get(
-                "max6_candidate_reuse_diagnostic"
-            ),
-            "timing_max6_observed_screen_input_prepare_task_sum_s": float(
-                result.get("timing_max6_observed_screen_input_prepare_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_screen_kernel_task_sum_s": float(
-                result.get("timing_max6_observed_screen_kernel_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_candidate_prepare_task_sum_s": float(
-                result.get("timing_max6_observed_candidate_prepare_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_endpoint_prepare_task_sum_s": float(
-                result.get("timing_max6_observed_rerank_endpoint_prepare_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_kernel_task_sum_s": float(
-                result.get("timing_max6_observed_rerank_kernel_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_pcx_task_sum_s": float(
-                result.get("timing_max6_observed_rerank_pcx_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_geometry_task_sum_s": float(
-                result.get("timing_max6_observed_rerank_geometry_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_geometry_marker_moments_task_sum_s": float(
-                result.get(
-                    "timing_max6_observed_rerank_geometry_marker_moments_task_sum_s", 0.0
-                )
-            ),
-            "timing_max6_observed_rerank_geometry_pairwise_task_sum_s": float(
-                result.get("timing_max6_observed_rerank_geometry_pairwise_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_geometry_lookup_task_sum_s": float(
-                result.get("timing_max6_observed_rerank_geometry_lookup_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_geometry_interaction_py_task_sum_s": float(
-                result.get(
-                    "timing_max6_observed_rerank_geometry_interaction_py_task_sum_s", 0.0
-                )
-            ),
-            "timing_max6_observed_au_fused_py_task_sum_s": float(
-                result.get("timing_max6_observed_au_fused_py_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_geometry_unclassified_task_sum_s": float(
-                result.get(
-                    "timing_max6_observed_rerank_geometry_unclassified_task_sum_s", 0.0
-                )
-            ),
-            "timing_max6_observed_rerank_q_task_sum_s": float(
-                result.get("timing_max6_observed_rerank_q_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_q_validation_task_sum_s": float(
-                result.get("timing_max6_observed_rerank_q_validation_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_q_bitset_task_sum_s": float(
-                result.get("timing_max6_observed_rerank_q_bitset_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_q_cell_task_sum_s": float(
-                result.get("timing_max6_observed_rerank_q_cell_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_q_enumerate_task_sum_s": float(
-                result.get("timing_max6_observed_rerank_q_enumerate_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_q_quadratic_task_sum_s": float(
-                result.get("timing_max6_observed_rerank_q_quadratic_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_q_reconstruct_task_sum_s": float(
-                result.get("timing_max6_observed_rerank_q_reconstruct_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_score_task_sum_s": float(
-                result.get("timing_max6_observed_rerank_score_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_topk_task_sum_s": float(
-                result.get("timing_max6_observed_rerank_topk_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_rerank_other_task_sum_s": float(
-                result.get("timing_max6_observed_rerank_other_task_sum_s", 0.0)
-            ),
-            "timing_max6_observed_output_finalize_task_sum_s": float(
-                result.get("timing_max6_observed_output_finalize_task_sum_s", 0.0)
-            ),
-            "max6_pair_count": int(result.get("max6_pair_count", 0)),
-            "beam_width": int(args.beam_width),
-            "not_control": (
-                "score_threshold_only"
-                if _is_max6_grm_backend(args.search_backend)
-                else "null_penalty_only"
-            ),
-            "rank_schedule_source": rank_schedule_source,
-            "gain_start_layer_runtime": gain_start_layer_runtime,
-            "rank_schedule_runtime": rank_schedule_runtime,
-            "rank_score": rank_score_runtime,
-            "rank_score_runtime": rank_score_runtime,
-            "xor_substate_lmaf_filter": not bool(args.disable_xor_substate_filter),
-            "xor_search_requested": bool(args.xor_search_requested),
-            "xor_search_enabled": bool(args.xor_search),
-            "ml_top_k": (None if ml_skipped else int(args.ml_top_k_runtime)),
-            "extension": int(args.extension),
-            "step": int(args.step),
-            "bimrange": (list(args.bimrange) if args.bimrange else None),
-            "meff": (None if args.meff is None else int(args.meff)),
-            "ranking_dataset": "full",
-            "feature_source": "bin",
-            "gene_files": list(args.genefiles),
-            "gff3": gff3_effective,
-            "grm_path": args.grm,
-            "grm_id_path": resolved_grm_id,
-            "maf": float(args.maf),
-            **({
-                "logic_maf": float(logic_maf_threshold),
-                "logic_maf_source": logic_maf_source,
-            } if not _is_max6_grm_backend(args.search_backend) else {}),
-            "geno": float(args.geno),
-            "het": float(args.het),
-            "logic_memory_mb": float(args.logic_memory_mb),
-            "logic_bits_backend": str(result.get("logic_bits_backend", "resident")),
-            "logic_bits_bytes": int(result.get("logic_bits_bytes", 0)),
-            "ld_clump_r2": float(result.get("ld_clump_r2", 0.8)),
-            "ld_clump_rows_compressed": int(result.get("ld_clump_rows_compressed", 0)),
-            "ld_clump_units": int(result.get("ld_clump_units", 0)),
-            "pure_line_missing_rule": "na_only",
-            "pure_line_het_rule": "drop_if_het_rate_gt_threshold",
-            "simbench_path": args.simbench,
-            "simbench_rows": int(result.get("n_simbench", 0)),
-            "diagnostics_enabled": bool(args.diagnostics),
-            "seed": trait_seed,
-            "n_samples": len(common_ids),
-            "full_n": int(result.get("full_n", result.get("n_samples", 0))),
-            "n_rules": int(n_rules),
-            "units_total": int(result.get("units_total", 0)),
-            "units_scanned": int(result.get("units_scanned", 0)),
-            "full_pve": float(result.get("full_pve", float("nan"))),
-            "full_sigma_g2": float(result.get("full_sigma_g2", float("nan"))),
-            "full_sigma_e2": float(result.get("full_sigma_e2", float("nan"))),
-            "memory_debug": trait_memory_debug,
-            "outputs": {
-                "rules_tsv": result.get("rules_tsv"),
-                "max6_pairs_tsv": result.get("max6_pairs_tsv"),
-                "max6_pairs_provenance_tsv": result.get("max6_pairs_provenance_tsv"),
-                "max6_threshold_tsv": result.get("max6_threshold_tsv"),
-                "diagnostics_tsv": result.get("diagnostics_tsv"),
-                "frontier_diagnostics_tsv": result.get("frontier_diagnostics_tsv"),
-                "pseudo_fvlmm_raw_tsv": None,
-                "pseudo_fvlmm_tsv": (
-                    None
-                    if pseudo_gwas_payload is None
-                    else pseudo_gwas_payload.get("tsv_path")
-                ),
-                "pseudo_fvlmm_skipped_tsv": (
-                    None
-                    if pseudo_gwas_payload is None
-                    else pseudo_gwas_payload.get("skipped_tsv_path")
-                ),
-                "pseudo_fvlmm_figure": (
-                    None
-                    if pseudo_gwas_payload is None
-                    else pseudo_gwas_payload.get("figure_path")
-                ),
-                "pseudo_fvlmm2_raw_tsv": None,
-                "pseudo_fvlmm2_tsv": None,
-                "pseudo_fvlmm2_skipped_tsv": None,
-                "pseudo_fvlmm2_figure": None,
-                "pseudo_fastlmm_tsv": None,
-                "pseudo_fastlmm_figure": None,
-            },
-            "prior": prior_payload,
-            "posterior": posterior_payload,
-            "pseudo_fvlmm": pseudo_gwas_payload,
-            "pseudo_fvlmm2": None,
-            "pseudo_fastlmm": None,
-        }
-        trait_manifest.update(_copy_prefixed_result_fields(result, ("timing_", "ld_")))
-        garfield_manifest_traits.append(trait_manifest)
-        if args.simbench:
-            _emit_plain_info_line(
-                logger,
-                f"GARFIELD simbench rows appended for '{trait_name}': "
-                f"{int(result.get('n_simbench', 0))}",
-                use_spinner=use_spinner,
-            )
-        rank_scores = [
-            float(x)
-            for x in (
-                result.get("scores")
-                or result.get("test_scores")
-                or result.get("train_scores")
-                or []
-            )
-        ]
-        best_score = rank_scores[0] if len(rank_scores) > 0 else float("nan")
-        summary_rows.append(
-            {
-                "trait": trait_name,
-                "n_samples": len(common_ids),
-                "best_score": best_score,
-                "route": "rust-bed",
-            }
-        )
-        trait_saved_paths: list[object] = [
-            result.get("rules_tsv"),
-            result.get("max6_pairs_tsv"),
-            result.get("max6_pairs_provenance_tsv"),
-            result.get("max6_screen_maxima_tsv"),
-            result.get("max6_screen_validation_maxima_tsv"),
-            result.get("max6_screen_sampled_maxima_tsv"),
-            result.get("max6_screen_sample_manifest_json"),
-            result.get("max6_screen_sample_strata_tsv"),
-            result.get("max6_screen_full_maximizer_geometry_tsv"),
-            result.get("max6_screen_tail_top_pairs_tsv"),
-            result.get("max6_screen_tail_sampled_ranks_tsv"),
-            result.get("max6_screen_tail_summary_json"),
-            result.get("max6_screen_tail_support_aware_maxima_tsv"),
-            result.get("max6_screen_tail_support_aware_strata_tsv"),
-            result.get("max6_screen_tail_support_aware_summary_json"),
-            result.get("max6_threshold_tsv"),
-            result.get("diagnostics_tsv"),
-            result.get("frontier_diagnostics_tsv"),
-        ]
-        if pseudo_gwas_payload is not None:
-            trait_saved_paths.extend(pseudo_gwas_payload.get("tsv_paths") or [])
-            trait_saved_paths.extend(pseudo_gwas_payload.get("figure_paths") or [])
-        _emit_garfield_saved_paths(
-            logger,
-            trait_saved_paths,
-            use_spinner=use_spinner,
-        )
-        saved += 1
-
-    if saved == 0:
-        raise ValueError("No GARFIELD outputs were generated for the selected phenotype columns.")
-
-    if args.verbose:
-        aggregate_json_path = f"{outprefix}.garfield.json"
-        with open(aggregate_json_path, "w", encoding="utf-8") as fw:
-            json.dump(
-                {
-                    "format": "janusx.garfield.summary.v1",
-                    "log_file": log_path,
-                    "output_prefix": outprefix,
-                    "genotype_input": gfile,
-                    "input_kind": _infer_plink_input_kind(gfile),
-                    "execution_route": "direct Rust packed PLINK pipeline",
-                    "encoding": "bin",
-                    "phenotype_file": args.pheno,
-                    "gene_files": list(args.genefiles),
-                    "gff3": gff3_effective,
-                    "grm_path": args.grm,
-                    "grm_id_path": resolved_grm_id,
-                    "scan_mode": args.scan_mode,
-                    "rank_score_runtime": rank_score_runtime,
-                    "rank_schedule_runtime": rank_schedule_runtime,
-                    "rank_schedule_source": rank_schedule_source,
-                    "search_backend": str(args.search_backend),
-                    "grm_int_mode_source": str(args.grm_int_mode_source),
-                    **(
-                        {
-                            "grm_int_only": True,
-                            "grm_int_test": grm_int_test_metadata,
-                            "grm_int_pvalue_calibration": "nominal_chi2_1_after_Max6_selection_unadjusted",
-                            "grm_int_screen_source": "Max6 proposal score; exact requested Top-K per scan unit",
-                            "grm_int_best_channel_source": "winning gate from the Max6 screen",
-                            "grm_int_output_order": f"conditional {grm_int_label} chi-square(1) within selected Top-K",
-                            "grm_int_screen_threshold_applied": False,
-                        }
-                        if args.grm_int
-                        else {}
-                    ),
-                    "max6_pairs_tsv": [
-                        item.get("max6_pairs_tsv")
-                        for item in garfield_manifest_traits
-                        if isinstance(item, dict) and item.get("max6_pairs_tsv")
-                    ],
-                    "max6_pairs_provenance_tsv": [
-                        item.get("max6_pairs_provenance_tsv")
-                        for item in garfield_manifest_traits
-                        if isinstance(item, dict) and item.get("max6_pairs_provenance_tsv")
-                    ],
-                    "max6_ld_tags_tsv": [
-                        item.get("max6_ld_tags_tsv")
-                        for item in garfield_manifest_traits
-                        if isinstance(item, dict) and item.get("max6_ld_tags_tsv")
-                    ],
-                    "max6_threshold_tsv": [
-                        item.get("max6_threshold_tsv")
-                        for item in garfield_manifest_traits
-                        if isinstance(item, dict) and item.get("max6_threshold_tsv")
-                    ],
-                    "max6_screen_maxima_tsv": [
-                        item.get("max6_screen_maxima_tsv")
-                        for item in garfield_manifest_traits
-                        if isinstance(item, dict) and item.get("max6_screen_maxima_tsv")
-                    ],
-                    "max6_screen_validation_maxima_tsv": [
-                        item.get("max6_screen_validation_maxima_tsv")
-                        for item in garfield_manifest_traits
-                        if isinstance(item, dict) and item.get("max6_screen_validation_maxima_tsv")
-                    ],
-                    "max6_screen_validation_fwer": [
-                        item.get("max6_screen_validation_fwer")
-                        for item in garfield_manifest_traits
-                        if isinstance(item, dict)
-                        and item.get("max6_screen_validation_fwer") is not None
-                    ],
-                    "max6_screen_validation": [
-                        {
-                            "trait": item.get("trait"),
-                            "scope": item.get("operational_fwer_scope"),
-                            "method": item.get("max6_screen_validation_method"),
-                            "threshold": item.get("max6_screen_threshold"),
-                            "threshold_method": item.get("max6_screen_threshold_method"),
-                            "pair_universe_size": item.get("max6_screen_pair_universe_size"),
-                            "window_pair_occurrences": item.get(
-                                "max6_screen_window_pair_occurrences"
-                            ),
-                            "calibration_repeats": item.get("max6_screen_null_repeats"),
-                            "validation_repeats": item.get("max6_screen_validation_repeats"),
-                            "validation_rejections": item.get("max6_screen_validation_rejections"),
-                            "validation_fwer": item.get("max6_screen_validation_fwer"),
-                            "validation_ci95": [
-                                item.get("max6_screen_validation_ci_lower"),
-                                item.get("max6_screen_validation_ci_upper"),
-                            ],
-                            "final_subset_audit": {
-                                "passed": item.get("max6_final_screen_subset_audit_passed"),
-                                "pairs_checked": item.get(
-                                    "max6_final_screen_subset_audit_pairs_checked", 0
+                if _is_max6_grm_backend(args.search_backend):
+                    screen_method = result.get("max6_screen_threshold_method")
+                    if _is_ld_tag_max6_backend(args.search_backend) and (
+                        args.grm_int or not screen_method
+                    ):
+                        if args.grm_int:
+                            _emit_garfield_file_only_line(
+                                logger,
+                                (
+                                    f"Max6 -> {grm_int_label}: topk={int(args.top_rules_runtime)} per scan unit; "
+                                    "interaction-only one-df FWL score; output ranked by grm_int_chisq; "
+                                    "pwald=chi2_1; Bonferroni threshold is a reference only"
                                 ),
-                                "violations": item.get(
-                                    "max6_final_screen_subset_audit_violations", 0
+                            )
+                            if grm_int_pwald_reference is not None:
+                                _emit_garfield_file_only_line(
+                                    logger,
+                                    (
+                                        f"{grm_int_label} pwald Bonferroni reference line: "
+                                        f"N_unique={format_max6_count(grm_int_pwald_reference['n_unique_pairs'])}, "
+                                        f"alpha={grm_int_pwald_reference['alpha']:.3g}, "
+                                        f"p_cut={grm_int_pwald_reference['p_cut']:.6g}, "
+                                        f"-log10(p_cut)={grm_int_pwald_reference['minus_log10_p_cut']:.3f}; "
+                                        "one chi-square(1) test per unique pair; not applied to output"
+                                    ),
+                                )
+                        else:
+                            _emit_garfield_file_only_line(
+                                logger,
+                                (
+                                    "GRM-Max6 pwald Bonferroni reference line: "
+                                    f"N_unique={format_max6_count(result.get('max6_pair_universe_size', 0))}, "
+                                    f"m={int(result.get('max6_bonferroni_channel_count', 0))}, "
+                                    f"alpha={result.get('max6_bonferroni_alpha')}, "
+                                    f"p_cut={result.get('max6_bonferroni_p_cut')}; "
+                                    "pair column=pwald; "
+                                    "screen=deterministic Top-5000; null calibration=inactive"
                                 ),
-                            },
-                        }
-                        for item in garfield_manifest_traits
-                        if isinstance(item, dict)
-                        and item.get("max6_screen_validation_repeats", 0) > 0
-                    ],
-                    "max6_final_screen_subset_audit": [
-                        {
-                            "passed": item.get("max6_final_screen_subset_audit_passed"),
-                            "pairs_checked": item.get(
-                                "max6_final_screen_subset_audit_pairs_checked", 0
+                            )
+                    elif screen_method:
+                        _emit_garfield_file_only_line(
+                            logger,
+                            (
+                                "Max6 screen operational threshold: "
+                                f"quantile={_format_max6_score_value(args.rule_null_quantile_runtime)}, "
+                                f"empirical_q={_format_max6_score_value(result.get('max6_screen_threshold'))}, "
+                                f"gumbel_diagnostic_q={_format_max6_score_value(result.get('max6_gumbel_score_threshold'))}, "
+                                f"null_repeats={int(result.get('max6_screen_null_repeats', 0))}, "
+                                f"pair_universe_unique={format_max6_count(result.get('max6_screen_pair_universe_size', 0))}, "
+                                f"window_pair_occurrences={int(result.get('max6_screen_window_pair_occurrences', 0))}, "
+                                f"calibration={float(result.get('timing_max6_screen_calibration_wall_s', 0.0)):.3f}s "
+                                f"({float(result.get('timing_max6_screen_calibration_wall_s', 0.0)) / max(1, int(result.get('max6_screen_null_repeats', 0))):.6f}s/null), "
+                                f"validation={float(result.get('timing_max6_screen_validation_wall_s', 0.0)):.3f}s "
+                                f"({float(result.get('timing_max6_screen_validation_wall_s', 0.0)) / max(1, int(result.get('max6_screen_validation_repeats', 0))):.6f}s/null), "
+                                f"screen_candidates={int(result.get('max6_screen_candidate_count', 0))}; "
+                                f"validation={int(result.get('max6_screen_validation_rejections', 0))}/"
+                                f"{int(result.get('max6_screen_validation_repeats', 0))} null maxima, "
+                                f"FWER={_format_max6_score_value(result.get('max6_screen_validation_fwer'))}, "
+                                f"95% exact CI=[{_format_max6_score_value(result.get('max6_screen_validation_ci_lower'))}, "
+                                f"{_format_max6_score_value(result.get('max6_screen_validation_ci_upper'))}]; "
+                                f"D_final subset audit={'PASS' if result.get('max6_final_screen_subset_audit_passed') else 'NOT PASS'}, "
+                                f"checked={int(result.get('max6_final_screen_subset_audit_pairs_checked', 0))}, "
+                                f"violations={int(result.get('max6_final_screen_subset_audit_violations', 0))}; "
+                                "scope=weak_global_null; final_output=subset_of_screen_pass; "
+                                f"calibration_maxima={result.get('max6_screen_maxima_tsv') or 'not saved (enable --diagnostics)'}, "
+                                f"validation_maxima={result.get('max6_screen_validation_maxima_tsv') or 'not saved (enable --diagnostics)'}"
                             ),
-                            "violations": item.get(
-                                "max6_final_screen_subset_audit_violations", 0
-                            ),
-                        }
-                        for item in garfield_manifest_traits
-                        if isinstance(item, dict)
-                        and item.get("max6_final_screen_subset_audit_passed") is not None
-                    ],
-                    "max6_pair_pve_definition": (
-                        "scaled_winner_score / scaled_y_quadratic; GRM-metric partial-R2"
-                        if any(
-                            isinstance(item, dict) and item.get("max6_pair_pve_total_quadratic") is not None
-                            for item in garfield_manifest_traits
                         )
-                        else None
-                    ),
-                    "max6_pair_pve_total_quadratic": [
-                        item.get("max6_pair_pve_total_quadratic")
-                        for item in garfield_manifest_traits
-                        if isinstance(item, dict) and item.get("max6_pair_pve_total_quadratic") is not None
-                    ],
-                    "max6_bonferroni_thresholds": (
-                        []
-                        if args.grm_int
-                        else [
-                            {
-                                "trait": item.get("trait"),
-                                "N_unique": item.get("max6_pair_universe_size"),
-                                "alpha": item.get("max6_bonferroni_alpha"),
-                                "m": item.get("max6_bonferroni_channel_count"),
-                                "p_cut": item.get("max6_bonferroni_p_cut"),
-                            }
-                            for item in garfield_manifest_traits
-                            if isinstance(item, dict)
-                            and item.get("max6_bonferroni_p_cut") is not None
+                    if result.get("max6_screen_exceedance_audit_manifest_json"):
+                        _emit_garfield_file_only_line(
+                            logger,
+                            (
+                                "Max6 weighted exceedance audit completed using paired full-MaxT calibration nulls; "
+                                f"wall={float(result.get('timing_max6_screen_exceedance_audit_wall_s', 0.0)):.3f}s, "
+                                f"manifest={result.get('max6_screen_exceedance_audit_manifest_json')}"
+                            ),
+                        )
+                    if result.get("max6_screen_pot_audit_manifest_json"):
+                        _emit_garfield_file_only_line(
+                            logger,
+                            (
+                                "Max6 marginal POT sample audit completed using calibration nulls; "
+                                f"wall={float(result.get('timing_max6_screen_pot_audit_wall_s', 0.0)):.3f}s, "
+                                f"manifest={result.get('max6_screen_pot_audit_manifest_json')}"
+                            ),
+                        )
+                    if not _is_ld_tag_max6_backend(args.search_backend):
+                        _emit_garfield_file_only_line(
+                            logger,
+                            (
+                                "Max6 -> GRM-Max6 legacy threshold: "
+                                f"quantile={_format_max6_score_value(args.rule_null_quantile_runtime)}, "
+                                f"empirical_q={_format_max6_score_value(result.get('max6_score_threshold'))}, "
+                                f"gumbel_moment_q={_format_max6_score_value(result.get('max6_gumbel_score_threshold'))}, "
+                                f"n_permutations={int(result.get('permutation_null_repeats', 0))}, "
+                                f"pairs_per_permutation={int(result.get('max6_permutation_pairs_per_repeat', 0))}, "
+                                f"pair_pool={int(result.get('max6_permutation_pair_pool_size', 0))}, "
+                                f"n_max_scores={int(result.get('max6_permutation_score_count', 0))}; "
+                                "legacy threshold=empirical order statistic; "
+                                f"maxima={result.get('max6_permutation_maxima_tsv') or 'not saved (enable --diagnostics)'}"
+                            ),
+                        )
+                    if _is_ld_tag_max6_backend(args.search_backend):
+                        _emit_garfield_file_only_line(
+                            logger,
+                            (
+                                "Max6 pair universe: genotype-tag exhaustive; "
+                                f"compression={result.get('max6_ld_tag_mode')}; "
+                                f"r2_threshold={result.get('max6_ld_tag_r2')}, "
+                                f"tag_map={result.get('max6_ld_tags_tsv') or 'not written'}"
+                            ),
+                        )
+                    if _is_max6_grm_backend(args.search_backend) and int(
+                        result.get("max6_observed_units_timed", 0)
+                    ):
+                        observed_rerank_stages = [
+                            (
+                                "endpoint_prepare",
+                                float(result.get("timing_max6_observed_rerank_endpoint_prepare_task_sum_s", 0.0)),
+                            ),
+                            (
+                                "PCX",
+                                float(result.get("timing_max6_observed_rerank_pcx_task_sum_s", 0.0)),
+                            ),
+                            (
+                                "candidate_geometry",
+                                float(result.get("timing_max6_observed_rerank_geometry_task_sum_s", 0.0)),
+                            ),
+                            (
+                                "mincell_q",
+                                float(result.get("timing_max6_observed_rerank_q_task_sum_s", 0.0)),
+                            ),
+                            (
+                                "score_assembly",
+                                float(result.get("timing_max6_observed_rerank_score_task_sum_s", 0.0)),
+                            ),
+                            (
+                                "Top-K",
+                                float(result.get("timing_max6_observed_rerank_topk_task_sum_s", 0.0)),
+                            ),
+                            (
+                                "other",
+                                float(result.get("timing_max6_observed_rerank_other_task_sum_s", 0.0)),
+                            ),
                         ]
-                    ),
-                    "pwald_bonferroni_thresholds": [
-                        {
-                            "trait": item.get("trait"),
-                            "N_unique_pairs": item["pwald_bonferroni_reference"][
-                                "n_unique_pairs"
-                            ],
-                            "alpha": item["pwald_bonferroni_reference"]["alpha"],
-                            "p_cut": item["pwald_bonferroni_reference"]["p_cut"],
-                            "minus_log10_p_cut": item["pwald_bonferroni_reference"][
-                                "minus_log10_p_cut"
-                            ],
-                            "method": item.get("pwald_bonferroni_reference_method"),
-                            "applied": item.get("pwald_bonferroni_reference_applied"),
-                        }
-                        for item in garfield_manifest_traits
-                        if isinstance(item, dict)
-                        and isinstance(item.get("pwald_bonferroni_reference"), dict)
-                    ],
-                    "xor_search_requested": bool(args.xor_search_requested),
-                    "xor_search_enabled": bool(args.xor_search),
-                    "evaluation_mode": "full_exploratory",
+                        dominant_stage, dominant_seconds = max(
+                            observed_rerank_stages, key=lambda item: item[1]
+                        )
+                        rerank_task_sum = sum(value for _, value in observed_rerank_stages)
+                        dominant_share = (
+                            100.0 * dominant_seconds / rerank_task_sum
+                            if rerank_task_sum > 0.0
+                            else 0.0
+                        )
+                        if args.grm_int:
+                            observed_score_summary = (
+                                f"{grm_int_label}_score_task_sum="
+                                f"{float(result.get('timing_max6_observed_grm_int_task_sum_s', 0.0)):.3f}s, "
+                                f"batches={int(result.get('max6_observed_grm_int_batches', 0))}, "
+                                "invalid_singular="
+                                f"{int(result.get('max6_observed_grm_int_singular_endpoint_design_pairs', 0))}, "
+                                "invalid_no_interaction_info="
+                                f"{int(result.get('max6_observed_grm_int_negligible_interaction_information_pairs', 0))}, "
+                                "invalid_nonfinite="
+                                f"{int(result.get('max6_observed_grm_int_nonfinite_pairs', 0))}"
+                            )
+                            scored_candidate_count = int(
+                                result.get("max6_observed_grm_int_pair_occurrences", 0)
+                            )
+                            scored_candidate_label = f"{grm_int_label}_scored_occurrences"
+                        else:
+                            observed_score_summary = (
+                                f"exact_rerank_task_sum={float(result.get('timing_max6_observed_rerank_kernel_task_sum_s', 0.0)):.3f}s "
+                                f"[endpoint={observed_rerank_stages[0][1]:.3f}s, "
+                                f"PCX={observed_rerank_stages[1][1]:.3f}s, "
+                                f"geometry={observed_rerank_stages[2][1]:.3f}s, "
+                                f"q={observed_rerank_stages[3][1]:.3f}s "
+                                f"(P_C validation={float(result.get('timing_max6_observed_rerank_q_validation_task_sum_s', 0.0)):.3f}s, "
+                                f"quadratic={float(result.get('timing_max6_observed_rerank_q_quadratic_task_sum_s', 0.0)):.3f}s), "
+                                f"geometry_detail(marker_moments={float(result.get('timing_max6_observed_rerank_geometry_marker_moments_task_sum_s', 0.0)):.3f}s, "
+                                f"pairwise={float(result.get('timing_max6_observed_rerank_geometry_pairwise_task_sum_s', 0.0)):.3f}s, "
+                                f"lookup={float(result.get('timing_max6_observed_rerank_geometry_lookup_task_sum_s', 0.0)):.3f}s, "
+                                f"interaction_py={float(result.get('timing_max6_observed_rerank_geometry_interaction_py_task_sum_s', 0.0)):.3f}s, "
+                                f"fused_AU_Py={float(result.get('timing_max6_observed_au_fused_py_task_sum_s', 0.0)):.3f}s (included in pairwise if selected), "
+                                f"unclassified={float(result.get('timing_max6_observed_rerank_geometry_unclassified_task_sum_s', 0.0)):.3f}s), "
+                                f"score={observed_rerank_stages[4][1]:.3f}s, "
+                                f"Top-K={observed_rerank_stages[5][1]:.3f}s, "
+                                f"other={observed_rerank_stages[6][1]:.3f}s]; "
+                                f"largest={dominant_stage} ({dominant_share:.1f}% of measured rerank stages)"
+                            )
+                            scored_candidate_count = int(
+                                result.get("max6_observed_exact_candidate_pairs", 0)
+                            )
+                            scored_candidate_label = "exact_scored_occurrences"
+                        _emit_garfield_file_only_line(
+                            logger,
+                            (
+                                f"Observed Max6 -> {grm_int_label if args.grm_int else ('LM-Max6' if args.residual_method == 'lm' else 'GRM-Max6')} timing (summed window-task elapsed time; "
+                                "parallel stages overlap): "
+                                f"scan_wall={float(result.get('timing_scan_wall_s', 0.0)):.3f}s, "
+                                f"windows={int(result.get('max6_observed_units_timed', 0))}, "
+                                f"screen_candidates={int(result.get('max6_observed_screen_candidate_pairs', 0))}, "
+                                f"screen_batches={int(result.get('max6_observed_screen_batch_count', 0))}, "
+                                f"batch_unique_pairs={int(result.get('max6_observed_screen_batch_unique_scored_pairs', 0))}, "
+                                f"batch_score_offers={int(result.get('max6_observed_screen_batch_score_offers', 0))}, "
+                                f"batch_direct_fallbacks={int(result.get('max6_observed_screen_batch_direct_fallbacks', 0))}; "
+                                f"{scored_candidate_label}={scored_candidate_count}; "
+                                f"screen_input={float(result.get('timing_max6_observed_screen_input_prepare_task_sum_s', 0.0)):.3f}s, "
+                                f"Max6_screen={float(result.get('timing_max6_observed_screen_kernel_task_sum_s', 0.0)):.3f}s, "
+                                f"candidate_setup={float(result.get('timing_max6_observed_candidate_prepare_task_sum_s', 0.0)):.3f}s, "
+                                f"{observed_score_summary}; "
+                                f"output_finalize={float(result.get('timing_max6_observed_output_finalize_task_sum_s', 0.0)):.3f}s"
+                            ),
+                        )
+                        batch_count = int(result.get("max6_observed_screen_batch_count", 0))
+                        if batch_count and "timing_max6_batch_pair_scan_merge_wall_s" in result:
+                            wall_stages = {
+                                name: float(result.get(f"timing_max6_batch_{name}_wall_s", 0.0))
+                                for name in (
+                                    "batch_prepare", "membership_prepare", "pair_scan_merge",
+                                    "finalists", "grm_int", "result_drain",
+                                )
+                            }
+                            accounted_wall = sum(wall_stages.values())
+                            scan_wall = float(result.get("timing_scan_wall_s", 0.0))
+                            _emit_garfield_file_only_line(
+                                logger,
+                                "Max6 batch phase timing (disjoint wall spans): "
+                                + ", ".join(f"{name}={seconds:.3f}s" for name, seconds in wall_stages.items())
+                                + f"; accounted={accounted_wall:.3f}s, scan_wall={scan_wall:.3f}s, "
+                                + f"unaccounted={scan_wall - accounted_wall:.3f}s; "
+                                + "heap_merge_task_sum="
+                                + f"{float(result.get('timing_max6_batch_heap_merge_task_sum_s', 0.0)):.3f}s "
+                                + "(overlaps pair_scan_merge; not additive); "
+                                + f"parallel_batches={int(result.get('max6_batch_parallel_count', 0))}, "
+                                + f"serial_batches={int(result.get('max6_batch_serial_count', 0))}, "
+                                + f"shared_path_source_rows_sum={int(result.get('max6_batch_source_rows_sum', 0))}, "
+                                + f"source_rows_max={int(result.get('max6_batch_source_rows_max', 0))}, "
+                                + f"memberships_sum={int(result.get('max6_batch_memberships_sum', 0))}; "
+                                + "direct fallback timing includes its per-unit prepare/finalize work; "
+                                + "grm_int wall includes unit setup/finalization; "
+                                + "result_drain includes four-cell recount, TSV writes and progress callbacks",
+                            )
+                        stream_chunks_read = int(result.get("max6_stream_chunks_read", 0))
+                        if stream_chunks_read > 0:
+                            _emit_garfield_file_only_line(
+                                logger,
+                                "Max6 stream upstream timing: "
+                                + f"metadata_io={float(result.get('timing_max6_stream_metadata_io_wall_s', 0.0)):.3f}s, "
+                                + f"genotype_io={float(result.get('timing_max6_stream_genotype_io_wall_s', 0.0)):.3f}s "
+                                + "(stage 1/2 threads overlap stage 3); "
+                                + f"qc_pack={float(result.get('timing_max6_stream_qc_pack_wall_s', 0.0)):.3f}s, "
+                                + f"window_emit={float(result.get('timing_max6_stream_window_emit_wall_s', 0.0)):.3f}s, "
+                                + f"ld_select={float(result.get('timing_max6_stream_ld_select_wall_s', 0.0)):.3f}s "
+                                + "(stage 3 before batch scan); "
+                                + f"chunks={stream_chunks_read}",
+                            )
+                        batch_profiles = result.get("max6_batch_scan_profiles") or []
+                        if batch_profiles:
+                            def _batch_quantile(values, probability):
+                                ordered = sorted(float(value) for value in values)
+                                if not ordered:
+                                    return float("nan")
+                                index = max(
+                                    0,
+                                    min(len(ordered) - 1, int(np.ceil(probability * len(ordered))) - 1),
+                                )
+                                return ordered[index]
+
+                            tail_values = [row[11] for row in batch_profiles]
+                            skew_values = [row[10] for row in batch_profiles]
+                            fold_max_values = [row[3] for row in batch_profiles]
+                            merge_path_values = [row[15] for row in batch_profiles]
+                            scan_reduce_path_values = [row[16] for row in batch_profiles]
+                            anchor_imbalance = [row[5] / row[4] for row in batch_profiles if row[4] > 0]
+                            worker_imbalance = [row[9] / row[7] for row in batch_profiles if row[7] > 0]
+                            topk_merge_task_sum = sum(row[12] for row in batch_profiles)
+                            topk_merge_wall_max = max(row[13] for row in batch_profiles)
+                            topk_merge_count = sum(int(row[14]) for row in batch_profiles)
+                            _emit_garfield_file_only_line(
+                                logger,
+                                "Max6 batch worker/Top-K diagnostics (per-batch p50/p95/max): "
+                                + f"post_last_fold_tail={_batch_quantile(tail_values, .50):.4f}/"
+                                + f"{_batch_quantile(tail_values, .95):.4f}/{max(tail_values):.4f}s, "
+                                + f"worker_finish_skew={_batch_quantile(skew_values, .50):.4f}/"
+                                + f"{_batch_quantile(skew_values, .95):.4f}/{max(skew_values):.4f}s, "
+                                + f"fold_task_max={_batch_quantile(fold_max_values, .50):.4f}/"
+                                + f"{_batch_quantile(fold_max_values, .95):.4f}/{max(fold_max_values):.4f}s, "
+                                + f"fold_anchor_max/min_ratio={_batch_quantile(anchor_imbalance, .50):.2f}/"
+                                + f"{_batch_quantile(anchor_imbalance, .95):.2f}/{max(anchor_imbalance, default=float('nan')):.2f}, "
+                                + f"worker_task_wall_max/min_ratio={_batch_quantile(worker_imbalance, .50):.2f}/"
+                                + f"{_batch_quantile(worker_imbalance, .95):.2f}/{max(worker_imbalance, default=float('nan')):.2f}, "
+                                + f"TopK_merge_critical_path={_batch_quantile(merge_path_values, .50):.4f}/"
+                                + f"{_batch_quantile(merge_path_values, .95):.4f}/{max(merge_path_values):.4f}s, "
+                                + f"scan_plus_merge_critical_path={_batch_quantile(scan_reduce_path_values, .50):.4f}/"
+                                + f"{_batch_quantile(scan_reduce_path_values, .95):.4f}/{max(scan_reduce_path_values):.4f}s; "
+                                + f"TopK_merge_task_sum={topk_merge_task_sum:.3f}s, "
+                                + f"max_merge_call={topk_merge_wall_max:.6f}s, calls={topk_merge_count}; "
+                                + "fold and Top-K task sums overlap wall time",
+                            )
+                            fold_worker_values = [int(row[6]) for row in batch_profiles]
+                            fold_task_count_values = [int(row[1]) for row in batch_profiles]
+                            fold_task_wall_sum = sum(float(row[2]) for row in batch_profiles)
+                            pair_scan_wall_sum = sum(float(row[0]) for row in batch_profiles)
+                            full_worker_batches = sum(
+                                workers >= int(args.thread) for workers in fold_worker_values
+                            )
+                            fold_worker_equiv = (
+                                fold_task_wall_sum / pair_scan_wall_sum
+                                if pair_scan_wall_sum > 0.0
+                                else 0.0
+                            )
+                            _emit_garfield_file_only_line(
+                                logger,
+                                "Max6 fold-worker occupancy: "
+                                + f"requested={int(args.thread)}, "
+                                + "active_workers p50/p95/max="
+                                + f"{_batch_quantile(fold_worker_values, .50):.1f}/"
+                                + f"{_batch_quantile(fold_worker_values, .95):.1f}/"
+                                + f"{max(fold_worker_values, default=0)}, "
+                                + f"full_worker_batches={full_worker_batches}/{len(fold_worker_values)}, "
+                                + "fold_tasks p50/p95/max="
+                                + f"{_batch_quantile(fold_task_count_values, .50):.1f}/"
+                                + f"{_batch_quantile(fold_task_count_values, .95):.1f}/"
+                                + f"{max(fold_task_count_values, default=0)}, "
+                                + f"fold_task_sum={fold_task_wall_sum:.3f}s, "
+                                + f"pair_scan_wall={pair_scan_wall_sum:.3f}s, "
+                                + f"fold_worker_equiv={fold_worker_equiv:.2f}",
+                            )
+                        pair_scan_profiles = result.get("max6_pair_scan_subphase_profiles") or []
+                        if pair_scan_profiles:
+                            pair_profile_totals = [
+                                sum(float(row[index]) for row in pair_scan_profiles)
+                                for index in range(8)
+                            ]
+                            sampled_anchors = int(pair_profile_totals[0])
+                            if sampled_anchors:
+                                sampled_phase_seconds = pair_profile_totals[4:8]
+                                sampled_phase_total = sum(sampled_phase_seconds)
+                                _emit_garfield_file_only_line(
+                                    logger,
+                                    "Max6 pair-scan sampled subphases (sampled worker-time sums, not wall time): "
+                                    + f"anchors={sampled_anchors}, pairs={int(pair_profile_totals[1])}, "
+                                    + f"scored_pairs={int(pair_profile_totals[2])}, "
+                                    + f"offers={int(pair_profile_totals[3])}; "
+                                    + f"cursor_merge={sampled_phase_seconds[0]:.3f}s, "
+                                    + f"min_cell_gate={sampled_phase_seconds[1]:.3f}s, "
+                                    + f"sufficient_stats_and_proposal={sampled_phase_seconds[2]:.3f}s, "
+                                    + f"topk_offers={sampled_phase_seconds[3]:.3f}s, "
+                                    + f"sampled_total={sampled_phase_total:.3f}s",
+                                )
+                        reuse_diagnostic = result.get("max6_candidate_reuse_diagnostic")
+                        if isinstance(reuse_diagnostic, dict) and reuse_diagnostic.get("enabled"):
+                            screen_profile = reuse_diagnostic.get("screen_microprofile") or {}
+                            _emit_garfield_file_only_line(
+                                logger,
+                                (
+                                    "Max6 candidate-reuse diagnostic: "
+                                    f"screen_pairs={int(reuse_diagnostic.get('screen_pairs_evaluated', 0))}, "
+                                    f"screen={float(reuse_diagnostic.get('screen_kernel_task_seconds', 0.0)):.3f}s "
+                                    f"({float(reuse_diagnostic.get('screen_kernel_nanoseconds_per_evaluated_pair', 0.0)):.1f} ns/evaluated pair); "
+                                    f"scored_occurrences={int(reuse_diagnostic.get('scored_candidate_pair_occurrences', 0))}, "
+                                    f"global_unique_pairs={int(reuse_diagnostic.get('global_unique_scored_pairs', 0))}, "
+                                    f"cross_window_duplicate_fraction={float(reuse_diagnostic.get('duplicate_fraction_of_scored_occurrences', 0.0)):.3%}, "
+                                    f"pair_multiplicity p50/p90/p99/max="
+                                    f"{int(reuse_diagnostic.get('pair_multiplicity_p50', 0))}/"
+                                    f"{int(reuse_diagnostic.get('pair_multiplicity_p90', 0))}/"
+                                    f"{int(reuse_diagnostic.get('pair_multiplicity_p99', 0))}/"
+                                    f"{int(reuse_diagnostic.get('pair_multiplicity_max', 0))}; "
+                                    f"endpoint reuse={float(reuse_diagnostic.get('endpoint_reuse_factor', 0.0)):.3f}x, "
+                                    f"pair-key buffer={int(reuse_diagnostic.get('candidate_pair_key_buffer_bytes', 0)) / (1024 * 1024):.1f} MiB, "
+                                    f"dedup={float(reuse_diagnostic.get('candidate_key_sort_and_summary_wall_seconds', 0.0)):.3f}s; "
+                                    f"screen profile={int(screen_profile.get('profiled_windows', 0))} windows/"
+                                    f"{int(screen_profile.get('sampled_pairs', 0))} sampled pairs, "
+                                    f"bitset={float((screen_profile.get('stage_seconds') or {}).get('bitset_intersection_popcount_seconds', 0.0)):.3f}s, "
+                                    f"weighted-y={float((screen_profile.get('stage_seconds') or {}).get('weighted_y_lookup_seconds', 0.0)):.3f}s, "
+                                    f"score={float((screen_profile.get('stage_seconds') or {}).get('score_assembly_seconds', 0.0)):.3f}s, "
+                                    f"heap={float((screen_profile.get('stage_seconds') or {}).get('heap_topk_seconds', 0.0)):.3f}s"
+                                ),
+                            )
+                        au_kernel = os.environ.get(
+                            "JX_GARFIELD_EXPERIMENTAL_CANDIDATE_AU_KERNEL", "reference"
+                        )
+                        if au_kernel != "reference":
+                            _emit_garfield_file_only_line(
+                                logger,
+                                (
+                                    f"Experimental candidate A/U kernel={au_kernel}; "
+                                    f"allocation={float(result.get('timing_max6_observed_au_allocation_task_sum_s', 0.0)):.3f}s, "
+                                    f"X_times_Z={float(result.get('timing_max6_observed_au_materialization_task_sum_s', 0.0)):.3f}s, "
+                                    f"A/H_GEMM={float(result.get('timing_max6_observed_au_gemm_task_sum_s', 0.0)):.3f}s, "
+                                    f"candidate_lookup={float(result.get('timing_max6_observed_au_candidate_lookup_task_sum_s', 0.0)):.3f}s, "
+                                    f"copy={float(result.get('timing_max6_observed_au_copy_task_sum_s', 0.0)):.3f}s, "
+                                    f"validation={float(result.get('timing_max6_observed_au_validation_task_sum_s', 0.0)):.3f}s, "
+                                    f"max_extra_workspace={int(result.get('timing_max6_observed_au_max_workspace_bytes', 0))} bytes"
+                                ),
+                            )
+                    if not screen_method and not _is_ld_tag_max6_backend(args.search_backend):
+                        _emit_garfield_file_only_line(
+                            logger,
+                            (
+                                "Max6 permutation timing (wall / summed task time): "
+                                f"setup={_format_max6_score_value(result.get('timing_max6_permutation_setup_wall_s'))}s, "
+                                f"score_wall={_format_max6_score_value(result.get('timing_max6_permutation_score_wall_s'))}s, "
+                                f"project_PCy={_format_max6_score_value(result.get('timing_max6_permutation_projected_y_task_sum_s'))}s, "
+                                f"endpoint_prepare={_format_max6_score_value(result.get('timing_max6_permutation_endpoint_prepare_task_sum_s'))}s, "
+                                f"rerank={_format_max6_score_value(result.get('timing_max6_permutation_rerank_kernel_task_sum_s'))}s "
+                                "[PCX="
+                                f"{_format_max6_score_value(result.get('timing_max6_permutation_rerank_pcx_task_sum_s'))}s, "
+                                f"geometry={_format_max6_score_value(result.get('timing_max6_permutation_rerank_geometry_task_sum_s'))}s, "
+                                f"q={_format_max6_score_value(result.get('timing_max6_permutation_rerank_q_task_sum_s'))}s, "
+                                f"score={_format_max6_score_value(result.get('timing_max6_permutation_rerank_score_task_sum_s'))}s, "
+                                f"topk={_format_max6_score_value(result.get('timing_max6_permutation_rerank_topk_task_sum_s'))}s, "
+                                f"other={_format_max6_score_value(result.get('timing_max6_permutation_rerank_other_task_sum_s'))}s], "
+                                f"threshold={_format_max6_score_value(result.get('timing_max6_permutation_threshold_wall_s'))}s, "
+                                f"maxima_write={_format_max6_score_value(result.get('timing_max6_permutation_maxima_write_wall_s'))}s; "
+                                f"pair_score_calls={int(result.get('timing_max6_permutation_pair_score_count', 0))}"
+                            ),
+                        )
+                    _emit_garfield_file_only_line(
+                        logger,
+                        (
+                            "Max6 -> GRM-Max6 score scale: "
+                            f"sigma_g2={_format_max6_score_value(result.get('full_sigma_g2'))}, "
+                            f"scale=1/sigma_g2={_format_max6_score_value(result.get('max6_score_scale'))}, "
+                            "source=inverse_sigma_g2; "
+                            f"scope={'conditional_interaction' if args.grm_int else 'exact_channels'}; "
+                            "screen=raw_Max6_proposal_score"
+                        ),
+                    )
+
+                pseudo_path = f"{trait_logic_prefix}.pseudo"
+                posterior_tsv_path = f"{trait_logic_prefix}.posterior.tsv"
+                posterior_json_path = result.get("posterior_json")
+                run_config_path = f"{trait_outprefix}.garfield.run_config.json"
+                skipped_units = result.get("skipped_units") or []
+                skipped_messages = result.get("skipped_messages") or []
+                if len(skipped_units) > 0:
+                    _emit_garfield_file_only_warning(
+                        logger,
+                        f"GARFIELD skipped {len(skipped_units)} unit(s) for trait '{trait_name}' because no valid initial literals remained."
+                    )
+                    _emit_garfield_file_only_line(
+                        logger,
+                        "Skipped scan units (unit_name -> max_singleton_dosage_maf):",
+                    )
+                    for item in skipped_units:
+                        if not isinstance(item, dict):
+                            continue
+                        unit_name = str(item.get("unit_name", "NA"))
+                        max_lmaf = item.get("max_singleton_dosage_maf")
+                        try:
+                            maf_txt = f"{float(max_lmaf):.4f}"
+                        except Exception:
+                            maf_txt = "NA"
+                        _emit_garfield_file_only_line(logger, f"  {unit_name} -> {maf_txt}")
+                elif len(skipped_messages) > 0:
+                    _emit_garfield_file_only_warning(
+                        logger,
+                        f"GARFIELD skipped {len(skipped_messages)} unit(s) for trait '{trait_name}'."
+                    )
+                    for msg in skipped_messages:
+                        _emit_garfield_file_only_line(logger, str(msg))
+                n_rules = int(result.get("n_rules", 0))
+                # The Max6 -> GRM-Max6 backend emits pair results rather than legacy
+                # beam-rule records.  Keep the existing control flow alive for log
+                # and manifest generation without pretending that pair rows are beam
+                # rules.
+                if n_rules <= 0 and result.get("max6_pairs_tsv"):
+                    n_rules = int(result.get("max6_pair_count", 0))
+                if n_rules <= 0:
+                    _remove_file_if_exists(pseudo_path)
+                    _remove_file_if_exists(posterior_tsv_path)
+                    _remove_file_if_exists(run_config_path)
+                    _remove_file_if_exists(posterior_json_path)
+                    sampled_maxima_path = result.get("max6_screen_sampled_maxima_tsv")
+                    if (
+                        (bool(args.sampled_screen_null_diagnostic) and sampled_maxima_path)
+                        or bool(args.max6_screen_tail_audit)
+                        or bool(args.max6_screen_exceedance_audit)
+                        or bool(args.max6_screen_pot_audit)
+                    ):
+                        sampled_paths = [
+                            sampled_maxima_path,
+                            result.get("max6_screen_sample_manifest_json"),
+                            result.get("max6_screen_sample_strata_tsv"),
+                            result.get("max6_screen_full_maximizer_geometry_tsv"),
+                            result.get("max6_screen_tail_top_pairs_tsv"),
+                            result.get("max6_screen_tail_sampled_ranks_tsv"),
+                            result.get("max6_screen_tail_summary_json"),
+                            result.get("max6_screen_tail_support_aware_maxima_tsv"),
+                            result.get("max6_screen_tail_support_aware_strata_tsv"),
+                            result.get("max6_screen_tail_support_aware_summary_json"),
+                            result.get("max6_screen_exceedance_audit_per_null_tsv"),
+                            result.get("max6_screen_exceedance_audit_summary_tsv"),
+                            result.get("max6_screen_exceedance_audit_top_pairs_tsv"),
+                            result.get("max6_screen_exceedance_audit_manifest_json"),
+                            result.get("max6_screen_pot_audit_manifest_json"),
+                            result.get("max6_screen_pot_sample_scores_manifest_json"),
+                            result.get("max6_screen_maxima_tsv"),
+                            result.get("max6_screen_validation_maxima_tsv"),
+                        ]
+                        _register_garfield_artifacts(task, sampled_paths)
+                        _emit_garfield_file_only_line(
+                            logger,
+                            "No observed pair passed the unchanged production screen threshold; "
+                            "the opt-in null audit completed independently.",
+                        )
+                        summary_rows.append(
+                            {
+                                "trait": trait_name,
+                                "n_samples": len(common_ids),
+                                "best_score": float("nan"),
+                                "route": "rust-bed-sampled-diagnostic",
+                            }
+                        )
+                        saved += 1
+                        task.result(
+                            status="SUCCESS",
+                            trait=trait_name,
+                            n=len(common_ids),
+                            units=int(
+                                result.get("units_scanned")
+                                or result.get("units_total")
+                                or scan_unit_total
+                                or 0
+                            ),
+                            rules=0,
+                            time_s=time.monotonic() - task_t0,
+                            rss_bytes=_sample_task_rss(),
+                        )
+                        continue
+                    reporter.warn(
+                        f"No GARFIELD rules survived Rust search for trait '{trait_name}', skipped."
+                    )
+                    task.result(
+                        status="SKIPPED",
+                        trait=trait_name,
+                        n=len(common_ids),
+                        units=int(
+                            result.get("units_scanned")
+                            or result.get("units_total")
+                            or scan_unit_total
+                            or 0
+                        ),
+                        rules=0,
+                        time_s=time.monotonic() - task_t0,
+                        rss_bytes=_sample_task_rss(),
+                    )
+                    continue
+
+                _remove_file_if_exists(pseudo_path)
+                _remove_file_if_exists(posterior_tsv_path)
+                prior_payload, posterior_payload = _split_structure_prior_payload(
+                    _load_json_if_exists(posterior_json_path)
+                )
+                pseudo_gwas_payload = None
+                followup_memory_debug = None
+                pseudo_prefix = result.get("pseudo_prefix")
+                rules_tsv = result.get("rules_tsv")
+                bonferroni_n_tests = (
+                    int(args.meff)
+                    if args.meff is not None
+                    else max(1, int(_n_snps))
+                )
+                if pseudo_prefix:
+                    def _run_followup() -> dict[str, object]:
+                        nonlocal followup_grm_full
+                        if followup_grm_full is None:
+                            followup_grm_full = _ensure_followup_grm(
+                                existing_grm=None,
+                                genofile=gfile,
+                                sample_ids=sample_ids,
+                                n_snps=_n_snps,
+                                maf_threshold=float(args.maf),
+                                max_missing_rate=float(args.geno),
+                                het_threshold=float(args.het),
+                                threads=int(args.thread),
+                                cache_dir=args.out,
+                                logger=logger,
+                                use_spinner=False,
+                            )
+                        common_positions = np.asarray(
+                            [(grm_index_map if aligned_grm is not None else sample_index_map)[sid]
+                             for sid in common_ids],
+                            dtype=np.intp,
+                        )
+                        trait_grm_followup = np.asarray(
+                            followup_grm_full[np.ix_(common_positions, common_positions)],
+                            dtype=np.float64,
+                            order="C",
+                        )
+                        logger.info(
+                            f"Running pseudo FvLMM follow-up for '{trait_name}' on {int(n_rules)} GARFIELD rule(s)."
+                        )
+                        return _run_garfield_pseudo_fvlmm(
+                            pseudo_prefix=str(pseudo_prefix),
+                            trait_label=suffix,
+                            pheno_values=np.asarray(y_common, dtype=np.float64),
+                            sample_ids=list(common_ids),
+                            trait_grm=trait_grm_followup,
+                            trait_cov=trait_cov,
+                            logic_maf_threshold=float(logic_maf_threshold),
+                            max_missing_rate=float(args.geno),
+                            het_threshold=float(args.het),
+                            threads=int(args.thread),
+                            logger=logger,
+                            use_spinner=False,
+                            bonferroni_n_tests=bonferroni_n_tests,
+                        )
+                    task.begin_stage(f"Running pseudo FvLMM follow-up for '{trait_name}'")
+                    followup_sampler = (
+                        _GarfieldRssSampler() if _garfield_rss_debug_enabled() else None
+                    )
+                    if followup_sampler is None:
+                        pseudo_gwas_payload = _run_followup()
+                    else:
+                        with followup_sampler:
+                            pseudo_gwas_payload = _run_followup()
+                        followup_memory_debug = followup_sampler.summary()
+                        _emit_garfield_rss_checkpoint(
+                            logger,
+                            "follow-up",
+                            followup_memory_debug,
+                        )
+                _remove_file_if_exists(run_config_path)
+                _remove_file_if_exists(posterior_json_path)
+                trait_memory_debug = (
+                    dict(rust_memory_debug) if isinstance(rust_memory_debug, dict) else None
+                )
+                if followup_memory_debug is not None:
+                    if trait_memory_debug is None:
+                        trait_memory_debug = {}
+                    trait_memory_debug["follow_up"] = followup_memory_debug
+                trait_manifest = {
+                    "trait": trait_name,
+                    "trait_output_prefix": trait_outprefix,
+                    "garfield_prefix": trait_logic_prefix,
+                    "pseudo_prefix": pseudo_prefix,
+                    "route": "rust-bed",
+                    "min_cell": int(args.min_cell_runtime),
+                    "min_cell_fraction": float(args.min_cell_frac),
+                    "min_cell_effective": result.get("min_cell_effective"),
+                    "min_cell_neff": result.get("min_cell_neff"),
+                    "evaluation_mode": str(result.get("evaluation_mode", "full_exploratory")),
+                    "scan_mode": args.scan_mode,
+                    "unit_kind": logic_unit_kind,
+                    "response": response_mode,
+                    "engine": args.engine,
+                    "engine_runtime": engine_runtime,
+                    "ml_skipped": ml_skipped,
+                    # Keep the historical flag for downstream readers.
                     "permutation": (
-                        not _is_ld_tag_max6_backend(args.search_backend) and not args.grm_int
+                        bool(result.get("rule_permutation_active", False))
+                        and not _is_ld_tag_max6_backend(args.search_backend)
+                        and not args.grm_int
                     ),
                     "permutation_scope": (
                         None
@@ -4990,13 +4194,20 @@ def _main_impl(preload_token_box: list[Optional[int]]) -> None:
                             "lmm_parametric_bootstrap_max6_screen"
                             if args.rule_permutation_runtime
                             else None
-                    )
-                    if _is_ld_tag_max6_backend(args.search_backend)
-                    else None
-                    if _is_max6_grm_backend(args.search_backend) and args.grm_int
-                    else "global_pair_score_permutation_fixed_pc"
-                    if _is_max6_grm_backend(args.search_backend)
-                        else "lmm_parametric_bootstrap"
+                        )
+                        if _is_ld_tag_max6_backend(args.search_backend)
+                        else None
+                        if _is_max6_grm_backend(args.search_backend) and args.grm_int
+                        else "global_pair_score_permutation_fixed_pc"
+                        if _is_max6_grm_backend(args.search_backend)
+                        else str(
+                            result.get(
+                                "rule_null_generation",
+                                "lm_parametric_bootstrap"
+                                if args.residual_method == "lm"
+                                else "lmm_parametric_bootstrap",
+                            )
+                        )
                     ),
                     "operational_fwer_scope": (
                         "weak_global_null_screen_subset"
@@ -5004,6 +4215,21 @@ def _main_impl(preload_token_box: list[Optional[int]]) -> None:
                         and args.rule_permutation_runtime
                         else None
                     ),
+                    "residual_method": str(result.get("residualization_method", args.residual_method)),
+                    "lambda_source": str(result.get("lambda_source", "NA")),
+                    "no_grm_boundary": bool(result.get("no_grm_boundary", False)),
+                    "lambda_boundary_policy": str(
+                        result.get("lambda_boundary_policy", "finite_reml_lambda")
+                    ),
+                    "lambda_vc": float(result.get("lambda_vc", float("nan"))),
+                    "lambda_marker": float(result.get("lambda_marker", float("nan"))),
+                    "residual_marker_count": int(result.get("residual_marker_count", 0)),
+                    "pcg_converged": bool(result.get("pcg_converged", True)),
+                    "pcg_iters": int(result.get("pcg_iters", 0)),
+                    "pcg_rel_res": float(result.get("pcg_rel_res", 0.0)),
+                    "lambda_converged": bool(result.get("lambda_converged", True)),
+                    "lambda_iters": int(result.get("lambda_iters", 0)),
+                    "lambda_rel_res": float(result.get("lambda_rel_res", 0.0)),
                     "rule_null_penalty_method": (
                         None if _is_ld_tag_max6_backend(args.search_backend)
                         and not args.rule_permutation_runtime
@@ -5016,43 +4242,744 @@ def _main_impl(preload_token_box: list[Optional[int]]) -> None:
                     ),
                     "rule_null_report_pvalue": bool(args.rule_null_report_pvalue_runtime),
                     "rule_null_quantile_spec": args.rule_null_quantile_spec_runtime,
-                    "null_chunk_bp": int(args.extension) * 2,
-                    "null_chunk_target": 150,
-                    "null_chunk_min_snps": 50,
-                    "bimrange": (list(args.bimrange) if args.bimrange else None),
+                    "bg_noise_summary": result.get("bg_noise_summary"),
+                    "scheduler_scan": result.get("scheduler_scan"),
+                    "scheduler_permutation": result.get("scheduler_permutation"),
+                    "rule_permutation_active": bool(result.get("rule_permutation_active", False)),
+                    "null_calibration_active": bool(
+                        result.get("max6_screen_null_repeats", 0)
+                        or result.get("rule_permutation_active", False)
+                    ),
+                    "null_chunk_bp": int(result.get("null_chunk_bp", 0)),
+                    "null_chunk_min_snps": int(result.get("null_chunk_min_snps", 0)),
+                    "null_chunk_target": int(result.get("null_chunk_target", 0)),
+                    "null_chunk_valid_total": int(result.get("null_chunk_valid_total", 0)),
+                    "null_chunk_selected": int(result.get("null_chunk_selected", 0)),
+                    "representative_units_target": int(result.get("representative_units_target", 0)),
+                    "representative_units_used": int(result.get("representative_units_used", 0)),
+                    "permutation_null_repeats": int(result.get("permutation_null_repeats", 0)),
+                    "permutation_bootstrap_repeats": int(
+                        result.get("permutation_bootstrap_repeats", 0)
+                    ),
+                    "no_clean_requested": bool(args.no_clean),
+                    "structured_pruning": not bool(args.no_clean),
+                    "width": int(args.width),
                     "top_rules_per_unit": int(args.top_rules_runtime),
+                    "layer": int(args.layer),
                     "pair_seed_depth": int(args.exhaustive_depth_runtime),
+                    "search_backend": str(args.search_backend),
+                    "grm_int_mode_source": str(args.grm_int_mode_source),
+                    **(
+                        {
+                            "grm_int_only": True,
+                            "grm_int_test": grm_int_test_metadata,
+                            "grm_int_pvalue_calibration": "nominal_chi2_1_after_Max6_selection_unadjusted",
+                            "pwald_bonferroni_reference": grm_int_pwald_reference,
+                            "pwald_bonferroni_reference_applied": False,
+                            "pwald_bonferroni_reference_method": (
+                                "alpha_over_full_unique_pair_universe_one_df_chi2"
+                            ),
+                            "grm_int_screen_source": "Max6 proposal score; exact requested Top-K per scan unit",
+                            "grm_int_best_channel_source": "winning gate from the Max6 screen",
+                            "grm_int_output_order": f"conditional {grm_int_label} chi-square(1) within selected Top-K",
+                            "grm_int_screen_threshold_applied": False,
+                        }
+                        if args.grm_int
+                        else {}
+                    ),
+                    "max6_pairs_tsv": result.get("max6_pairs_tsv"),
+                    "max6_pairs_provenance_tsv": result.get("max6_pairs_provenance_tsv"),
+                    "max6_ld_tags_tsv": result.get("max6_ld_tags_tsv"),
+                    "max6_ld_tag_r2": result.get("max6_ld_tag_r2"),
+                    "max6_ld_tag_mode": result.get("max6_ld_tag_mode"),
+                    "max6_pair_universe": (
+                        "ld_tag_pairs"
+                        if _is_ld_tag_max6_backend(args.search_backend)
+                        else "legacy_ml_prefilter_pairs"
+                    ),
+                    "max6_threshold_tsv": result.get("max6_threshold_tsv"),
+                    "max6_screen_maxima_tsv": result.get("max6_screen_maxima_tsv"),
+                    "max6_screen_validation_maxima_tsv": result.get(
+                        "max6_screen_validation_maxima_tsv"
+                    ),
+                    "max6_screen_exceedance_audit": bool(args.max6_screen_exceedance_audit),
+                    "max6_screen_exceedance_audit_per_null_tsv": result.get(
+                        "max6_screen_exceedance_audit_per_null_tsv"
+                    ),
+                    "max6_screen_exceedance_audit_summary_tsv": result.get(
+                        "max6_screen_exceedance_audit_summary_tsv"
+                    ),
+                    "max6_screen_exceedance_audit_top_pairs_tsv": result.get(
+                        "max6_screen_exceedance_audit_top_pairs_tsv"
+                    ),
+                    "max6_screen_exceedance_audit_manifest_json": result.get(
+                        "max6_screen_exceedance_audit_manifest_json"
+                    ),
+                    "max6_screen_pot_audit": bool(args.max6_screen_pot_audit),
+                    "max6_screen_pot_audit_manifest_json": result.get(
+                        "max6_screen_pot_audit_manifest_json"
+                    ),
+                    "max6_screen_pot_sample_scores_manifest_json": result.get(
+                        "max6_screen_pot_sample_scores_manifest_json"
+                    ),
+                    "timing_max6_screen_pot_audit_wall_s": float(
+                        result.get("timing_max6_screen_pot_audit_wall_s", 0.0)
+                    ),
+                    "timing_max6_screen_exceedance_audit_wall_s": float(
+                        result.get("timing_max6_screen_exceedance_audit_wall_s", 0.0)
+                    ),
+                    "max6_permutation_maxima_tsv": result.get("max6_permutation_maxima_tsv"),
+                    "max6_pair_pve_total_quadratic": result.get("max6_pair_pve_total_quadratic"),
+                    "max6_pair_pve_definition": result.get("max6_pair_pve_definition"),
+                    "max6_pair_universe_size": int(result.get("max6_pair_universe_size", 0)),
+                    **(
+                        {
+                            "max6_bonferroni_alpha": result.get("max6_bonferroni_alpha"),
+                            "max6_bonferroni_channel_count": result.get(
+                                "max6_bonferroni_channel_count"
+                            ),
+                            "max6_bonferroni_p_cut": result.get("max6_bonferroni_p_cut"),
+                        }
+                        if not args.grm_int
+                        else {}
+                    ),
+                    "max6_pvalue_method": result.get("max6_pvalue_method"),
+                    "max6_score_threshold": result.get("max6_score_threshold"),
+                    "max6_gumbel_score_threshold": result.get("max6_gumbel_score_threshold"),
+                    "max6_screen_threshold": result.get("max6_screen_threshold"),
+                    "max6_screen_threshold_method": result.get("max6_screen_threshold_method"),
+                    "max6_screen_null_repeats": int(result.get("max6_screen_null_repeats", 0)),
+                    "max6_screen_validation_method": result.get("max6_screen_validation_method"),
+                    "max6_screen_validation_seed_policy": result.get(
+                        "max6_screen_validation_seed_policy"
+                    ),
+                    "max6_screen_validation_repeats": int(
+                        result.get("max6_screen_validation_repeats", 0)
+                    ),
+                    "max6_screen_validation_rejections": int(
+                        result.get("max6_screen_validation_rejections", 0)
+                    ),
+                    "max6_screen_validation_fwer": result.get("max6_screen_validation_fwer"),
+                    "max6_screen_validation_ci_lower": result.get(
+                        "max6_screen_validation_ci_lower"
+                    ),
+                    "max6_screen_validation_ci_upper": result.get(
+                        "max6_screen_validation_ci_upper"
+                    ),
+                    "max6_final_screen_subset_audit_passed": result.get(
+                        "max6_final_screen_subset_audit_passed"
+                    ),
+                    "max6_final_screen_subset_audit_pairs_checked": int(
+                        result.get("max6_final_screen_subset_audit_pairs_checked", 0)
+                    ),
+                    "max6_final_screen_subset_audit_violations": int(
+                        result.get("max6_final_screen_subset_audit_violations", 0)
+                    ),
+                    "max6_screen_pair_universe_size": int(
+                        result.get("max6_screen_pair_universe_size", 0)
+                    ),
+                    "max6_screen_window_pair_occurrences": int(
+                        result.get("max6_screen_window_pair_occurrences", 0)
+                    ),
+                    "timing_max6_screen_calibration_wall_s": float(
+                        result.get("timing_max6_screen_calibration_wall_s", 0.0)
+                    ),
+                    "timing_max6_screen_validation_wall_s": float(
+                        result.get("timing_max6_screen_validation_wall_s", 0.0)
+                    ),
+                    "max6_screen_candidate_count": int(
+                        result.get("max6_screen_candidate_count", 0)
+                    ),
+                    "max6_score_scale": result.get("max6_score_scale"),
+                    "max6_score_scale_source": result.get("max6_score_scale_source"),
+                    "max6_threshold_method": result.get("max6_threshold_method"),
+                    "max6_permutation_pair_pool_size": int(
+                        result.get("max6_permutation_pair_pool_size", 0)
+                    ),
+                    "max6_permutation_pairs_per_repeat": int(
+                        result.get("max6_permutation_pairs_per_repeat", 0)
+                    ),
+                    "max6_permutation_pair_draw_count": int(
+                        result.get("max6_permutation_pair_draw_count", 0)
+                    ),
+                    "timing_max6_permutation_setup_wall_s": float(
+                        result.get("timing_max6_permutation_setup_wall_s", 0.0)
+                    ),
+                    "timing_max6_permutation_score_wall_s": float(
+                        result.get("timing_max6_permutation_score_wall_s", 0.0)
+                    ),
+                    "timing_max6_permutation_threshold_wall_s": float(
+                        result.get("timing_max6_permutation_threshold_wall_s", 0.0)
+                    ),
+                    "timing_max6_permutation_maxima_write_wall_s": float(
+                        result.get("timing_max6_permutation_maxima_write_wall_s", 0.0)
+                    ),
+                    "timing_max6_permutation_projected_y_task_sum_s": float(
+                        result.get("timing_max6_permutation_projected_y_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_permutation_endpoint_prepare_task_sum_s": float(
+                        result.get("timing_max6_permutation_endpoint_prepare_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_permutation_rerank_kernel_task_sum_s": float(
+                        result.get("timing_max6_permutation_rerank_kernel_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_permutation_rerank_pcx_task_sum_s": float(
+                        result.get("timing_max6_permutation_rerank_pcx_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_permutation_rerank_geometry_task_sum_s": float(
+                        result.get("timing_max6_permutation_rerank_geometry_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_permutation_rerank_q_task_sum_s": float(
+                        result.get("timing_max6_permutation_rerank_q_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_permutation_rerank_score_task_sum_s": float(
+                        result.get("timing_max6_permutation_rerank_score_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_permutation_rerank_topk_task_sum_s": float(
+                        result.get("timing_max6_permutation_rerank_topk_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_permutation_rerank_other_task_sum_s": float(
+                        result.get("timing_max6_permutation_rerank_other_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_permutation_pair_score_count": int(
+                        result.get("timing_max6_permutation_pair_score_count", 0)
+                    ),
+                    "max6_observed_units_timed": int(
+                        result.get("max6_observed_units_timed", 0)
+                    ),
+                    "max6_observed_screen_candidate_pairs": int(
+                        result.get("max6_observed_screen_candidate_pairs", 0)
+                    ),
+                    "max6_observed_screen_pairs_evaluated": int(
+                        result.get("max6_observed_screen_pairs_evaluated", 0)
+                    ),
+                    "max6_observed_screen_batch_count": int(
+                        result.get("max6_observed_screen_batch_count", 0)
+                    ),
+                    "max6_observed_screen_batch_unique_scored_pairs": int(
+                        result.get("max6_observed_screen_batch_unique_scored_pairs", 0)
+                    ),
+                    "max6_observed_screen_batch_score_offers": int(
+                        result.get("max6_observed_screen_batch_score_offers", 0)
+                    ),
+                    "max6_observed_screen_batch_direct_fallbacks": int(
+                        result.get("max6_observed_screen_batch_direct_fallbacks", 0)
+                    ),
+                    "max6_observed_exact_candidate_pairs": int(
+                        result.get("max6_observed_exact_candidate_pairs", 0)
+                    ),
+                    "max6_candidate_reuse_diagnostic": result.get(
+                        "max6_candidate_reuse_diagnostic"
+                    ),
+                    "timing_max6_observed_screen_input_prepare_task_sum_s": float(
+                        result.get("timing_max6_observed_screen_input_prepare_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_screen_kernel_task_sum_s": float(
+                        result.get("timing_max6_observed_screen_kernel_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_candidate_prepare_task_sum_s": float(
+                        result.get("timing_max6_observed_candidate_prepare_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_endpoint_prepare_task_sum_s": float(
+                        result.get("timing_max6_observed_rerank_endpoint_prepare_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_kernel_task_sum_s": float(
+                        result.get("timing_max6_observed_rerank_kernel_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_pcx_task_sum_s": float(
+                        result.get("timing_max6_observed_rerank_pcx_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_geometry_task_sum_s": float(
+                        result.get("timing_max6_observed_rerank_geometry_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_geometry_marker_moments_task_sum_s": float(
+                        result.get(
+                            "timing_max6_observed_rerank_geometry_marker_moments_task_sum_s", 0.0
+                        )
+                    ),
+                    "timing_max6_observed_rerank_geometry_pairwise_task_sum_s": float(
+                        result.get("timing_max6_observed_rerank_geometry_pairwise_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_geometry_lookup_task_sum_s": float(
+                        result.get("timing_max6_observed_rerank_geometry_lookup_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_geometry_interaction_py_task_sum_s": float(
+                        result.get(
+                            "timing_max6_observed_rerank_geometry_interaction_py_task_sum_s", 0.0
+                        )
+                    ),
+                    "timing_max6_observed_au_fused_py_task_sum_s": float(
+                        result.get("timing_max6_observed_au_fused_py_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_geometry_unclassified_task_sum_s": float(
+                        result.get(
+                            "timing_max6_observed_rerank_geometry_unclassified_task_sum_s", 0.0
+                        )
+                    ),
+                    "timing_max6_observed_rerank_q_task_sum_s": float(
+                        result.get("timing_max6_observed_rerank_q_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_q_validation_task_sum_s": float(
+                        result.get("timing_max6_observed_rerank_q_validation_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_q_bitset_task_sum_s": float(
+                        result.get("timing_max6_observed_rerank_q_bitset_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_q_cell_task_sum_s": float(
+                        result.get("timing_max6_observed_rerank_q_cell_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_q_enumerate_task_sum_s": float(
+                        result.get("timing_max6_observed_rerank_q_enumerate_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_q_quadratic_task_sum_s": float(
+                        result.get("timing_max6_observed_rerank_q_quadratic_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_q_reconstruct_task_sum_s": float(
+                        result.get("timing_max6_observed_rerank_q_reconstruct_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_score_task_sum_s": float(
+                        result.get("timing_max6_observed_rerank_score_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_topk_task_sum_s": float(
+                        result.get("timing_max6_observed_rerank_topk_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_rerank_other_task_sum_s": float(
+                        result.get("timing_max6_observed_rerank_other_task_sum_s", 0.0)
+                    ),
+                    "timing_max6_observed_output_finalize_task_sum_s": float(
+                        result.get("timing_max6_observed_output_finalize_task_sum_s", 0.0)
+                    ),
+                    "max6_pair_count": int(result.get("max6_pair_count", 0)),
+                    "beam_width": int(args.beam_width),
                     "not_control": (
                         "score_threshold_only"
                         if _is_max6_grm_backend(args.search_backend)
                         else "null_penalty_only"
                     ),
-                    "thread": int(args.thread),
-                    "seed": int(args.seed),
-                    "summary_rows": summary_rows,
-                    "traits": garfield_manifest_traits,
-                },
-                fw,
-                indent=2,
-                ensure_ascii=False,
-            )
-        _emit_garfield_saved_paths(
-            logger,
-            [aggregate_json_path],
-            use_spinner=use_spinner,
-        )
-    else:
-        aggregate_json_path = f"{outprefix}.garfield.json"
-        try:
-            os.remove(aggregate_json_path)
-        except FileNotFoundError:
-            pass
+                    "rank_schedule_source": rank_schedule_source,
+                    "gain_start_layer_runtime": gain_start_layer_runtime,
+                    "rank_schedule_runtime": rank_schedule_runtime,
+                    "rank_score": rank_score_runtime,
+                    "rank_score_runtime": rank_score_runtime,
+                    "xor_substate_lmaf_filter": not bool(args.disable_xor_substate_filter),
+                    "xor_search_requested": bool(args.xor_search_requested),
+                    "xor_search_enabled": bool(args.xor_search),
+                    "ml_top_k": (None if ml_skipped else int(args.ml_top_k_runtime)),
+                    "extension": int(args.extension),
+                    "step": int(args.step),
+                    "bimrange": (list(args.bimrange) if args.bimrange else None),
+                    "meff": (None if args.meff is None else int(args.meff)),
+                    "ranking_dataset": "full",
+                    "feature_source": "bin",
+                    "gene_files": list(args.genefiles),
+                    "gff3": gff3_effective,
+                    "grm_path": args.grm,
+                    "grm_id_path": resolved_grm_id,
+                    "maf": float(args.maf),
+                    **({
+                        "logic_maf": float(logic_maf_threshold),
+                        "logic_maf_source": logic_maf_source,
+                    } if not _is_max6_grm_backend(args.search_backend) else {}),
+                    "geno": float(args.geno),
+                    "het": float(args.het),
+                    "logic_memory_mb": float(args.logic_memory_mb),
+                    "logic_bits_backend": str(result.get("logic_bits_backend", "resident")),
+                    "logic_bits_bytes": int(result.get("logic_bits_bytes", 0)),
+                    "ld_clump_r2": float(result.get("ld_clump_r2", 0.8)),
+                    "ld_clump_rows_compressed": int(result.get("ld_clump_rows_compressed", 0)),
+                    "ld_clump_units": int(result.get("ld_clump_units", 0)),
+                    "pure_line_missing_rule": "na_only",
+                    "pure_line_het_rule": "drop_if_het_rate_gt_threshold",
+                    "simbench_path": args.simbench,
+                    "simbench_rows": int(result.get("n_simbench", 0)),
+                    "diagnostics_enabled": bool(args.diagnostics),
+                    "seed": trait_seed,
+                    "n_samples": len(common_ids),
+                    "full_n": int(result.get("full_n", result.get("n_samples", 0))),
+                    "n_rules": int(n_rules),
+                    "units_total": int(result.get("units_total", 0)),
+                    "units_scanned": int(result.get("units_scanned", 0)),
+                    "full_pve": float(result.get("full_pve", float("nan"))),
+                    "full_sigma_g2": float(result.get("full_sigma_g2", float("nan"))),
+                    "full_sigma_e2": float(result.get("full_sigma_e2", float("nan"))),
+                    "memory_debug": trait_memory_debug,
+                    "outputs": {
+                        "rules_tsv": result.get("rules_tsv"),
+                        "max6_pairs_tsv": result.get("max6_pairs_tsv"),
+                        "max6_pairs_provenance_tsv": result.get("max6_pairs_provenance_tsv"),
+                        "max6_threshold_tsv": result.get("max6_threshold_tsv"),
+                        "diagnostics_tsv": result.get("diagnostics_tsv"),
+                        "frontier_diagnostics_tsv": result.get("frontier_diagnostics_tsv"),
+                        "pseudo_fvlmm_raw_tsv": None,
+                        "pseudo_fvlmm_tsv": (
+                            None
+                            if pseudo_gwas_payload is None
+                            else pseudo_gwas_payload.get("tsv_path")
+                        ),
+                        "pseudo_fvlmm_skipped_tsv": (
+                            None
+                            if pseudo_gwas_payload is None
+                            else pseudo_gwas_payload.get("skipped_tsv_path")
+                        ),
+                        "pseudo_fvlmm_figure": (
+                            None
+                            if pseudo_gwas_payload is None
+                            else pseudo_gwas_payload.get("figure_path")
+                        ),
+                        "pseudo_fvlmm2_raw_tsv": None,
+                        "pseudo_fvlmm2_tsv": None,
+                        "pseudo_fvlmm2_skipped_tsv": None,
+                        "pseudo_fvlmm2_figure": None,
+                        "pseudo_fastlmm_tsv": None,
+                        "pseudo_fastlmm_figure": None,
+                    },
+                    "prior": prior_payload,
+                    "posterior": posterior_payload,
+                    "pseudo_fvlmm": pseudo_gwas_payload,
+                    "pseudo_fvlmm2": None,
+                    "pseudo_fastlmm": None,
+                }
+                trait_manifest.update(_copy_prefixed_result_fields(result, ("timing_", "ld_")))
+                garfield_manifest_traits.append(trait_manifest)
+                if args.simbench:
+                    reporter.log_info(
+                        f"GARFIELD simbench rows appended for '{trait_name}': "
+                        f"{int(result.get('n_simbench', 0))}"
+                    )
+                rank_scores = [
+                    float(x)
+                    for x in (
+                        result.get("scores")
+                        or result.get("test_scores")
+                        or result.get("train_scores")
+                        or []
+                    )
+                ]
+                best_score = rank_scores[0] if len(rank_scores) > 0 else float("nan")
+                summary_rows.append(
+                    {
+                        "trait": trait_name,
+                        "n_samples": len(common_ids),
+                        "best_score": best_score,
+                        "route": "rust-bed",
+                    }
+                )
+                trait_saved_paths: list[object] = [
+                    result.get("rules_tsv"),
+                    result.get("max6_pairs_tsv"),
+                    result.get("max6_pairs_provenance_tsv"),
+                    result.get("max6_screen_maxima_tsv"),
+                    result.get("max6_screen_validation_maxima_tsv"),
+                    result.get("max6_screen_sampled_maxima_tsv"),
+                    result.get("max6_screen_sample_manifest_json"),
+                    result.get("max6_screen_sample_strata_tsv"),
+                    result.get("max6_screen_full_maximizer_geometry_tsv"),
+                    result.get("max6_screen_tail_top_pairs_tsv"),
+                    result.get("max6_screen_tail_sampled_ranks_tsv"),
+                    result.get("max6_screen_tail_summary_json"),
+                    result.get("max6_screen_tail_support_aware_maxima_tsv"),
+                    result.get("max6_screen_tail_support_aware_strata_tsv"),
+                    result.get("max6_screen_tail_support_aware_summary_json"),
+                    result.get("max6_threshold_tsv"),
+                    result.get("diagnostics_tsv"),
+                    result.get("frontier_diagnostics_tsv"),
+                ]
+                if pseudo_gwas_payload is not None:
+                    trait_saved_paths.extend(pseudo_gwas_payload.get("tsv_paths") or [])
+                    trait_saved_paths.extend(pseudo_gwas_payload.get("figure_paths") or [])
+                _register_garfield_artifacts(task, trait_saved_paths)
+                saved += 1
+                task.result(
+                    status="SUCCESS",
+                    trait=trait_name,
+                    n=len(common_ids),
+                    units=int(
+                        result.get("units_scanned")
+                        or result.get("units_total")
+                        or scan_unit_total
+                        or 0
+                    ),
+                    rules=int(n_rules),
+                    time_s=time.monotonic() - task_t0,
+                    rss_bytes=_sample_task_rss(),
+                )
 
-    emit_cli_finished_footer(
-        logger,
-        elapsed_sec=max(time.time() - t_start, 0.0),
-        emit_to_stdout=True,
-    )
+        if saved == 0:
+            raise ValueError("No GARFIELD outputs were generated for the selected phenotype columns.")
+
+        if args.verbose:
+            aggregate_json_path = f"{outprefix}.garfield.json"
+            with open(aggregate_json_path, "w", encoding="utf-8") as fw:
+                json.dump(
+                    {
+                        "format": "janusx.garfield.summary.v1",
+                        "log_file": log_path,
+                        "output_prefix": outprefix,
+                        "genotype_input": gfile,
+                        "input_kind": _infer_plink_input_kind(gfile),
+                        "execution_route": "direct Rust packed PLINK pipeline",
+                        "encoding": "bin",
+                        "phenotype_file": args.pheno,
+                        "gene_files": list(args.genefiles),
+                        "gff3": gff3_effective,
+                        "grm_path": args.grm,
+                        "grm_id_path": resolved_grm_id,
+                        "scan_mode": args.scan_mode,
+                        "rank_score_runtime": rank_score_runtime,
+                        "rank_schedule_runtime": rank_schedule_runtime,
+                        "rank_schedule_source": rank_schedule_source,
+                        "search_backend": str(args.search_backend),
+                        "grm_int_mode_source": str(args.grm_int_mode_source),
+                        **(
+                            {
+                                "grm_int_only": True,
+                                "grm_int_test": grm_int_test_metadata,
+                                "grm_int_pvalue_calibration": "nominal_chi2_1_after_Max6_selection_unadjusted",
+                                "grm_int_screen_source": "Max6 proposal score; exact requested Top-K per scan unit",
+                                "grm_int_best_channel_source": "winning gate from the Max6 screen",
+                                "grm_int_output_order": f"conditional {grm_int_label} chi-square(1) within selected Top-K",
+                                "grm_int_screen_threshold_applied": False,
+                            }
+                            if args.grm_int
+                            else {}
+                        ),
+                        "max6_pairs_tsv": [
+                            item.get("max6_pairs_tsv")
+                            for item in garfield_manifest_traits
+                            if isinstance(item, dict) and item.get("max6_pairs_tsv")
+                        ],
+                        "max6_pairs_provenance_tsv": [
+                            item.get("max6_pairs_provenance_tsv")
+                            for item in garfield_manifest_traits
+                            if isinstance(item, dict) and item.get("max6_pairs_provenance_tsv")
+                        ],
+                        "max6_ld_tags_tsv": [
+                            item.get("max6_ld_tags_tsv")
+                            for item in garfield_manifest_traits
+                            if isinstance(item, dict) and item.get("max6_ld_tags_tsv")
+                        ],
+                        "max6_threshold_tsv": [
+                            item.get("max6_threshold_tsv")
+                            for item in garfield_manifest_traits
+                            if isinstance(item, dict) and item.get("max6_threshold_tsv")
+                        ],
+                        "max6_screen_maxima_tsv": [
+                            item.get("max6_screen_maxima_tsv")
+                            for item in garfield_manifest_traits
+                            if isinstance(item, dict) and item.get("max6_screen_maxima_tsv")
+                        ],
+                        "max6_screen_validation_maxima_tsv": [
+                            item.get("max6_screen_validation_maxima_tsv")
+                            for item in garfield_manifest_traits
+                            if isinstance(item, dict) and item.get("max6_screen_validation_maxima_tsv")
+                        ],
+                        "max6_screen_validation_fwer": [
+                            item.get("max6_screen_validation_fwer")
+                            for item in garfield_manifest_traits
+                            if isinstance(item, dict)
+                            and item.get("max6_screen_validation_fwer") is not None
+                        ],
+                        "max6_screen_validation": [
+                            {
+                                "trait": item.get("trait"),
+                                "scope": item.get("operational_fwer_scope"),
+                                "method": item.get("max6_screen_validation_method"),
+                                "threshold": item.get("max6_screen_threshold"),
+                                "threshold_method": item.get("max6_screen_threshold_method"),
+                                "pair_universe_size": item.get("max6_screen_pair_universe_size"),
+                                "window_pair_occurrences": item.get(
+                                    "max6_screen_window_pair_occurrences"
+                                ),
+                                "calibration_repeats": item.get("max6_screen_null_repeats"),
+                                "validation_repeats": item.get("max6_screen_validation_repeats"),
+                                "validation_rejections": item.get("max6_screen_validation_rejections"),
+                                "validation_fwer": item.get("max6_screen_validation_fwer"),
+                                "validation_ci95": [
+                                    item.get("max6_screen_validation_ci_lower"),
+                                    item.get("max6_screen_validation_ci_upper"),
+                                ],
+                                "final_subset_audit": {
+                                    "passed": item.get("max6_final_screen_subset_audit_passed"),
+                                    "pairs_checked": item.get(
+                                        "max6_final_screen_subset_audit_pairs_checked", 0
+                                    ),
+                                    "violations": item.get(
+                                        "max6_final_screen_subset_audit_violations", 0
+                                    ),
+                                },
+                            }
+                            for item in garfield_manifest_traits
+                            if isinstance(item, dict)
+                            and item.get("max6_screen_validation_repeats", 0) > 0
+                        ],
+                        "max6_final_screen_subset_audit": [
+                            {
+                                "passed": item.get("max6_final_screen_subset_audit_passed"),
+                                "pairs_checked": item.get(
+                                    "max6_final_screen_subset_audit_pairs_checked", 0
+                                ),
+                                "violations": item.get(
+                                    "max6_final_screen_subset_audit_violations", 0
+                                ),
+                            }
+                            for item in garfield_manifest_traits
+                            if isinstance(item, dict)
+                            and item.get("max6_final_screen_subset_audit_passed") is not None
+                        ],
+                        "max6_pair_pve_definition": (
+                            "scaled_winner_score / scaled_y_quadratic; GRM-metric partial-R2"
+                            if any(
+                                isinstance(item, dict) and item.get("max6_pair_pve_total_quadratic") is not None
+                                for item in garfield_manifest_traits
+                            )
+                            else None
+                        ),
+                        "max6_pair_pve_total_quadratic": [
+                            item.get("max6_pair_pve_total_quadratic")
+                            for item in garfield_manifest_traits
+                            if isinstance(item, dict) and item.get("max6_pair_pve_total_quadratic") is not None
+                        ],
+                        "max6_bonferroni_thresholds": (
+                            []
+                            if args.grm_int
+                            else [
+                                {
+                                    "trait": item.get("trait"),
+                                    "N_unique": item.get("max6_pair_universe_size"),
+                                    "alpha": item.get("max6_bonferroni_alpha"),
+                                    "m": item.get("max6_bonferroni_channel_count"),
+                                    "p_cut": item.get("max6_bonferroni_p_cut"),
+                                }
+                                for item in garfield_manifest_traits
+                                if isinstance(item, dict)
+                                and item.get("max6_bonferroni_p_cut") is not None
+                            ]
+                        ),
+                        "pwald_bonferroni_thresholds": [
+                            {
+                                "trait": item.get("trait"),
+                                "N_unique_pairs": item["pwald_bonferroni_reference"][
+                                    "n_unique_pairs"
+                                ],
+                                "alpha": item["pwald_bonferroni_reference"]["alpha"],
+                                "p_cut": item["pwald_bonferroni_reference"]["p_cut"],
+                                "minus_log10_p_cut": item["pwald_bonferroni_reference"][
+                                    "minus_log10_p_cut"
+                                ],
+                                "method": item.get("pwald_bonferroni_reference_method"),
+                                "applied": item.get("pwald_bonferroni_reference_applied"),
+                            }
+                            for item in garfield_manifest_traits
+                            if isinstance(item, dict)
+                            and isinstance(item.get("pwald_bonferroni_reference"), dict)
+                        ],
+                        "xor_search_requested": bool(args.xor_search_requested),
+                        "xor_search_enabled": bool(args.xor_search),
+                        "evaluation_mode": "full_exploratory",
+                        "permutation": (
+                            not _is_ld_tag_max6_backend(args.search_backend) and not args.grm_int
+                        ),
+                        "permutation_scope": (
+                            None
+                            if _is_ld_tag_max6_backend(args.search_backend) or args.grm_int
+                            else "global_pair_score_threshold"
+                            if _is_max6_grm_backend(args.search_backend)
+                            else "rule_null_penalty"
+                        ),
+                        "null_calibration_scope": (
+                            "screen_maxT_weak_global_null"
+                            if _is_ld_tag_max6_backend(args.search_backend)
+                            and args.rule_permutation_runtime
+                            else None
+                        ),
+                        "null_generation": (
+                            (
+                                "lmm_parametric_bootstrap_max6_screen"
+                                if args.rule_permutation_runtime
+                                else None
+                        )
+                        if _is_ld_tag_max6_backend(args.search_backend)
+                        else None
+                        if _is_max6_grm_backend(args.search_backend) and args.grm_int
+                        else "global_pair_score_permutation_fixed_pc"
+                        if _is_max6_grm_backend(args.search_backend)
+                            else "lmm_parametric_bootstrap"
+                        ),
+                        "operational_fwer_scope": (
+                            "weak_global_null_screen_subset"
+                            if _is_ld_tag_max6_backend(args.search_backend)
+                            and args.rule_permutation_runtime
+                            else None
+                        ),
+                        "rule_null_penalty_method": (
+                            None if _is_ld_tag_max6_backend(args.search_backend)
+                            and not args.rule_permutation_runtime
+                            else str(args.rule_null_penalty_method_runtime)
+                        ),
+                        "rule_null_quantile": (
+                            None if _is_ld_tag_max6_backend(args.search_backend)
+                            and not args.rule_permutation_runtime
+                            else float(args.rule_null_quantile_runtime)
+                        ),
+                        "rule_null_report_pvalue": bool(args.rule_null_report_pvalue_runtime),
+                        "rule_null_quantile_spec": args.rule_null_quantile_spec_runtime,
+                        "null_chunk_bp": int(args.extension) * 2,
+                        "null_chunk_target": 150,
+                        "null_chunk_min_snps": 50,
+                        "bimrange": (list(args.bimrange) if args.bimrange else None),
+                        "top_rules_per_unit": int(args.top_rules_runtime),
+                        "pair_seed_depth": int(args.exhaustive_depth_runtime),
+                        "not_control": (
+                            "score_threshold_only"
+                            if _is_max6_grm_backend(args.search_backend)
+                            else "null_penalty_only"
+                        ),
+                        "thread": int(args.thread),
+                        "seed": int(args.seed),
+                        "summary_rows": summary_rows,
+                        "traits": garfield_manifest_traits,
+                    },
+                    fw,
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            reporter.artifacts.add(aggregate_json_path, "summary")
+        else:
+            aggregate_json_path = f"{outprefix}.garfield.json"
+            try:
+                os.remove(aggregate_json_path)
+            except FileNotFoundError:
+                pass
+    except KeyboardInterrupt:
+        run_status = "CANCELLED"
+        run_error = "Interrupted by user (Ctrl+C)."
+        raise
+    except SystemExit as exc:
+        if exc.code not in (None, 0):
+            run_status = "FAILED"
+            if not run_error:
+                run_error = f"Exited before completion (status={exc.code})."
+        raise
+    except BaseException as exc:
+        if _is_interrupt_exception(exc):
+            run_status = "CANCELLED"
+            run_error = "Interrupted by user (Ctrl+C)."
+            raise KeyboardInterrupt() from exc
+        run_status = "FAILED"
+        run_error = str(exc)
+        raise
+    finally:
+        if getattr(logger, "_janusx_run_reporter", None) is reporter:
+            try:
+                delattr(logger, "_janusx_run_reporter")
+            except Exception:
+                setattr(logger, "_janusx_run_reporter", None)
+        _sample_run_rss()
+        reporter.finish(
+            status=run_status,
+            error=run_error,
+            extra_stats=build_rss_stats(task_sampled_peak_bytes=run_peak_rss_bytes),
+        )
 
 
 if __name__ == "__main__":
@@ -5061,21 +4988,10 @@ if __name__ == "__main__":
     install_interrupt_handlers()
     try:
         main()
+    except BrokenPipeError:
+        raise SystemExit(1)
     except KeyboardInterrupt:
-        logging.getLogger().info("Interrupted by user (Ctrl+C).")
         if os.name == "nt":
-            try:
-                logging.getLogger().info(
-                    "Terminating all GARFIELD workers immediately on Windows."
-                )
-            except Exception:
-                pass
-            try:
-                from janusx.script._common.log import finalize_logging
-
-                finalize_logging(success=False)
-            except Exception:
-                pass
             try:
                 logging.shutdown()
             finally:

@@ -42,7 +42,7 @@ from janusx.gfreader import (
     inspect_genotype_file,
     prepare_cli_input_cache,
 )
-from ._common.log import setup_logging
+from ._common.log import get_log_path, setup_logging
 from ._common.cli_args import (
     add_common_genotype_source_args,
     add_common_prefix_arg,
@@ -2364,6 +2364,7 @@ def main(log: bool = True):
     configure_genotype_cache_from_out(out_dir)
     log_path = f"{outprefix}.grm.log"
     logger = setup_logging(log_path)
+    log_path = get_log_path(logger) or log_path
     if thread_capped:
         logger.warning(
             f"Requested threads={requested_threads} exceeds detected available={detected_threads}; "

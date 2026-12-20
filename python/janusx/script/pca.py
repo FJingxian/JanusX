@@ -63,7 +63,7 @@ from janusx.gfreader import (
     inspect_genotype_file,
     prepare_cli_input_cache,
 )
-from ._common.log import setup_logging
+from ._common.log import get_log_path, setup_logging
 from ._common.cli_args import (
     add_common_genotype_source_args,
     add_common_prefix_arg,
@@ -1250,6 +1250,7 @@ def main(log: bool = True):
     configure_genotype_cache_from_out(out_dir)
     log_path = f"{outprefix}.pca.log"
     logger = setup_logging(log_path)
+    log_path = get_log_path(logger) or log_path
     setattr(logger, "_janusx_pca_verbose", bool(getattr(args, "verbose", False)))
     apply_blas_thread_env(int(args.thread))
     set_rust_blas_threads(int(args.thread))

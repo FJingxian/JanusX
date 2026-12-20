@@ -14,7 +14,7 @@ from janusx._plink import normalize_plink_prefix, pvar_path_for_prefix
 from ._common.cli_args import add_common_prefix_arg, add_common_runtime_args, resolve_common_runtime
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.config_render import emit_cli_config_and_log
-from ._common.log import setup_logging
+from ._common.log import get_log_path, setup_logging
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.reporting import (
     Column,
@@ -183,6 +183,7 @@ def main() -> int:
     output_path = f"{output_prefix}.xpclr.tsv"
     log_path = f"{output_prefix}.xpclr.log"
     logger = setup_logging(log_path)
+    log_path = get_log_path(logger) or log_path
 
     detected_threads = max(1, int(detect_effective_threads()))
     using_threads = int(args.thread)

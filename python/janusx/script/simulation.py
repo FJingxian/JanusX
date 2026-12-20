@@ -48,7 +48,7 @@ from ._common.genoio import determine_genotype_source_from_args as determine_gen
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.grmio import load_and_align_grm
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
-from ._common.log import setup_logging
+from ._common.log import get_log_path, setup_logging
 from ._common.pathcheck import (
     ensure_all_true,
     ensure_file_exists,
@@ -1982,6 +1982,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     log_path = f"{outprefix}.sim.log"
     logger = setup_logging(log_path)
+    log_path = get_log_path(logger) or log_path
 
     seed = int(args.seed) if args.seed is not None else int(time.time()) & 0x7FFFFFFF
     bimranges = [_parse_bimrange(x) for x in list(args.bimrange or [])]

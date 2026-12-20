@@ -26,7 +26,7 @@ from ._common.cli_args import (
 )
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.config_render import emit_cli_config_and_log
-from ._common.log import setup_logging
+from ._common.log import get_log_path, setup_logging
 from ._common.outprefix import validate_output_prefix_arg
 from ._common.pathcheck import format_path_for_display
 from ._common.reporting import (
@@ -731,6 +731,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     log_path = f"{out_prefix}.ct.log"
     logger = setup_logging(log_path)
+    log_path = get_log_path(logger) or log_path
 
     general_rows: list[tuple[str, object]] = [
         ("Genotype source", _describe_ct_source(args)),

@@ -39,7 +39,7 @@ from ._common.cli_args import (
     add_common_runtime_args,
     resolve_common_runtime,
 )
-from ._common.log import setup_logging
+from ._common.log import get_log_path, setup_logging
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.config_render import emit_cli_config_and_log
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
@@ -1702,6 +1702,7 @@ def main(argv: Optional[list[str]] = None) -> None:
 
     log_path = f"{output_stem}.postbsa.log"
     logger = setup_logging(log_path)
+    log_path = get_log_path(logger) or log_path
     apply_blas_thread_env(int(args.thread))
     try:
         args.palette_spec = _parse_palette_spec(args.palette)

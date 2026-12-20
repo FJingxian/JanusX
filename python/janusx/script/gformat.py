@@ -133,7 +133,7 @@ from ._common.genoio import (
     write_site_file,
 )
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
-from ._common.log import setup_logging
+from ._common.log import get_log_path, setup_logging
 from ._common.pathcheck import (
     ensure_all_true,
     ensure_file_exists,
@@ -2704,6 +2704,7 @@ def main() -> int:
     configure_genotype_cache_from_out(str(out_dir))
     log_path = f"{out_prefix}.gformat.log"
     logger = setup_logging(log_path)
+    log_path = get_log_path(logger) or log_path
     if thread_capped:
         logger.warning(
             f"Requested threads={requested_threads} exceeds detected available={detected_threads}; "

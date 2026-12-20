@@ -36,7 +36,7 @@ from janusx.script._common.cli_core import (
     minimal_help_epilog,
 )
 from janusx.script._common.config_render import emit_cli_config_and_log
-from janusx.script._common.log import setup_logging
+from janusx.script._common.log import get_log_path, setup_logging
 from janusx.script._common.outprefix import apply_output_prefix_compat
 from janusx.script._common.pathcheck import (
     ensure_all_true,
@@ -1045,6 +1045,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     os.makedirs(out_dir, mode=0o755, exist_ok=True)
     log_path = f"{outprefix}.postGARFIELD.log"
     logger = setup_logging(log_path)
+    log_path = get_log_path(logger) or log_path
 
     detected_threads = detect_effective_threads()
     requested_threads = int(args.thread)

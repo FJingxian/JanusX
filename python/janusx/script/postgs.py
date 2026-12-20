@@ -37,7 +37,7 @@ from janusx.script._common.pathcheck import (
     ensure_all_true,
     ensure_file_exists,
 )
-from janusx.script._common.log import setup_logging
+from janusx.script._common.log import get_log_path, setup_logging
 from janusx.script._common.outprefix import apply_output_prefix_compat
 from janusx.script._common.reporting import (
     Column,
@@ -1249,6 +1249,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     os.makedirs(out_dir, mode=0o755, exist_ok=True)
     log_path = f"{outprefix}.postgs.log"
     logger = setup_logging(log_path)
+    log_path = get_log_path(logger) or log_path
 
     fmts = _parse_formats(args.fmt)
     summary_dir = str(Path(args.json).resolve().parent)

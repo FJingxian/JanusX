@@ -48,7 +48,7 @@ from ._common.cli_args import (
     resolve_common_runtime,
 )
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
-from ._common.log import setup_logging
+from ._common.log import get_log_path, setup_logging
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.config_render import emit_cli_config_and_log
 from ._common.grmio import load_grm_matrix, read_id_file, resolve_grm_id_path
@@ -3244,6 +3244,7 @@ def main(argv: list[str] | None = None) -> None:
     os.makedirs(outdir, mode=0o755, exist_ok=True)
     log_path = f"{outprefix}.reml.log"
     logger = setup_logging(log_path)
+    log_path = get_log_path(logger) or log_path
 
     if not ensure_file_exists(logger, str(args.pheno), "Input phenotype file"):
         return

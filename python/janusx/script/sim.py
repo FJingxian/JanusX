@@ -9,7 +9,7 @@ from typing import Dict, Iterable, Iterator, List, Optional, Sequence
 import numpy as np
 
 from ._common.config_render import emit_cli_config_and_log
-from ._common.log import setup_logging
+from ._common.log import get_log_path, setup_logging
 from ._common.reporting import (
     Column,
     RunReporter,
@@ -1179,6 +1179,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     os.makedirs(outdir, exist_ok=True, mode=0o777)
     log_path = f"{outprefix}.sim.log"
     logger = setup_logging(log_path)
+    log_path = get_log_path(logger) or log_path
 
     nsnp = int(1e3 * int(args.nsnp_k))
     nidv = int(args.n_individuals)

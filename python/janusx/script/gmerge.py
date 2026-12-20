@@ -53,7 +53,7 @@ from ._common.genoio import (
 )
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.genocache import configure_genotype_cache_from_out
-from ._common.log import setup_logging
+from ._common.log import get_log_path, setup_logging
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.pathcheck import (
     ensure_all_true,
@@ -767,6 +767,7 @@ def main(log: bool = True) -> int:
 
     log_path = f"{outprefix}.merge.log"
     logger = setup_logging(log_path)
+    log_path = get_log_path(logger) or log_path
 
     final_format, final_output = _resolve_output(args.format_name, outdir, prefix)
 

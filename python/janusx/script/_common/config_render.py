@@ -1294,6 +1294,30 @@ def build_common_output_rows(
     return rows
 
 
+def _resolve_output_extra_log_rows(
+    logger: logging.Logger,
+    extra_rows: Optional[Sequence[object]],
+) -> Optional[Sequence[object]]:
+    if not extra_rows:
+        return extra_rows
+    from .log import get_log_path
+
+    actual_log_path = get_log_path(logger)
+    if not actual_log_path:
+        return extra_rows
+    resolved: list[object] = []
+    for row in extra_rows:
+        if (
+            isinstance(row, tuple)
+            and len(row) == 2
+            and str(row[0]).strip().lower() == "log file"
+        ):
+            resolved.append((row[0], actual_log_path))
+        else:
+            resolved.append(row)
+    return resolved
+
+
 def emit_cli_config_and_log(
     logger: logging.Logger,
     *,
@@ -1380,7 +1404,7 @@ def emit_cli_config_and_log(
         output_dir=output_dir,
         output_prefix=output_prefix,
         output_path=output_path,
-        extra_rows=output_extra_rows,
+        extra_rows=_resolve_output_extra_log_rows(logger, output_extra_rows),
     )
 
     emit_cli_configuration(

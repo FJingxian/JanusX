@@ -19,7 +19,7 @@ from ._common.cli_args import (
 )
 from ._common.config_render import emit_cli_config_and_log
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
-from ._common.log import get_log_spool_path, setup_logging
+from ._common.log import get_log_path, get_log_spool_path, setup_logging
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.pathcheck import format_path_for_display, safe_expanduser
 from ._common.progress import _emit_to_file_handlers
@@ -275,6 +275,7 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     log_path = f"{outprefix}.kstats.log"
     logger = setup_logging(log_path)
+    log_path = get_log_path(logger) or log_path
 
     emit_cli_config_and_log(
         logger,

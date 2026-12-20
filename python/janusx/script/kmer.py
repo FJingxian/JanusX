@@ -26,7 +26,7 @@ from ._common.cli_args import (
 from ._common.config_render import emit_cli_config_and_log
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
 from ._common.interrupt import force_exit
-from ._common.log import setup_logging
+from ._common.log import get_log_path, setup_logging
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.pathcheck import safe_expanduser
 from ._common.progress import _emit_to_file_handlers
@@ -369,6 +369,7 @@ def main() -> int:
         out_parent.mkdir(parents=True, exist_ok=True)
     log_path = f"{output_prefix}.kmer.log"
     logger = setup_logging(log_path)
+    log_path = get_log_path(logger) or log_path
 
     detected_threads = max(1, int(detect_effective_threads()))
     requested_threads = max(1, int(args.thread))

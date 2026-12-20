@@ -32,7 +32,7 @@ from ._common.config_render import emit_cli_config_and_log
 from ._common.genoio import determine_genotype_source
 from ._common.outprefix import apply_output_prefix_compat
 from ._common.cli_core import CliArgumentParser, cli_help_formatter, minimal_help_epilog
-from ._common.log import setup_logging
+from ._common.log import get_log_path, setup_logging
 from ._common.pathcheck import (
     ensure_all_true,
     ensure_file_exists,
@@ -998,6 +998,7 @@ def main() -> None:
     os.makedirs(out_dir, exist_ok=True)
     log_path = f"{outprefix}.gstats.log"
     logger = setup_logging(log_path)
+    log_path = get_log_path(logger) or log_path
 
     checks: list[bool] = []
     if args.bfile or args.pfile:

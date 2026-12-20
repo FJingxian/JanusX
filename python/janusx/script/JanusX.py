@@ -64,6 +64,8 @@ from rich.markup import escape as _rich_escape
 from rich.panel import Panel
 from rich.text import Text
 from janusx._optional_deps import format_missing_dependency_for_module
+import traceback
+from ._common.cli_core import print_cli_error, silence_broken_pipe
 from ._common.cli_theme import get_cli_theme, make_rich_console
 from ._common.interrupt import install_interrupt_handlers, force_exit
 from ._common.threads import apply_outer_thread_cap, detect_effective_threads
@@ -78,13 +80,15 @@ def _get_console():
 
 
 def _handle_broken_pipe() -> None:
-    try:
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, sys.stdout.fileno())
-        os.close(devnull)
-    except Exception:
-        pass
+    silence_broken_pipe()
     raise SystemExit(0)
+
+
+def _flush_stdout_safely() -> None:
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:
+        _handle_broken_pipe()
 _CLI_HELP_MAX_WIDTH = 100
 _CLI_HELP_KEY_WIDTH = 18
 _CLI_HELP_GAP = 2
@@ -425,15 +429,16 @@ def _suggest_module_names(name: str, limit: int = 1) -> list[str]:
 
 
 def _print_unknown_module_error(module_name: str) -> None:
-    theme = get_cli_theme()
-    console = _get_console()
     suggestions = _suggest_module_names(module_name)
-    console.print(
-        f"[{theme.error}]Error:[/{theme.error}] '{_rich_escape(str(module_name))}' is not a recognized JanusX module."
+    hint = (
+        f"Did you mean 'jx {suggestions[0]}'? Run 'jx -h' to list all modules."
+        if len(suggestions) == 1
+        else "Run 'jx -h' to list all available modules."
     )
-    if len(suggestions) == 1:
-        console.print("The most similar module is:")
-        console.print(f"    [{theme.key}]{_rich_escape(suggestions[0])}[/{theme.key}]")
+    print_cli_error(
+        f"'{module_name}' is not a recognized JanusX module.",
+        hint=hint,
+    )
 
 
 def _render_logo() -> Panel:
@@ -549,6 +554,7 @@ def _print_cli_help() -> None:
         parts.append(_render_module_section(title, rows))
     try:
         _get_console().print(Group(*parts))
+        _flush_stdout_safely()
     except BrokenPipeError:
         _handle_broken_pipe()
 
@@ -598,11 +604,9 @@ def main():
     mark_cli_entrypoint()
     _configure_stdio_utf8()
     install_interrupt_handlers()
-    theme = get_cli_theme()
     console = _get_console()
     if sys.version_info < (3, 10):
-        console.print(
-            f"[{theme.error}]Error:[/{theme.error}] "
+        print_cli_error(
             f"Python {sys.version_info.major}.{sys.version_info.minor} is not supported. "
             "JanusX requires Python >= 3.10."
         )
@@ -622,6 +626,7 @@ def main():
             try:
                 console.print(_render_logo())
                 console.print(_format_version_text().rstrip())
+                _flush_stdout_safely()
             except BrokenPipeError:
                 _handle_broken_pipe()
         elif sys.argv[1] in ('-device', '--device', 'device'):
@@ -629,25 +634,19 @@ def main():
 
             raise SystemExit(_device_mod.main(sys.argv[2:]))
         elif sys.argv[1] in _LAUNCHER_ONLY_FLAGS:
-            console.print(_render_logo())
             launcher_cmd = "jx " + " ".join(sys.argv[1:])
-            console.print(
-                f"[{theme.error}]Error:[/{theme.error}] `{_rich_escape(sys.argv[1])}` is launcher-only and not available in `jxpy`."
-            )
-            console.print(
-                f"[{theme.warning}]Please use launcher command:[/{theme.warning}] `{_rich_escape(launcher_cmd)}`"
+            print_cli_error(
+                f"`{sys.argv[1]}` is launcher-only and not available in `jxpy`.",
+                hint=f"Run `{launcher_cmd}` instead.",
             )
             raise SystemExit(2)
         else:
             module_name = sys.argv[1]
             if module_name in _LAUNCHER_ONLY_MODULES:
-                console.print(_render_logo())
                 launcher_cmd = "jx " + " ".join(sys.argv[1:])
-                console.print(
-                    f"[{theme.error}]Error:[/{theme.error}] module `{_rich_escape(module_name)}` is launcher-only and not available in `jxpy`."
-                )
-                console.print(
-                    f"[{theme.warning}]Please use launcher command:[/{theme.warning}] `{_rich_escape(launcher_cmd)}`"
+                print_cli_error(
+                    f"module `{module_name}` is launcher-only and not available in `jxpy`.",
+                    hint=f"Run `{launcher_cmd}` instead.",
                 )
                 raise SystemExit(2)
             if module_name in _MODULE_NAMES:
@@ -658,6 +657,11 @@ def main():
                 del sys.argv[1]
                 try:
                     result = _load_script_module(module_name).main()  # Process of target module
+                except BrokenPipeError:
+                    from janusx.script._common.log import finalize_logging
+
+                    finalize_logging(success=True)
+                    _handle_broken_pipe()
                 except ModuleNotFoundError as exc:
                     from janusx.script._common.log import finalize_logging
 
@@ -669,27 +673,30 @@ def main():
                     )
                     if msg is None:
                         raise
-                    console.print(_render_logo())
-                    console.print(f"[{theme.error}]Error:[/{theme.error}] {_rich_escape(str(msg))}")
+                    print_cli_error(str(msg))
                     raise SystemExit(1)
                 except SystemExit as exc:
                     from janusx.script._common.log import finalize_logging
+                    from janusx.script._common.progress import _emit_to_file_handlers
 
-                    # Preserve a useful terminal status in the active module
-                    # log before finalization.  Several utility modules use
-                    # ``raise SystemExit(1)`` for validation/native-worker
-                    # failures, which bypasses their normal Exception path.
-                    if exc.code not in (None, 0) and not getattr(
+                    if exc.code in (None, 0):
+                        _flush_stdout_safely()
+                        finalize_logging(success=True)
+                        raise
+                    # Record non-usage exits to active file logs only; never
+                    # spam stderr after argparse (status=2) or module errors.
+                    if exc.code != 2 and not getattr(
                         logging.getLogger(), "_janusx_finished_reported", False
                     ):
                         try:
-                            logging.getLogger().error(
-                                "JanusX module exited before completion (status=%s).",
-                                exc.code,
+                            _emit_to_file_handlers(
+                                logging.getLogger(),
+                                logging.ERROR,
+                                f"JanusX module exited before completion (status={exc.code}).",
                             )
                         except Exception:
                             pass
-                    finalize_logging(success=exc.code in (None, 0))
+                    finalize_logging(success=False)
                     raise
                 except KeyboardInterrupt:
                     from janusx.script._common.log import finalize_logging
@@ -701,31 +708,37 @@ def main():
                     # active spool; finalizing first would discard that log
                     # handler and leave only stderr output.
                     force_exit(130, "Interrupted by user (Ctrl+C).")
-                except BaseException:
+                except BaseException as exc:
                     from janusx.script._common.log import finalize_logging
+                    from janusx.script._common.progress import _emit_to_file_handlers
 
                     root_logger = logging.getLogger()
-                    if getattr(root_logger, "_janusx_finished_reported", False):
-                        if getattr(root_logger, "_janusx_verbose_reported", False):
-                            try:
-                                root_logger.exception(
-                                    "JanusX module exited with error (verbose traceback)."
-                                )
-                            except Exception:
-                                pass
-                        finalize_logging(success=False)
-                        raise SystemExit(1)
+                    debug_mode = bool(
+                        getattr(root_logger, "_janusx_verbose_reported", False)
+                        or str(os.environ.get("JANUSX_DEBUG", "")).strip().lower() in {"1", "true", "yes"}
+                    )
+                    tb_text = traceback.format_exc()
                     try:
-                        root_logger.exception(
-                            "JanusX module exited unexpectedly."
-                        )
+                        _emit_to_file_handlers(root_logger, logging.ERROR, tb_text.rstrip())
                     except Exception:
                         pass
+                    if not getattr(root_logger, "_janusx_finished_reported", False):
+                        print_cli_error(
+                            str(exc) or exc.__class__.__name__,
+                            hint=(None if debug_mode else "Re-run with -v or JANUSX_DEBUG=1 for full traceback."),
+                        )
+                    if debug_mode:
+                        try:
+                            sys.stderr.write(tb_text)
+                            sys.stderr.flush()
+                        except Exception:
+                            pass
                     finalize_logging(success=False)
-                    raise
+                    raise SystemExit(1)
                 else:
                     from janusx.script._common.log import finalize_logging
 
+                    _flush_stdout_safely()
                     finalize_logging(
                         success=not (isinstance(result, int) and result != 0)
                     )

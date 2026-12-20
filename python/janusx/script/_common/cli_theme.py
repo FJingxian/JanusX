@@ -150,16 +150,27 @@ def make_rich_console(*, file: Any = None, markup: bool = True) -> Any:
     """Create a Rich Console that strictly honors ``NO_COLOR`` and ``TERM=dumb``."""
     from rich.console import Console
 
+    class _JanusXConsole(Console):
+        def on_broken_pipe(self) -> None:
+            if self.file is sys.stdout:
+                try:
+                    devnull = os.open(os.devnull, os.O_WRONLY)
+                    os.dup2(devnull, sys.stdout.fileno())
+                    os.close(devnull)
+                except Exception:
+                    pass
+            raise SystemExit(0)
+
     target = sys.stdout if file is None else file
     if not colors_enabled(target):
-        return Console(
+        return _JanusXConsole(
             file=target,
             markup=markup,
             no_color=True,
             highlight=False,
             force_terminal=False,
         )
-    return Console(file=target, markup=markup)
+    return _JanusXConsole(file=target, markup=markup)
 
 
 def style_ansi(

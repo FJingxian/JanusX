@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import os
 import re
 import shutil
 import sys
@@ -21,8 +22,51 @@ _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 __all__ = [
     "CliArgumentParser",
     "cli_help_formatter",
+    "format_cli_error",
     "minimal_help_epilog",
+    "print_cli_error",
+    "silence_broken_pipe",
 ]
+
+
+def format_cli_error(
+    message: str,
+    *,
+    hint: str | None = None,
+    stream: Any = None,
+) -> str:
+    """Format a standardized CLI error (and optional hint) using the active theme."""
+    target = sys.stderr if stream is None else stream
+    prefix = style_ansi("error", "Error:", stream=target)
+    lines = [f"{prefix} {str(message).strip()}"]
+    if hint and str(hint).strip():
+        hint_prefix = style_ansi("warning", "Hint:", stream=target)
+        lines.append(f"{hint_prefix}  {str(hint).strip()}")
+    return "\n".join(lines)
+
+
+def print_cli_error(
+    message: str,
+    *,
+    hint: str | None = None,
+    stream: Any = None,
+) -> None:
+    """Print a standardized CLI error (and optional hint) to stderr."""
+    target = sys.stderr if stream is None else stream
+    try:
+        print(format_cli_error(message, hint=hint, stream=target), file=target, flush=True)
+    except BrokenPipeError:
+        pass
+
+
+def silence_broken_pipe() -> None:
+    """Redirect stdout to /dev/null so interpreter shutdown does not exit 120."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.close(devnull)
+    except Exception:
+        pass
 
 
 def _heading_orange(text: str) -> str:
@@ -187,9 +231,25 @@ class CliArgumentParser(argparse.ArgumentParser):
                     self.error(str(exc))
         return parsed, extras
 
+    def print_help(self, file=None):
+        target = sys.stdout if file is None else file
+        try:
+            super().print_help(target)
+            target.flush()
+        except BrokenPipeError:
+            if target is sys.stdout:
+                silence_broken_pipe()
+            raise SystemExit(0)
+
     def error(self, message):
-        self.print_usage(sys.stderr)
-        self.exit(2, f"Error: {message}\n")
+        prog = str(self.prog or "jx").strip()
+        help_flag = "-help" if prog == "jx view" else "-h"
+        msg = format_cli_error(
+            str(message),
+            hint=f"Run '{prog} {help_flag}' for usage and available options.",
+            stream=sys.stderr,
+        )
+        self.exit(2, f"{msg}\n")
 
 
 def minimal_help_epilog(examples: Sequence[str]) -> str:

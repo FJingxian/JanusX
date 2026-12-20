@@ -72,62 +72,25 @@ def is_verbose_debug() -> bool:
     return bool(_VERBOSE_DEBUG_ENABLED)
 
 
+from .cli_theme import get_cli_theme, is_light_terminal, make_rich_console
+
+
 def _is_light_terminal() -> bool:
-    """
-    Best-effort light-background terminal detection.
-
-    Priority:
-    1) Explicit override via JANUSX_TERM_BG=light|dark
-    2) COLORFGBG (use last numeric token as background index)
-    """
-    forced = str(os.environ.get("JANUSX_TERM_BG", "")).strip().lower()
-    if forced in {"light", "white", "1", "true", "yes", "on"}:
-        return True
-    if forced in {"dark", "black", "0", "false", "no", "off"}:
-        return False
-
-    cfgbg = str(os.environ.get("COLORFGBG", "")).strip()
-    if cfgbg != "":
-        tokens = (
-            cfgbg.replace(";", " ")
-            .replace(":", " ")
-            .replace(",", " ")
-            .split()
-        )
-        ints: list[int] = []
-        for tok in tokens:
-            try:
-                ints.append(int(tok))
-            except Exception:
-                continue
-        if len(ints) > 0:
-            bg = int(ints[-1])
-            # ANSI palette convention: 0-7 dark, 8-15 bright.
-            # Treat bright backgrounds as light terminals.
-            return bool(bg >= 7)
-
-    # Conservative default: dark theme keeps existing CLI look.
-    return False
+    """Delegate light-background terminal detection to the shared CLI theme."""
+    return is_light_terminal()
 
 
 def get_config_color_styles() -> dict[str, str]:
     """
-    Return high-contrast style tokens for config panels.
+    Return high-contrast style tokens for config panels from the shared CLI theme.
     """
-    if _is_light_terminal():
-        return {
-            "title": "bold",
-            "key": "bold blue",
-            "value": "default",
-            "section": "bold blue",
-            "border": "blue",
-        }
+    theme = get_cli_theme()
     return {
-        "title": "bold",
-        "key": "bold cyan",
-        "value": "default",
-        "section": "bold cyan",
-        "border": "green",
+        "title": theme.title,
+        "key": theme.key,
+        "value": theme.text,
+        "section": theme.section,
+        "border": theme.brand_border,
     }
 
 
@@ -554,7 +517,7 @@ def _render_rich_panel(
         assert box is not None
 
         styles = get_config_color_styles()
-        console = Console(markup=False, file=target_stream)
+        console = make_rich_console(file=target_stream, markup=False)
         # Keep panel strictly inside the actual terminal width so right borders
         # never wrap or misalign.
         effective_max = min(max(40, int(line_max_chars)), max(40, int(console.width) - 4))

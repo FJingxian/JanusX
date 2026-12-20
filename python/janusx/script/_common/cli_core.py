@@ -5,15 +5,14 @@ Core CLI parser and help-formatting utilities for JanusX entrypoints.
 from __future__ import annotations
 
 import argparse
-import os
 import shutil
 import sys
 from pathlib import Path
 from typing import Any, Sequence
 
+from .cli_theme import style_ansi
+
 _CITATION_URL = "https://github.com/FJingxian/JanusX/"
-_ORANGE_ANSI = "\033[38;5;208m"
-_RESET_ANSI = "\033[0m"
 
 __all__ = [
     "CliArgumentParser",
@@ -23,13 +22,7 @@ __all__ = [
 
 
 def _heading_orange(text: str) -> str:
-    if os.environ.get("NO_COLOR"):
-        return text
-    if str(os.environ.get("TERM", "")).lower() == "dumb":
-        return text
-    if bool(getattr(sys.stdout, "isatty", lambda: False)()):
-        return f"{_ORANGE_ANSI}{text}{_RESET_ANSI}"
-    return text
+    return style_ansi("accent", text)
 
 
 def _format_help_group_name(text: str) -> str:

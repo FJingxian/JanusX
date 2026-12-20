@@ -386,9 +386,12 @@ def _format_nvidia_smi_table(payload: dict[str, Any], *, width: int | None = Non
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    from janusx.script._common.cli_core import CliArgumentParser, cli_help_formatter
+
+    parser = CliArgumentParser(
         prog="jx -device",
         description="Inspect available CPU/GPU/NPU compute devices (nvidia-smi-style summary).",
+        formatter_class=cli_help_formatter(),
     )
     parser.add_argument(
         "-show",

@@ -59,10 +59,12 @@ from datetime import date
 from pathlib import Path
 from importlib.metadata import version, PackageNotFoundError
 from rich import box
-from rich.console import Console, Group
+from rich.console import Group
+from rich.markup import escape as _rich_escape
 from rich.panel import Panel
 from rich.text import Text
 from janusx._optional_deps import format_missing_dependency_for_module
+from ._common.cli_theme import get_cli_theme, make_rich_console
 from ._common.interrupt import install_interrupt_handlers, force_exit
 from ._common.threads import apply_outer_thread_cap, detect_effective_threads
 try:
@@ -70,7 +72,19 @@ try:
 except PackageNotFoundError:
     v = "0.0.0"
 
-_CONSOLE = Console()
+
+def _get_console():
+    return make_rich_console()
+
+
+def _handle_broken_pipe() -> None:
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.close(devnull)
+    except Exception:
+        pass
+    raise SystemExit(0)
 _CLI_HELP_MAX_WIDTH = 100
 _CLI_HELP_KEY_WIDTH = 18
 _CLI_HELP_GAP = 2
@@ -411,21 +425,26 @@ def _suggest_module_names(name: str, limit: int = 1) -> list[str]:
 
 
 def _print_unknown_module_error(module_name: str) -> None:
+    theme = get_cli_theme()
+    console = _get_console()
     suggestions = _suggest_module_names(module_name)
-    _CONSOLE.print(f"[bold red]Error:[/bold red] '{module_name}' is not a recognized JanusX module.")
+    console.print(
+        f"[{theme.error}]Error:[/{theme.error}] '{_rich_escape(str(module_name))}' is not a recognized JanusX module."
+    )
     if len(suggestions) == 1:
-        _CONSOLE.print("The most similar module is:")
-        _CONSOLE.print(f"    [green]{suggestions[0]}[/green]")
+        console.print("The most similar module is:")
+        console.print(f"    [{theme.key}]{_rich_escape(suggestions[0])}[/{theme.key}]")
 
 
 def _render_logo() -> Panel:
-    logo = Text(__logo__.strip("\n"), style="bold green")
-    return Panel.fit(logo, border_style="green", padding=(0, 1))
+    theme = get_cli_theme()
+    logo = Text(__logo__.strip("\n"), style=theme.brand)
+    return Panel.fit(logo, border_style=theme.brand_border, padding=(0, 1))
 
 
 def _help_panel_width() -> int:
     try:
-        width = int(_CONSOLE.size.width)
+        width = int(_get_console().size.width)
     except Exception:
         width = _CLI_HELP_MAX_WIDTH
     if width <= 0:
@@ -438,11 +457,12 @@ def _help_content_width() -> int:
 
 
 def _render_help_header() -> Panel:
+    theme = get_cli_theme()
     build_date, _ = _resolve_build_info()
-    title = Text(f"JanusX (v{v}  {build_date})", style="bold green", justify="center")
+    title = Text(f"JanusX (v{v}  {build_date})", style=theme.brand, justify="center")
     return Panel(
         title,
-        border_style="green",
+        border_style=theme.brand_border,
         box=box.ROUNDED,
         padding=(0, 1),
         width=_help_panel_width(),
@@ -452,11 +472,14 @@ def _render_help_header() -> Panel:
 def _render_help_text(
     rows: list[tuple[str, str]],
     *,
-    key_style: str = "bold green",
-    desc_style: str = "white",
+    key_style: str | None = None,
+    desc_style: str | None = None,
     first_key_style: str | None = None,
     first_desc_style: str | None = None,
 ) -> Text:
+    theme = get_cli_theme()
+    resolved_key_style = theme.key if key_style is None else key_style
+    resolved_desc_style = theme.text if desc_style is None else desc_style
     text = Text()
     content_width = _help_content_width()
     key_width = int(_CLI_HELP_KEY_WIDTH)
@@ -465,8 +488,8 @@ def _render_help_text(
     for idx, (key_raw, desc_raw) in enumerate(rows):
         key = str(key_raw)
         desc = str(desc_raw)
-        key_row_style = first_key_style if idx == 0 and first_key_style is not None else key_style
-        desc_row_style = first_desc_style if idx == 0 and first_desc_style is not None else desc_style
+        key_row_style = first_key_style if idx == 0 and first_key_style is not None else resolved_key_style
+        desc_row_style = first_desc_style if idx == 0 and first_desc_style is not None else resolved_desc_style
         wrapped = textwrap.wrap(
             desc,
             width=desc_width,
@@ -484,11 +507,12 @@ def _render_help_text(
 
 
 def _render_module_section(title: str, rows: list[tuple[str, str]]) -> Panel:
+    theme = get_cli_theme()
     return Panel(
         _render_help_text([(str(key), str(desc)) for key, desc in rows]),
-        title=f"[bold blue]{title}[/bold blue]",
+        title=f"[{theme.group}]{title}[/{theme.group}]",
         title_align="left",
-        border_style="blue",
+        border_style=theme.group_border,
         box=box.ROUNDED,
         padding=(0, 1),
         width=_help_panel_width(),
@@ -496,6 +520,7 @@ def _render_module_section(title: str, rows: list[tuple[str, str]]) -> Panel:
 
 
 def _print_cli_help() -> None:
+    theme = get_cli_theme()
     parts: list[object] = [
         _render_help_header(),
         Panel(
@@ -505,16 +530,16 @@ def _print_cli_help() -> None:
                         ("Usage", "jx [flags]"),
                         ("", "jx [module] -h"),
                     ],
-                    first_key_style="bold orange3",
-                    first_desc_style="bold green",
-                    desc_style="bold green",
+                    first_key_style=theme.accent,
+                    first_desc_style=theme.key,
+                    desc_style=theme.key,
                 ),
                 Text(""),
                 _render_help_text([(str(key), str(desc)) for key, desc in _CLI_FLAGS]),
             ),
-            title="[bold orange3]CLI[/bold orange3]",
+            title=f"[{theme.accent}]CLI[/{theme.accent}]",
             title_align="left",
-            border_style="orange3",
+            border_style=theme.accent_border,
             box=box.ROUNDED,
             padding=(0, 1),
             width=_help_panel_width(),
@@ -522,7 +547,10 @@ def _print_cli_help() -> None:
     ]
     for title, rows in _CLI_MODULE_SECTIONS:
         parts.append(_render_module_section(title, rows))
-    _CONSOLE.print(Group(*parts))
+    try:
+        _get_console().print(Group(*parts))
+    except BrokenPipeError:
+        _handle_broken_pipe()
 
 
 def _print_help() -> None:
@@ -570,9 +598,11 @@ def main():
     mark_cli_entrypoint()
     _configure_stdio_utf8()
     install_interrupt_handlers()
+    theme = get_cli_theme()
+    console = _get_console()
     if sys.version_info < (3, 10):
-        _CONSOLE.print(
-            "[bold red]Error:[/bold red] "
+        console.print(
+            f"[{theme.error}]Error:[/{theme.error}] "
             f"Python {sys.version_info.major}.{sys.version_info.minor} is not supported. "
             "JanusX requires Python >= 3.10."
         )
@@ -589,29 +619,36 @@ def main():
         if sys.argv[1] == '-h' or sys.argv[1] == '--help':
             _print_help()
         elif sys.argv[1] == '-v' or sys.argv[1] == '--version':
-            _CONSOLE.print(_render_logo())
-            _CONSOLE.print(_format_version_text().rstrip())
+            try:
+                console.print(_render_logo())
+                console.print(_format_version_text().rstrip())
+            except BrokenPipeError:
+                _handle_broken_pipe()
         elif sys.argv[1] in ('-device', '--device', 'device'):
             from . import device as _device_mod
 
             raise SystemExit(_device_mod.main(sys.argv[2:]))
         elif sys.argv[1] in _LAUNCHER_ONLY_FLAGS:
-            _CONSOLE.print(_render_logo())
+            console.print(_render_logo())
             launcher_cmd = "jx " + " ".join(sys.argv[1:])
-            _CONSOLE.print(
-                f"[bold red]Error:[/bold red] `{sys.argv[1]}` is launcher-only and not available in `jxpy`."
+            console.print(
+                f"[{theme.error}]Error:[/{theme.error}] `{_rich_escape(sys.argv[1])}` is launcher-only and not available in `jxpy`."
             )
-            _CONSOLE.print(f"[yellow]Please use launcher command:[/yellow] `{launcher_cmd}`")
+            console.print(
+                f"[{theme.warning}]Please use launcher command:[/{theme.warning}] `{_rich_escape(launcher_cmd)}`"
+            )
             raise SystemExit(2)
         else:
             module_name = sys.argv[1]
             if module_name in _LAUNCHER_ONLY_MODULES:
-                _CONSOLE.print(_render_logo())
+                console.print(_render_logo())
                 launcher_cmd = "jx " + " ".join(sys.argv[1:])
-                _CONSOLE.print(
-                    f"[bold red]Error:[/bold red] module `{module_name}` is launcher-only and not available in `jxpy`."
+                console.print(
+                    f"[{theme.error}]Error:[/{theme.error}] module `{_rich_escape(module_name)}` is launcher-only and not available in `jxpy`."
                 )
-                _CONSOLE.print(f"[yellow]Please use launcher command:[/yellow] `{launcher_cmd}`")
+                console.print(
+                    f"[{theme.warning}]Please use launcher command:[/{theme.warning}] `{_rich_escape(launcher_cmd)}`"
+                )
                 raise SystemExit(2)
             if module_name in _MODULE_NAMES:
                 _apply_early_device_env_from_cli(sys.argv[2:])
@@ -632,8 +669,8 @@ def main():
                     )
                     if msg is None:
                         raise
-                    _CONSOLE.print(_render_logo())
-                    _CONSOLE.print(f"[bold red]Error:[/bold red] {msg}")
+                    console.print(_render_logo())
+                    console.print(f"[{theme.error}]Error:[/{theme.error}] {_rich_escape(str(msg))}")
                     raise SystemExit(1)
                 except SystemExit as exc:
                     from janusx.script._common.log import finalize_logging

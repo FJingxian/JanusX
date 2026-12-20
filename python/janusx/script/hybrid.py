@@ -906,6 +906,7 @@ def main() -> int:
         ],
         output_prefix=out_prefix,
         output_path=output_display,
+        include_vram_limit=False,
         default_prog="jx hybrid",
         line_max_chars=60,
     )

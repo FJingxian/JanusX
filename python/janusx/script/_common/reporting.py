@@ -32,6 +32,7 @@ try:
 except Exception:  # pragma: no cover - Windows
     resource = None  # type: ignore[assignment]
 
+from .cli_theme import colors_enabled
 from .pathcheck import format_path_for_display
 from .progress import (
     _emit_to_file_handlers,
@@ -334,6 +335,7 @@ def emit_run_footer(
     summary_rows: Optional[Sequence[tuple[str, str]]] = None,
     extra_stats: Optional[Sequence[tuple[str, Any]]] = None,
     interactive: bool = False,
+    use_color: Optional[bool] = None,
     write_console=None,
     write_log=None,
     loggers: Sequence[logging.Logger] = (),
@@ -347,13 +349,21 @@ def emit_run_footer(
     rows.append(("Total time", format_elapsed(max(0.0, float(total_wall_s)))))
     rows.append(("Finished at", format_timestamp_with_tz(finished_at)))
 
+    resolved_color = bool(interactive and colors_enabled()) if use_color is None else bool(use_color)
+
     if write_console is not None:
-        res_title = f"{_ANSI_BOLD}Results{_ANSI_RESET}" if interactive else "Results"
+        res_title = f"{_ANSI_BOLD}Results{_ANSI_RESET}" if resolved_color else "Results"
+        term_cols = max(20, shutil.get_terminal_size((110, 24)).columns)
+        rule_w = min(term_cols, 56) if interactive else 56
         write_console(f"\n{res_title}")
-        write_console(("─" * 56) if interactive else ("-" * 56))
+        write_console(("─" * rule_w) if interactive else ("-" * rule_w))
         label_w = max((display_width(k) for k, _ in rows), default=16) + 2
+        max_val_w = max(10, term_cols - label_w) if interactive else 0
         for k, v in rows:
-            write_console(f"{ljust_display(k, label_w)}{v}")
+            val_str = str(v)
+            if interactive and max_val_w > 0 and display_width(val_str) > max_val_w:
+                val_str = RunReporter._abbreviate_prep_message(val_str, max_val_w)
+            write_console(f"{ljust_display(k, label_w)}{val_str}")
 
         if status_norm != "SUCCESS":
             write_console("")
@@ -366,7 +376,7 @@ def emit_run_footer(
                 detail = f" ({error})" if error else ""
                 status_line = f"{module} failed{detail}"
             if interactive:
-                print_failure(status_line, force_color=True)
+                print_failure(status_line, force_color=resolved_color)
             else:
                 write_console(f"FAIL  {status_line}")
 
@@ -1687,6 +1697,7 @@ class RunReporter:
             interactive=interactive,
         )
         self.interactive = (self.progress_mode == "live")
+        self.use_color = colors_enabled(self._target_console_stream())
         self.artifacts = ArtifactRegistry()
         self.tasks: list[TaskRecord] = []
 
@@ -1719,7 +1730,7 @@ class RunReporter:
         self._console_sep: str = "  "
         self._spinner = _InlineSpinner(
             enabled=self.interactive,
-            color=self.interactive,
+            color=self.use_color,
             stream=self._console_stream,
         )
         _self_ref = weakref.ref(self)
@@ -2059,9 +2070,9 @@ class RunReporter:
             self._prep_start_ts = time.monotonic()
         self._attach_file_guard()
         self._write_log("\n[ Preparation ]")
-        title = f"{_ANSI_BOLD}Preparation{_ANSI_RESET}" if self.interactive else "Preparation"
+        title = f"{_ANSI_BOLD}Preparation{_ANSI_RESET}" if self.use_color else "Preparation"
         self._write_console(f"\n{title}")
-        self._write_console(("─" * 56) if self.interactive else ("-" * 56))
+        self._write_console(("─" * self._console_rule_width(56)) if self.interactive else ("-" * 56))
 
     @staticmethod
     def _abbreviate_prep_message(message: str, max_w: int) -> str:
@@ -2132,7 +2143,8 @@ class RunReporter:
                 self._spinner.stop()
             term_cols = max(20, shutil.get_terminal_size((110, 24)).columns)
             disp_msg = self._abbreviate_prep_message(message, max(10, term_cols - 2))
-            self._write_console(f"{_ANSI_GREEN}✔{_ANSI_RESET} {disp_msg}")
+            mark = f"{_ANSI_GREEN}✔{_ANSI_RESET}" if self.use_color else "✔"
+            self._write_console(f"{mark} {disp_msg}")
         else:
             self._write_console(f"  INFO  {message}")
         self._write_log(f"  INFO  {log_message if log_message else message}")
@@ -2147,7 +2159,8 @@ class RunReporter:
                 self._spinner.stop()
             term_cols = max(20, shutil.get_terminal_size((110, 24)).columns)
             disp_msg = self._abbreviate_prep_message(message, max(10, term_cols - 2))
-            self._write_console(f"{_ANSI_CYAN}ℹ{_ANSI_RESET} {disp_msg}")
+            mark = f"{_ANSI_CYAN}ℹ{_ANSI_RESET}" if self.use_color else "ℹ"
+            self._write_console(f"{mark} {disp_msg}")
         else:
             self._write_console(f"  INFO  {message}")
         self._write_log(f"  INFO  {message}")
@@ -2398,13 +2411,13 @@ class RunReporter:
         if self.interactive:
             self._table_header_printed = True
             header_label = self._table_header_label()
-            title = f"{_ANSI_BOLD}{header_label}{_ANSI_RESET}"
+            title = f"{_ANSI_BOLD}{header_label}{_ANSI_RESET}" if self.use_color else header_label
             self._write_console(f"\n{title}")
             line_w = sum(self._console_widths) + len(self._console_sep) * max(0, len(self._console_widths) - 1)
             rule = "─" * self._console_rule_width(56, line_w)
             self._write_console(rule)
             hdr_row = self._format_header_row(self._console_columns, self._console_widths)
-            self._write_console(f"{_ANSI_DIM}{hdr_row}{_ANSI_RESET}")
+            self._write_console(f"{_ANSI_DIM}{hdr_row}{_ANSI_RESET}" if self.use_color else hdr_row)
             self._write_console(rule)
         else:
             self._write_console("\nTask Execution")
@@ -2481,7 +2494,7 @@ class RunReporter:
             vals,
             self._console_columns,
             self._console_widths,
-            colorize=self.interactive,
+            colorize=self.use_color,
         )
         self._spinner.write_above(line)
 
@@ -2663,7 +2676,7 @@ class RunReporter:
                     row_vals,
                     self._console_columns,
                     self._console_widths,
-                    colorize=True,
+                    colorize=self.use_color,
                 )
                 self._write_console(line)
             else:
@@ -2851,7 +2864,7 @@ class RunReporter:
                     svals,
                     self._console_columns,
                     self._console_widths,
-                    colorize=True,
+                    colorize=self.use_color,
                 )
                 self._write_console(sline)
         rec = TaskRecord(
@@ -3009,10 +3022,12 @@ class RunReporter:
 
         if self._warnings:
             if self.interactive:
-                self._write_console(f"\n{_ANSI_BOLD}Warnings{_ANSI_RESET}")
+                warn_title = f"{_ANSI_BOLD}Warnings{_ANSI_RESET}" if self.use_color else "Warnings"
+                warn_mark = f"{_ANSI_YELLOW}!{_ANSI_RESET}" if self.use_color else "!"
+                self._write_console(f"\n{warn_title}")
                 self._write_console("─" * self._console_rule_width(56))
                 for wmsg in self._warnings:
-                    self._write_console(f"{_ANSI_YELLOW}!{_ANSI_RESET} {wmsg}")
+                    self._write_console(f"{warn_mark} {wmsg}")
             else:
                 self._write_console("\nWarnings")
                 self._write_console("-" * 56)
@@ -3100,6 +3115,7 @@ class RunReporter:
             summary_rows=summary_rows,
             extra_stats=resolved_extra_stats,
             interactive=self.interactive,
+            use_color=self.use_color,
             write_console=self._write_console,
             write_log=self._write_log,
             loggers=loggers_to_flush,

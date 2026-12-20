@@ -370,16 +370,22 @@ def get_rich_spinner_name() -> str:
     return _resolve_spinner_name(JANUSX_SPINNER_NAME)
 
 
+def _progress_colors_enabled(*, force_color: bool = False) -> bool:
+    if os.environ.get("NO_COLOR") is not None:
+        return False
+    if os.environ.get("TERM", "").strip().lower() == "dumb":
+        return False
+    if force_color:
+        return True
+    from .cli_theme import colors_enabled
+
+    return colors_enabled(sys.stdout)
+
+
 def _console_for_print(*, force_color: bool) -> Optional["Console"]:
     if not _HAS_RICH:
         return None
-    # Rich honors NO_COLOR even when force_terminal is set, while the plain
-    # fallback below deliberately emits ANSI when force_color=True. Keep the
-    # explicit force_color behavior consistent across both backends.
-    if force_color and os.environ.get("NO_COLOR") is not None:
-        return None
-    is_tty = stdout_is_tty()
-    if not (is_tty or force_color):
+    if not _progress_colors_enabled(force_color=force_color):
         return None
     try:
         return Console(force_terminal=bool(force_color), no_color=False)
@@ -398,14 +404,15 @@ def print_success(message: str, *, force_color: bool = False) -> None:
         _safe_print(msg)
         return
     line = f"{_SUCCESS_SYMBOL} {msg}" if msg != "" else f"{_SUCCESS_SYMBOL}"
-    console = _console_for_print(force_color=bool(force_color))
+    use_color = _progress_colors_enabled(force_color=bool(force_color))
+    console = _console_for_print(force_color=bool(force_color)) if use_color else None
     if console is not None:
         try:
             console.print(f"[green]{line}[/green]")
             return
         except Exception:
             pass
-    if stdout_is_tty() or bool(force_color):
+    if use_color:
         _safe_print(f"{_GREEN}{line}{_RESET}")
     else:
         _safe_print(line)
@@ -419,14 +426,15 @@ def print_failure(message: str, *, force_color: bool = False) -> None:
         print_skipped(msg, force_color=bool(force_color))
         return
     line = f"{_FAIL_SYMBOL} {msg}" if msg != "" else f"{_FAIL_SYMBOL}"
-    console = _console_for_print(force_color=bool(force_color))
+    use_color = _progress_colors_enabled(force_color=bool(force_color))
+    console = _console_for_print(force_color=bool(force_color)) if use_color else None
     if console is not None:
         try:
             console.print(f"[red]{line}[/red]")
             return
         except Exception:
             pass
-    if stdout_is_tty() or bool(force_color):
+    if use_color:
         _safe_print(f"{_RED}{line}{_RESET}")
     else:
         _safe_print(line)
@@ -439,14 +447,15 @@ def print_warning(message: str, *, force_color: bool = False) -> None:
     msg = str(msg)
     body = msg if msg.startswith("Warning: ") else f"Warning: {msg}"
     line = f"{_WARN_SYMBOL} {body}"
-    console = _console_for_print(force_color=bool(force_color))
+    use_color = _progress_colors_enabled(force_color=bool(force_color))
+    console = _console_for_print(force_color=bool(force_color)) if use_color else None
     if console is not None:
         try:
             console.print(f"[yellow]{line}[/yellow]")
             return
         except Exception:
             pass
-    if stdout_is_tty() or bool(force_color):
+    if use_color:
         _safe_print(f"{_YELLOW}{line}{_RESET}")
     else:
         _safe_print(line)
@@ -457,14 +466,15 @@ def print_skipped(message: str, *, force_color: bool = False) -> None:
     if leading:
         _safe_write(leading)
     line = f"{_SUCCESS_SYMBOL} {msg}" if msg != "" else f"{_SUCCESS_SYMBOL}"
-    console = _console_for_print(force_color=bool(force_color))
+    use_color = _progress_colors_enabled(force_color=bool(force_color))
+    console = _console_for_print(force_color=bool(force_color)) if use_color else None
     if console is not None:
         try:
             console.print(f"[yellow]{line}[/yellow]")
             return
         except Exception:
             pass
-    if stdout_is_tty() or bool(force_color):
+    if use_color:
         _safe_print(f"{_YELLOW}{line}{_RESET}")
     else:
         _safe_print(line)

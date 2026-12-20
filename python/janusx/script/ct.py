@@ -514,8 +514,13 @@ def _load_ct_phenotype(
         id_col=1 if plink_ids else 0,
     )
     phenotype.index = phenotype.index.astype(str)
+    rep = getattr(logger, "_janusx_run_reporter", None)
     if plink_ids:
-        logger.info("Using phenotype column 2 (IID) as sample IDs from the FID/IID table.")
+        msg = "Using phenotype column 2 (IID) as sample IDs from the FID/IID table."
+        if rep is not None:
+            rep.log_info(msg)
+        else:
+            logger.info(msg)
         return phenotype
     source_set = set(_unique_ids(source_ids, "genotype source"))
     overlap = len(source_set.intersection(phenotype.index))
@@ -533,7 +538,11 @@ def _load_ct_phenotype(
     iid_phenotype.index = iid_phenotype.index.astype(str)
     if not source_set.intersection(iid_phenotype.index):
         return phenotype
-    logger.warning("No CT samples matched phenotype column 1; using column 2 (IID) as sample IDs.")
+    warn_msg = "No CT samples matched phenotype column 1; using column 2 (IID) as sample IDs."
+    if rep is not None:
+        rep.warn(warn_msg)
+    else:
+        logger.warning(warn_msg)
     return iid_phenotype
 
 
@@ -757,6 +766,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args=args,
         sections=[("General", general_rows)],
         using_threads=int(args.thread),
+        include_vram_limit=False,
         output_prefix=out_prefix,
         default_prog="jx ct",
         line_max_chars=60,
@@ -783,6 +793,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_start_ts=t_wall_start,
         progress_mode=getattr(args, "progress", None),
     )
+    setattr(logger, "_janusx_run_reporter", reporter)
 
     peak_rss_bytes: int | None = None
 
@@ -814,6 +825,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             error=run_error,
             extra_stats=build_rss_stats(task_sampled_peak_bytes=peak_rss_bytes),
         )
+        if getattr(logger, "_janusx_run_reporter", None) is reporter:
+            try:
+                delattr(logger, "_janusx_run_reporter")
+            except Exception:
+                setattr(logger, "_janusx_run_reporter", None)
     return exit_code
 
 

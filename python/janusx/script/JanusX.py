@@ -616,7 +616,7 @@ def main():
         if launcher_exe:
             os.environ["JANUSX_EXECUTABLE"] = launcher_exe
     if len(sys.argv) > 1:
-        if sys.argv[1] == '-h' or sys.argv[1] == '--help':
+        if sys.argv[1] in ('-h', '--help', '-help'):
             _print_help()
         elif sys.argv[1] == '-v' or sys.argv[1] == '--version':
             try:

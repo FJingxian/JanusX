@@ -5,14 +5,18 @@ Core CLI parser and help-formatting utilities for JanusX entrypoints.
 from __future__ import annotations
 
 import argparse
+import inspect
+import re
 import shutil
 import sys
+import textwrap
 from pathlib import Path
 from typing import Any, Sequence
 
 from .cli_theme import style_ansi
 
 _CITATION_URL = "https://github.com/FJingxian/JanusX/"
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 __all__ = [
     "CliArgumentParser",
@@ -61,6 +65,36 @@ def cli_help_formatter() -> type[argparse.HelpFormatter]:
                 heading = _heading_orange(_format_help_group_name(heading))
             super().start_section(heading)
 
+        def _fill_text(self, text: str, width: int, indent: str) -> str:
+            max_w = max(20, int(width))
+            out_lines: list[str] = []
+            for raw_line in text.splitlines():
+                if not raw_line.strip():
+                    out_lines.append("")
+                    continue
+                plain = _ANSI_RE.sub("", raw_line)
+                if len(indent) + len(plain) <= max_w or "\x1b[" in raw_line:
+                    out_lines.append(f"{indent}{raw_line}")
+                    continue
+                lead_len = len(raw_line) - len(raw_line.lstrip(" "))
+                lead_ws = raw_line[:lead_len]
+                body = raw_line[lead_len:]
+                initial = f"{indent}{lead_ws}"
+                if body.startswith("jx ") or body.startswith(("- ", "* ", "• ")):
+                    subsequent = initial + "  "
+                else:
+                    subsequent = initial
+                wrapped = textwrap.wrap(
+                    body,
+                    width=max_w,
+                    initial_indent=initial,
+                    subsequent_indent=subsequent,
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+                out_lines.extend(wrapped if wrapped else [f"{indent}{raw_line}"])
+            return "\n".join(out_lines)
+
     return _Formatter
 
 
@@ -102,6 +136,8 @@ class CliArgumentParser(argparse.ArgumentParser):
 
     def __init__(self, *args, **kwargs):
         kwargs.setdefault("allow_abbrev", False)
+        if "color" in inspect.signature(argparse.ArgumentParser.__init__).parameters:
+            kwargs.setdefault("color", False)
         super().__init__(*args, **kwargs)
 
     def _get_option_tuples(self, option_string):

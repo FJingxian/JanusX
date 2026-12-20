@@ -1204,10 +1204,13 @@ def build_common_runtime_rows(
     if include_ram_limit:
         rows.append(("RAM limit", ram_disp))
 
+    has_gpu_cli_arg = args is not None and (
+        hasattr(args, "vram_limit") or hasattr(args, "device")
+    )
     show_vram = (
         bool(include_vram_limit)
         if include_vram_limit is not None
-        else bool(include_device or (effective_device is not None))
+        else bool(include_device or (device is not None) or has_gpu_cli_arg)
     )
     if show_vram and should_display_vram(effective_device, vram_disp):
         rows.append(("VRAM limit", str(vram_disp)))

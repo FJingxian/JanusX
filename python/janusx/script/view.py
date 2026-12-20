@@ -985,6 +985,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum posterior dosage threshold in posterior mode (default: 0.0).",
     )
     opts.add_argument(
+        "-help",
         "--help",
         action="help",
         help="Show this help message and exit.",

@@ -38,6 +38,7 @@ use crate::cholesky::dense_cholesky_lower_col_major_inplace;
 use crate::eigh::symmetric_eigh_f64_row_major;
 use crate::gfcore::{
     normalize_bimranges, read_fam, site_matches_bimranges, BimChunkReader, NormalizedBimRange,
+    RawBimChunk,
 };
 use crate::gfreader::is_simple_snp_allele;
 use crate::gload::WindowedBedMatrix;
@@ -3894,30 +3895,66 @@ pub(crate) struct MflmmWarmBasis {
 /// which traps ~0.7–1.2 GiB in macOS `libmalloc` small-object magazines even
 /// after `drop`) with contiguous large `Vec`s that return directly to the OS on
 /// `drop`.
-struct MflmmCompactBim {
+/// Bounded, single-block BIM/PVAR metadata window for streaming MFLMM scans.
+/// Holds only `[row_start, row_start + len)` rows in contiguous `Vec`s so memory
+/// stays O(block_rows) (~1 MiB) regardless of total variant count.
+struct MflmmBimBlock {
+    row_start: usize,
     chrom_names: Vec<String>,
+    chrom_map: HashMap<String, u32>,
     chrom_ids: Vec<u32>,
     pos: Vec<i32>,
     allele_names: Vec<String>,
+    allele_map: HashMap<String, u32>,
     ref_ids: Vec<u32>,
     alt_ids: Vec<u32>,
     snp_bytes: Vec<u8>,
     snp_offsets: Vec<u64>,
 }
 
-impl MflmmCompactBim {
-    fn load(prefix: &str) -> Result<Self, String> {
-        let mut reader = BimChunkReader::open(prefix)?;
-        let mut chrom_names: Vec<String> = Vec::new();
-        let mut chrom_map: HashMap<String, u32> = HashMap::new();
-        let mut chrom_ids: Vec<u32> = Vec::new();
-        let mut pos: Vec<i32> = Vec::new();
-        let mut allele_names: Vec<String> = Vec::new();
-        let mut allele_map: HashMap<String, u32> = HashMap::new();
-        let mut ref_ids: Vec<u32> = Vec::new();
-        let mut alt_ids: Vec<u32> = Vec::new();
-        let mut snp_bytes: Vec<u8> = Vec::new();
-        let mut snp_offsets: Vec<u64> = vec![0u64];
+impl MflmmBimBlock {
+    fn new_empty() -> Self {
+        Self {
+            row_start: 0,
+            chrom_names: Vec::new(),
+            chrom_map: HashMap::new(),
+            chrom_ids: Vec::new(),
+            pos: Vec::new(),
+            allele_names: Vec::new(),
+            allele_map: HashMap::new(),
+            ref_ids: Vec::new(),
+            alt_ids: Vec::new(),
+            snp_bytes: Vec::new(),
+            snp_offsets: Vec::new(),
+        }
+    }
+
+    fn load_range_into(
+        &mut self,
+        reader: &mut BimChunkReader,
+        raw: &mut RawBimChunk,
+        start: usize,
+        end: usize,
+    ) -> Result<(), String> {
+        reader.read_raw_range(start, end, raw)?;
+        let count = end.saturating_sub(start);
+        self.row_start = start;
+        self.chrom_names.clear();
+        self.chrom_map.clear();
+        self.chrom_ids.clear();
+        self.pos.clear();
+        self.allele_names.clear();
+        self.allele_map.clear();
+        self.ref_ids.clear();
+        self.alt_ids.clear();
+        self.snp_bytes.clear();
+        self.snp_offsets.clear();
+        self.chrom_ids.reserve(count);
+        self.pos.reserve(count);
+        self.ref_ids.reserve(count);
+        self.alt_ids.reserve(count);
+        self.snp_offsets.reserve(count + 1);
+        self.snp_offsets.push(0u64);
 
         #[inline]
         fn intern(names: &mut Vec<String>, map: &mut HashMap<String, u32>, s: &str) -> u32 {
@@ -3932,28 +3969,44 @@ impl MflmmCompactBim {
             }
         }
 
-        reader.for_each_site_borrowed(|chrom, bp, snp, ref_allele, alt_allele| {
-            let cid = intern(&mut chrom_names, &mut chrom_map, chrom);
-            let rid = intern(&mut allele_names, &mut allele_map, ref_allele);
-            let aid = intern(&mut allele_names, &mut allele_map, alt_allele);
-            chrom_ids.push(cid);
-            pos.push(bp);
-            ref_ids.push(rid);
-            alt_ids.push(aid);
-            snp_bytes.extend_from_slice(snp.as_bytes());
-            snp_offsets.push(snp_bytes.len() as u64);
-        })?;
+        let chrom_names = &mut self.chrom_names;
+        let chrom_map = &mut self.chrom_map;
+        let allele_names = &mut self.allele_names;
+        let allele_map = &mut self.allele_map;
+        let chrom_ids = &mut self.chrom_ids;
+        let pos_vec = &mut self.pos;
+        let ref_ids = &mut self.ref_ids;
+        let alt_ids = &mut self.alt_ids;
+        let snp_bytes = &mut self.snp_bytes;
+        let snp_offsets = &mut self.snp_offsets;
 
-        Ok(Self {
-            chrom_names,
-            chrom_ids,
-            pos,
-            allele_names,
-            ref_ids,
-            alt_ids,
-            snp_bytes,
-            snp_offsets,
-        })
+        reader.parse_raw_chunk_masked_with(
+            raw,
+            |_| true,
+            |_, chrom, bp, snp, ref_allele, alt_allele| {
+                let cid = intern(chrom_names, chrom_map, chrom);
+                let rid = intern(allele_names, allele_map, ref_allele);
+                let aid = intern(allele_names, allele_map, alt_allele);
+                chrom_ids.push(cid);
+                pos_vec.push(bp);
+                ref_ids.push(rid);
+                alt_ids.push(aid);
+                snp_bytes.extend_from_slice(snp.as_bytes());
+                snp_offsets.push(snp_bytes.len() as u64);
+            },
+        )?;
+        Ok(())
+    }
+
+    fn read_from_reader(
+        reader: &mut BimChunkReader,
+        raw: &mut RawBimChunk,
+        start: usize,
+        end: usize,
+    ) -> Result<Self, String> {
+        let mut block = Self::new_empty();
+        block.load_range_into(reader, raw, start, end)?;
+        Ok(block)
     }
 
     #[inline]
@@ -3962,51 +4015,83 @@ impl MflmmCompactBim {
     }
 
     #[inline]
-    fn chrom(&self, idx: usize) -> &str {
-        &self.chrom_names[self.chrom_ids[idx] as usize]
+    fn chrom(&self, bim_idx: usize) -> &str {
+        let local = bim_idx - self.row_start;
+        &self.chrom_names[self.chrom_ids[local] as usize]
     }
 
     #[inline]
-    fn pos(&self, idx: usize) -> i32 {
-        self.pos[idx]
+    fn pos(&self, bim_idx: usize) -> i32 {
+        self.pos[bim_idx - self.row_start]
     }
 
     #[inline]
-    fn snp(&self, idx: usize) -> &str {
-        let start = self.snp_offsets[idx] as usize;
-        let end = self.snp_offsets[idx + 1] as usize;
+    fn snp(&self, bim_idx: usize) -> &str {
+        let local = bim_idx - self.row_start;
+        let start = self.snp_offsets[local] as usize;
+        let end = self.snp_offsets[local + 1] as usize;
         // SAFETY: `snp_bytes` is only populated via valid `&str::as_bytes()` slices
         // and `snp_offsets` records exact boundaries between those slices.
         unsafe { std::str::from_utf8_unchecked(&self.snp_bytes[start..end]) }
     }
 
     #[inline]
-    fn ref_allele(&self, idx: usize) -> &str {
-        &self.allele_names[self.ref_ids[idx] as usize]
+    fn ref_allele(&self, bim_idx: usize) -> &str {
+        let local = bim_idx - self.row_start;
+        &self.allele_names[self.ref_ids[local] as usize]
     }
 
     #[inline]
-    fn alt_allele(&self, idx: usize) -> &str {
-        &self.allele_names[self.alt_ids[idx] as usize]
+    fn alt_allele(&self, bim_idx: usize) -> &str {
+        let local = bim_idx - self.row_start;
+        &self.allele_names[self.alt_ids[local] as usize]
     }
 
     #[inline]
-    fn matches_bimranges(&self, idx: usize, ranges: &[NormalizedBimRange]) -> bool {
-        site_matches_bimranges(self.chrom(idx), self.pos[idx], ranges)
+    fn matches_bimranges(&self, bim_idx: usize, ranges: &[NormalizedBimRange]) -> bool {
+        site_matches_bimranges(self.chrom(bim_idx), self.pos(bim_idx), ranges)
     }
 
     fn any_matches_bimranges(&self, ranges: &[NormalizedBimRange]) -> bool {
-        (0..self.len()).any(|idx| self.matches_bimranges(idx, ranges))
+        (0..self.len()).any(|local| {
+            site_matches_bimranges(
+                &self.chrom_names[self.chrom_ids[local] as usize],
+                self.pos[local],
+                ranges,
+            )
+        })
     }
+}
 
-    fn range_matches_bimranges(
-        &self,
-        start: usize,
-        end: usize,
-        ranges: &[NormalizedBimRange],
-    ) -> bool {
-        (start..end).any(|idx| self.matches_bimranges(idx, ranges))
+fn bim_any_matches_bimranges(prefix: &str, ranges: &[NormalizedBimRange]) -> Result<bool, String> {
+    if ranges.is_empty() {
+        return Ok(true);
     }
+    let mut reader = BimChunkReader::open(prefix)?;
+    Ok(reader.count_matching_sites(ranges)? > 0)
+}
+
+fn load_sparse_bim_sites(
+    prefix: &str,
+    sorted_indices: &[usize],
+    bimranges: &[NormalizedBimRange],
+) -> Result<(usize, Vec<(String, i32)>, bool), String> {
+    let mut reader = BimChunkReader::open(prefix)?;
+    let mut sites: Vec<(String, i32)> = Vec::with_capacity(sorted_indices.len());
+    let mut cursor = 0usize;
+    let mut total = 0usize;
+    let mut any_range_match = bimranges.is_empty();
+    reader.for_each_site_borrowed(|chrom, bp, _snp, _ref_a, _alt_a| {
+        if !any_range_match && site_matches_bimranges(chrom, bp, bimranges) {
+            any_range_match = true;
+        }
+        if cursor < sorted_indices.len() && total == sorted_indices[cursor] {
+            sites.push((chrom.to_owned(), bp));
+            cursor += 1;
+        }
+        total += 1;
+    })?;
+    Ok((total, sites, any_range_match))
 }
 
 /// Precomputed genotype-panel + covariate + Nyström spectral state shared across all
@@ -4017,7 +4102,6 @@ pub(crate) struct MflmmPreparedState {
     n: usize,
     n_fam: usize,
     bytes_per_snp: usize,
-    bim: MflmmCompactBim,
     m_total: usize,
     q_t_f64: Vec<f64>,
     q_t_f32: Vec<f32>,
@@ -4051,6 +4135,7 @@ pub(crate) struct MflmmPreparedState {
     prepare_secs: f64,
     warm_started: bool,
     traits_solved: usize,
+    verified_bimranges: Option<Vec<NormalizedBimRange>>,
 }
 
 impl MflmmPreparedState {
@@ -4120,16 +4205,11 @@ impl MflmmPreparedState {
                 ));
             }
         }
-        let bim = MflmmCompactBim::load(bed_prefix)?;
-        let m_total = bim.len();
+        let mut matrix = WindowedBedMatrix::open_pread(bed_prefix, 64)?;
+        let m_total = matrix.n_source_snps();
         if m_total == 0 {
             return Err("mflmm found 0 SNPs in .bim/.pvar".to_string());
         }
-        if !bimranges.is_empty() && !bim.any_matches_bimranges(bimranges) {
-            return Err("No SNPs match -bimrange/--bimrange.".to_string());
-        }
-
-        let mut matrix = WindowedBedMatrix::open_pread(bed_prefix, 64)?;
 
         // Build covariate orthonormal basis Q (c_eff x n).
         let (q_t_f64, q_t_f32, c_eff) = build_orthonormal_cov_basis(x_cov, n, n_cov);
@@ -4154,6 +4234,38 @@ impl MflmmPreparedState {
     let panel_cap = max_panel_snps.clamp(64, 100_000);
     let stride = m_total.div_ceil(panel_cap).max(1);
     let cand_indices: Vec<usize> = (0..m_total).step_by(stride).take(panel_cap).collect();
+    let need_panel_sites = regions_per_chr > 0 || region_window_bp > 0;
+    let cand_sites: Option<Vec<(String, i32)>> = if need_panel_sites || !bimranges.is_empty() {
+        let (bim_total, sites, any_range_match) = load_sparse_bim_sites(
+            bed_prefix,
+            if need_panel_sites {
+                cand_indices.as_slice()
+            } else {
+                &[]
+            },
+            bimranges,
+        )?;
+        if bim_total == 0 {
+            return Err("mflmm found 0 SNPs in .bim/.pvar".to_string());
+        }
+        if bim_total != m_total {
+            return Err(format!(
+                "mflmm variant count mismatch between .bed/.pgen ({m_total}) and .bim/.pvar ({bim_total})"
+            ));
+        }
+        if !bimranges.is_empty() && !any_range_match {
+            return Err("No SNPs match -bimrange/--bimrange.".to_string());
+        }
+        if need_panel_sites {
+            Some(sites)
+        } else {
+            None
+        }
+    } else {
+        // Validate that .bim/.pvar exists and has a valid header without reading all rows.
+        let _ = BimChunkReader::open(bed_prefix)?;
+        None
+    };
     let max_panel_gb: f64 = std::env::var("JANUSX_MFLMM_MAX_PANEL_GB")
         .ok()
         .and_then(|s| s.trim().parse::<f64>().ok())
@@ -4174,7 +4286,11 @@ impl MflmmPreparedState {
             cand_indices.len()
         ));
     }
-    let mut panel_sites: Vec<(String, i32)> = Vec::with_capacity(cand_indices.len());
+    let mut panel_sites: Vec<(String, i32)> = if need_panel_sites {
+        Vec::with_capacity(cand_indices.len())
+    } else {
+        Vec::new()
+    };
     let mut panel_packed: Vec<u8> = Vec::with_capacity(cand_indices.len() * bytes_per_snp);
     let mut panel_luts: Vec<f32> = Vec::with_capacity(cand_indices.len() * 4);
     let mut panel_row_ss: Vec<f64> = Vec::with_capacity(cand_indices.len());
@@ -4185,7 +4301,8 @@ impl MflmmPreparedState {
     let mut sum_panel_var = 0.0_f64;
     let mut sum_panel_raw_ss = 0.0_f64;
 
-    for chunk in cand_indices.chunks(512) {
+    let mut m1 = 0usize;
+    for (chunk_idx, chunk) in cand_indices.chunks(512).enumerate() {
         check_ctrlc()?;
         rel_indices.clear();
         let packed_slice = matrix.prepare_source_rows(chunk, &mut rel_indices)?;
@@ -4233,7 +4350,8 @@ impl MflmmPreparedState {
         } else {
             qc_chunk()
         };
-        for (local_i, (&bim_idx, res)) in chunk.iter().zip(qc_res.into_iter()).enumerate() {
+        let chunk_base = chunk_idx * 512;
+        for (local_i, res) in qc_res.into_iter().enumerate() {
             if let Some((var, raw_row_ss, row_ss, lut)) = res {
                 let rel_row = rel_indices[local_i];
                 let packed_row =
@@ -4241,13 +4359,15 @@ impl MflmmPreparedState {
                 sum_panel_var += var;
                 sum_panel_raw_ss += raw_row_ss;
                 panel_row_ss.push(row_ss);
-                panel_sites.push((bim.chrom(bim_idx).to_string(), bim.pos(bim_idx)));
+                if let Some(ref sites) = cand_sites {
+                    panel_sites.push(sites[chunk_base + local_i].clone());
+                }
                 panel_packed.extend_from_slice(packed_row);
                 panel_luts.extend_from_slice(&lut);
+                m1 += 1;
             }
         }
     }
-    let m1 = panel_sites.len();
     if m1 < 4 {
         return Err(format!(
             "mflmm panel has too few QC-passing SNPs (m1={m1}); check MAF/missing filters"
@@ -4651,7 +4771,6 @@ impl MflmmPreparedState {
         n,
         n_fam,
         bytes_per_snp,
-        bim,
         m_total,
         q_t_f64,
         q_t_f32,
@@ -4685,6 +4804,11 @@ impl MflmmPreparedState {
         prepare_secs,
         warm_started,
         traits_solved: 0,
+        verified_bimranges: if !bimranges.is_empty() {
+            Some(bimranges.to_vec())
+        } else {
+            None
+        },
     })
     }
 
@@ -4724,8 +4848,11 @@ impl MflmmPreparedState {
             return Err(format!("mflmm requires 0 < pcg_tol < 1, got {pcg_tol}"));
         }
         let has_bimranges = !bimranges.is_empty();
-        if has_bimranges && !self.bim.any_matches_bimranges(bimranges) {
-            return Err("No SNPs match -bimrange/--bimrange.".to_string());
+        if has_bimranges && self.verified_bimranges.as_deref() != Some(bimranges) {
+            if !bim_any_matches_bimranges(&self.bed_prefix, bimranges)? {
+                return Err("No SNPs match -bimrange/--bimrange.".to_string());
+            }
+            self.verified_bimranges = Some(bimranges.to_vec());
         }
 
         let mut precond = self.precond.take();
@@ -4735,7 +4862,6 @@ impl MflmmPreparedState {
             let sample_idx = self.sample_idx.as_slice();
             let n_fam = self.n_fam;
             let bytes_per_snp = self.bytes_per_snp;
-            let bim = &self.bim;
             let m_total = self.m_total;
             let q_t_f64 = self.q_t_f64.as_slice();
             let q_t_f32 = self.q_t_f32.as_slice();
@@ -6333,6 +6459,11 @@ impl MflmmPreparedState {
         byte_start: usize,
         byte_end: usize,
         bim_idx: usize,
+        chrom: String,
+        pos: i32,
+        snp_name: String,
+        ref_allele: String,
+        alt_allele: String,
         q: usize,
         af: f64,
         miss: f64,
@@ -6343,8 +6474,32 @@ impl MflmmPreparedState {
     const FMT_CHUNK: usize = 128;
     const FLUSH_TEXT_BYTES: usize = 48 * 1024 * 1024;
 
+    struct TempTsvGuard {
+        path: Option<std::path::PathBuf>,
+    }
+    impl Drop for TempTsvGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.path.take() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    let use_atomic_tmp = out_tsv != "/dev/null" && !out_tsv.is_empty();
+    let (writer_target, mut tmp_tsv_guard) = if use_atomic_tmp {
+        static TMP_TSV_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_TSV_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = std::path::PathBuf::from(format!(
+            "{out_tsv}.mflmm.{}.{}.tmp",
+            std::process::id(),
+            seq
+        ));
+        let target = tmp_path.to_string_lossy().into_owned();
+        (target, TempTsvGuard { path: Some(tmp_path) })
+    } else {
+        (out_tsv.to_string(), TempTsvGuard { path: None })
+    };
     let writer = AsyncTsvWriter::with_config(
-        out_tsv,
+        &writer_target,
         b"chrom\tpos\tsnp\tallele0\tallele1\taf\tmiss\tbeta\tse\tchisq\tpwald\n",
         32 * 1024 * 1024,
         8,
@@ -6472,18 +6627,15 @@ impl MflmmPreparedState {
                 let chisq = (c.g_dot_u * c.g_dot_u) / (s2_use * d_exact);
                 if chisq.is_finite() && chisq >= 0.0 {
                     let pwald = chi2_sf_df1(chisq);
-                    let chrom = bim.chrom(c.bim_idx);
-                    let pos = bim.pos(c.bim_idx);
-                    let snp_name = resolve_snp_name(bim.snp(c.bim_idx), chrom, pos);
                     refine_line_buf.clear();
                     let _ = write!(
                         refine_line_buf,
                         "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.8e}\t{:.8e}\t{:.4e}\t{:.4e}\n",
-                        chrom,
-                        pos,
-                        snp_name,
-                        bim.ref_allele(c.bim_idx),
-                        bim.alt_allele(c.bim_idx),
+                        c.chrom,
+                        c.pos,
+                        c.snp_name,
+                        c.ref_allele,
+                        c.alt_allele,
                         c.af,
                         c.miss,
                         beta,
@@ -6504,9 +6656,9 @@ impl MflmmPreparedState {
                 refine_stats.failed += 1;
                 if refine_strict {
                     return Err(format!(
-                        "mflmm strict refinement failed for {}:{}" ,
-                        bim.chrom(c.bim_idx),
-                        bim.pos(c.bim_idx)
+                        "mflmm strict refinement failed for {}:{}",
+                        c.chrom,
+                        c.pos
                     ));
                 }
                 out_buf.extend_from_slice(&pending_text[c.byte_start..c.byte_end]);
@@ -6560,9 +6712,12 @@ impl MflmmPreparedState {
                 packed_block: Arc<Vec<u8>>,
                 kept_gpu_meta: Arc<Vec<(u32, usize, usize, f64, f64, f64)>>,
                 kept_luts: Arc<Vec<f32>>,
+                bim_block: Arc<MflmmBimBlock>,
             }
 
             let gpu_scan_block = ((16 * 1024 * 1024) / bytes_per_snp.max(1)).clamp(2048, 16_384);
+            let mut gpu_bim_reader = BimChunkReader::open(&self.bed_prefix)?;
+            let mut gpu_raw_bim = RawBimChunk::default();
             let mut kept_row_idx_u32: Vec<u32> = Vec::with_capacity(gpu_scan_block);
             let mut gpu_d_f64 = vec![0.0_f64; gpu_scan_block];
             let mut gpu_proj_f32: Vec<f32> = Vec::new();
@@ -6584,6 +6739,7 @@ impl MflmmPreparedState {
                                        packed_block: &[u8],
                                        kept_gpu_meta: &[(u32, usize, usize, f64, f64, f64)],
                                        kept_luts: &[f32],
+                                       bim_block: &MflmmBimBlock,
                                        gpu_d_run: &[f64],
                                        gpu_proj_run: &[f32],
                                        precond: &mut Option<NystromPreconditioner>| -> Result<(), String> {
@@ -6697,9 +6853,9 @@ impl MflmmPreparedState {
                                 let beta = (g_dot_u / eff_denom) * y_scale;
                                 let se = (s2_q / eff_denom).sqrt() * y_scale;
                                 let pwald = chi2_sf_df1(chisq);
-                                let chrom = bim.chrom(bim_idx);
-                                let pos = bim.pos(bim_idx);
-                                let snp_name = resolve_snp_name(bim.snp(bim_idx), chrom, pos);
+                                let chrom = bim_block.chrom(bim_idx);
+                                let pos = bim_block.pos(bim_idx);
+                                let snp_name = resolve_snp_name(bim_block.snp(bim_idx), chrom, pos);
                                 let line_start = buf.len();
                                 let _ = write!(
                                     buf,
@@ -6707,8 +6863,8 @@ impl MflmmPreparedState {
                                     chrom,
                                     pos,
                                     snp_name,
-                                    bim.ref_allele(bim_idx),
-                                    bim.alt_allele(bim_idx),
+                                    bim_block.ref_allele(bim_idx),
+                                    bim_block.alt_allele(bim_idx),
                                     af,
                                     miss,
                                     beta,
@@ -6793,10 +6949,18 @@ impl MflmmPreparedState {
                                     pending_cands.reserve_exact(refine_cand_batch);
                                 }
                                 project_out_f32(&q_t_f32, c_eff, n, &mut cand_scratch);
+                                let cand_chrom = bim_block.chrom(bim_idx);
+                                let cand_pos = bim_block.pos(bim_idx);
+                                let cand_snp = resolve_snp_name(bim_block.snp(bim_idx), cand_chrom, cand_pos);
                                 pending_cands.push(PendingCand {
                                     byte_start: cand_start,
                                     byte_end: cand_end,
                                     bim_idx,
+                                    chrom: cand_chrom.to_owned(),
+                                    pos: cand_pos,
+                                    snp_name: cand_snp,
+                                    ref_allele: bim_block.ref_allele(bim_idx).to_owned(),
+                                    alt_allele: bim_block.alt_allele(bim_idx).to_owned(),
                                     q: q_i,
                                     af,
                                     miss,
@@ -6848,7 +7012,13 @@ impl MflmmPreparedState {
                 check_ctrlc()?;
                 let row_end = (row_start + gpu_scan_block).min(m_total);
                 let cur_rows = row_end - row_start;
-                if has_bimranges && !bim.range_matches_bimranges(row_start, row_end, bimranges) {
+                let cur_bim_block = Arc::new(MflmmBimBlock::read_from_reader(
+                    &mut gpu_bim_reader,
+                    &mut gpu_raw_bim,
+                    row_start,
+                    row_end,
+                )?);
+                if has_bimranges && !cur_bim_block.any_matches_bimranges(bimranges) {
                     row_start = row_end;
                     if pending_gpu.is_none() {
                         emit_progress(row_start)?;
@@ -6857,18 +7027,19 @@ impl MflmmPreparedState {
                 }
                 let t_dec = stage_timing.then(Instant::now);
                 let packed_block_ref = matrix.read_source_range(row_start, row_end)?;
+                let bim_ref = cur_bim_block.as_ref();
 
                 let qc_chunk = || -> Vec<Option<(u32, usize, usize, f64, f64, f64, [f32; 4])>> {
                     (0..cur_rows)
                         .into_par_iter()
                         .map(|local_i| {
                             let bim_idx = row_start + local_i;
-                            if has_bimranges && !bim.matches_bimranges(bim_idx, bimranges) {
+                            if has_bimranges && !bim_ref.matches_bimranges(bim_idx, bimranges) {
                                 return None;
                             }
                             if snps_only
-                                && (!is_simple_snp_allele(bim.ref_allele(bim_idx))
-                                    || !is_simple_snp_allele(bim.alt_allele(bim_idx)))
+                                && (!is_simple_snp_allele(bim_ref.ref_allele(bim_idx))
+                                    || !is_simple_snp_allele(bim_ref.alt_allele(bim_idx)))
                             {
                                 return None;
                             }
@@ -6913,8 +7084,8 @@ impl MflmmPreparedState {
                             } else {
                                 resolve_loro_region(
                                     &region_lookup,
-                                    bim.chrom(bim_idx),
-                                    bim.pos(bim_idx),
+                                    bim_ref.chrom(bim_idx),
+                                    bim_ref.pos(bim_idx),
                                     fallback_region_id,
                                 )
                             };
@@ -7011,6 +7182,7 @@ impl MflmmPreparedState {
                                 prev.packed_block.as_slice(),
                                 prev.kept_gpu_meta.as_slice(),
                                 prev.kept_luts.as_slice(),
+                                prev.bim_block.as_ref(),
                                 &gpu_d_f64[..prev_len],
                                 &gpu_proj_f32[..prev_need_proj],
                                 &mut precond,
@@ -7192,6 +7364,7 @@ impl MflmmPreparedState {
                                     prev.packed_block.as_slice(),
                                     prev.kept_gpu_meta.as_slice(),
                                     prev.kept_luts.as_slice(),
+                                    prev.bim_block.as_ref(),
                                     &gpu_d_f64[..prev_len],
                                     &gpu_proj_f32[..prev_need_proj],
                                     &mut precond,
@@ -7212,6 +7385,7 @@ impl MflmmPreparedState {
                                 packed_block: Arc::clone(packed_arc),
                                 kept_gpu_meta: Arc::clone(&kept_gpu_meta_arc),
                                 kept_luts: Arc::clone(&kept_luts_arc),
+                                bim_block: Arc::clone(&cur_bim_block),
                             });
                         } else {
                             // Flush any prior in-flight run before falling back to CPU.
@@ -7247,6 +7421,7 @@ impl MflmmPreparedState {
                                         prev.packed_block.as_slice(),
                                         prev.kept_gpu_meta.as_slice(),
                                         prev.kept_luts.as_slice(),
+                                        prev.bim_block.as_ref(),
                                         &gpu_d_f64[..prev_len],
                                         &gpu_proj_f32[..prev_need_proj],
                                         &mut precond,
@@ -7306,6 +7481,7 @@ impl MflmmPreparedState {
                             packed_block_ref,
                             kept_gpu_meta_arc.as_slice(),
                             kept_luts_arc.as_slice(),
+                            cur_bim_block.as_ref(),
                             &gpu_d_f64[..run_len],
                             &gpu_proj_f32[..run_len * proj_cols],
                             &mut precond,
@@ -7359,6 +7535,7 @@ impl MflmmPreparedState {
                             prev.packed_block.as_slice(),
                             prev.kept_gpu_meta.as_slice(),
                             prev.kept_luts.as_slice(),
+                            prev.bim_block.as_ref(),
                             &gpu_d_f64[..prev_len],
                             &gpu_proj_f32[..prev_need_proj],
                             &mut precond,
@@ -7368,6 +7545,9 @@ impl MflmmPreparedState {
                         }
                     }
                 }
+            }
+            if !gpu_failed && row_start == m_total {
+                gpu_bim_reader.ensure_exhausted(m_total)?;
             }
             if gpu_failed && denom_u_t_owned.is_empty() {
                 if let Some(ref p) = precond {
@@ -7383,6 +7563,9 @@ impl MflmmPreparedState {
         // `M=134` rows at N=500k) so BLAS-3 SGEMM gets fat tiles instead of re-reading U^T.
         let scan_budget = mflmm_cpu_tile_budget_bytes().saturating_mul(2);
         let scan_block = (scan_budget / (n * 8).max(1)).clamp(1, 4096);
+        let mut cpu_bim_reader = BimChunkReader::open(&self.bed_prefix)?;
+        let mut cpu_raw_bim = RawBimChunk::default();
+        let mut cpu_bim_block = MflmmBimBlock::new_empty();
         let mut decode_buf = vec![0.0_f32; scan_block * n];
         let mut g_block = vec![0.0_f32; scan_block * n];
         let mut z_block = vec![0.0_f32; scan_block * denom_r.max(1)];
@@ -7393,13 +7576,20 @@ impl MflmmPreparedState {
             check_ctrlc()?;
             let row_end = (row_start + scan_block).min(m_total);
             let cur_rows = row_end - row_start;
-            if has_bimranges && !bim.range_matches_bimranges(row_start, row_end, bimranges) {
+            cpu_bim_block.load_range_into(
+                &mut cpu_bim_reader,
+                &mut cpu_raw_bim,
+                row_start,
+                row_end,
+            )?;
+            if has_bimranges && !cpu_bim_block.any_matches_bimranges(bimranges) {
                 row_start = row_end;
                 emit_progress(row_start)?;
                 continue;
             }
             let t_dec = stage_timing.then(Instant::now);
             let packed_block = matrix.read_source_range(row_start, row_end)?;
+            let bim_ref = &cpu_bim_block;
 
             // Zero-allocation parallel decode directly into pre-allocated decode_buf.
             let decode_slice = &mut decode_buf[..cur_rows * n];
@@ -7409,12 +7599,12 @@ impl MflmmPreparedState {
                     .enumerate()
                     .map(|(local_i, g_buf)| {
                         let bim_idx = row_start + local_i;
-                        if has_bimranges && !bim.matches_bimranges(bim_idx, bimranges) {
+                        if has_bimranges && !bim_ref.matches_bimranges(bim_idx, bimranges) {
                             return None;
                         }
                         if snps_only
-                            && (!is_simple_snp_allele(bim.ref_allele(bim_idx))
-                                || !is_simple_snp_allele(bim.alt_allele(bim_idx)))
+                            && (!is_simple_snp_allele(bim_ref.ref_allele(bim_idx))
+                                || !is_simple_snp_allele(bim_ref.alt_allele(bim_idx)))
                         {
                             return None;
                         }
@@ -7430,8 +7620,8 @@ impl MflmmPreparedState {
                         )?;
                         let q = resolve_loro_region(
                             &region_lookup,
-                            bim.chrom(bim_idx),
-                            bim.pos(bim_idx),
+                            bim_ref.chrom(bim_idx),
+                            bim_ref.pos(bim_idx),
                             fallback_region_id,
                         );
                         let u_q = &u_regions_f64[q];
@@ -7613,9 +7803,9 @@ impl MflmmPreparedState {
                             let beta = (g_dot_u / eff_denom) * y_scale;
                             let se = (s2_q / eff_denom).sqrt() * y_scale;
                             let pwald = chi2_sf_df1(chisq);
-                            let chrom = bim.chrom(bim_idx);
-                            let pos = bim.pos(bim_idx);
-                            let snp_name = resolve_snp_name(bim.snp(bim_idx), chrom, pos);
+                            let chrom = bim_ref.chrom(bim_idx);
+                            let pos = bim_ref.pos(bim_idx);
+                            let snp_name = resolve_snp_name(bim_ref.snp(bim_idx), chrom, pos);
                             let line_start = buf.len();
                             let _ = write!(
                                 buf,
@@ -7623,8 +7813,8 @@ impl MflmmPreparedState {
                                 chrom,
                                 pos,
                                 snp_name,
-                                bim.ref_allele(bim_idx),
-                                bim.alt_allele(bim_idx),
+                                bim_ref.ref_allele(bim_idx),
+                                bim_ref.alt_allele(bim_idx),
                                 af,
                                 miss,
                                 beta,
@@ -7700,10 +7890,18 @@ impl MflmmPreparedState {
                         let (bim_idx, q, af, miss, _g_perp_ss, g_dot_u) = kept_meta[idx];
                         cpu_cand_scratch.copy_from_slice(&g_src[idx * n..(idx + 1) * n]);
                         project_out_f32(&q_t_f32, c_eff, n, &mut cpu_cand_scratch);
+                        let cand_chrom = bim_ref.chrom(bim_idx);
+                        let cand_pos = bim_ref.pos(bim_idx);
+                        let cand_snp = resolve_snp_name(bim_ref.snp(bim_idx), cand_chrom, cand_pos);
                         pending_cands.push(PendingCand {
                             byte_start: cand_start,
                             byte_end: cand_end,
                             bim_idx,
+                            chrom: cand_chrom.to_owned(),
+                            pos: cand_pos,
+                            snp_name: cand_snp,
+                            ref_allele: bim_ref.ref_allele(bim_idx).to_owned(),
+                            alt_allele: bim_ref.alt_allele(bim_idx).to_owned(),
                             q,
                             af,
                             miss,
@@ -7750,6 +7948,7 @@ impl MflmmPreparedState {
             row_start = row_end;
             emit_progress(row_start)?;
         }
+        cpu_bim_reader.ensure_exhausted(m_total)?;
     }
 
     flush_pending(
@@ -7765,6 +7964,16 @@ impl MflmmPreparedState {
     writer.finish()?;
     if let Some(cb) = progress_cb {
         cb(m_total, m_total)?;
+    }
+    if let Some(tmp_path) = tmp_tsv_guard.path.take() {
+        std::fs::rename(&tmp_path, out_tsv).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!(
+                "mflmm failed to finalize output {} -> {}: {e}",
+                tmp_path.display(),
+                out_tsv
+            )
+        })?;
     }
     let refine_avg_iters = if refine_stats.requested > 0 {
         refine_stats.iter_sum / (refine_stats.requested as f64)

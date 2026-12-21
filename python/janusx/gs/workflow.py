@@ -17500,7 +17500,7 @@ def _run_methods_parallel(
                             "cv": "CV",
                             "fit": "Fit",
                             "predict": "Predict",
-                            "joint_pcg": "Joint PCG",
+                            "joint_pcg": "PCG",
                         }
                         sname = stage_names.get(stage_key)
                         if sname is None:
@@ -17561,10 +17561,16 @@ def _run_methods_parallel(
                         if ev in {"pcg_start", "pcg_iter"}:
                             it = int(payload.get("iter", payload.get("iters", 0)) or 0)
                             tot = int(payload.get("total", payload.get("max_iter", 0)) or 0)
+                            res_raw = payload.get("rel_res", float("nan"))
+                            try:
+                                res_f = float(res_raw) if res_raw is not None else float("nan")
+                            except Exception:
+                                res_f = float("nan")
+                            st_txt = f"PCG (res {res_f:.1e})" if np.isfinite(res_f) else "PCG"
                             if tot > 0:
-                                task_rep.progress(min(it, tot), tot, stage="Joint PCG", kind="bounded")
+                                task_rep.progress(min(it, tot), tot, stage=st_txt, kind="bounded")
                             else:
-                                task_rep.begin_stage("Joint PCG")
+                                task_rep.begin_stage(st_txt)
                         elif ev in {"lambda_start", "lambda_iter"}:
                             it = int(payload.get("iter", 0) or 0)
                             tot = int(payload.get("total", 0) or 0)

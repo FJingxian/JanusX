@@ -5,12 +5,15 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::BoundObject;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::blas::{
     cblas_dgemm_dispatch, BlasThreadGuard, CblasInt, CBLAS_NO_TRANS, CBLAS_ROW_MAJOR, CBLAS_TRANS,
 };
 use crate::cholesky::dense_cholesky_solve_col_major_vec;
-use crate::eigh::symmetric_eigh_f64_row_major;
+use crate::eigh::{
+    symmetric_eigh_f64_inplace_with_scratch, symmetric_eigh_f64_row_major, EighScratch,
+};
 use crate::gload::WindowedBedMatrix;
 use crate::gfcore::read_fam;
 use crate::stats_common::{get_cached_pool, parse_index_vec_i64};
@@ -352,9 +355,75 @@ fn make_kfold_splits(n: usize, n_splits: usize, seed: u64) -> Vec<(Vec<usize>, V
     folds
 }
 
+#[allow(clippy::too_many_arguments)]
+fn fill_rbf_kernels_from_gram_seq(
+    gram: &[f64],
+    n_all: usize,
+    tr: &[usize],
+    te: &[usize],
+    gamma_scaled: f64,
+    diag_tr: &mut Vec<f64>,
+    diag_te: &mut Vec<f64>,
+    k_tr: &mut Vec<f64>,
+    k_te: &mut Vec<f64>,
+) {
+    let n_tr = tr.len();
+    let n_te = te.len();
+    diag_tr.clear();
+    diag_tr.extend(tr.iter().map(|&i| gram[i * n_all + i]));
+    diag_te.clear();
+    diag_te.extend(te.iter().map(|&i| gram[i * n_all + i]));
+
+    k_tr.resize(n_tr * n_tr, 0.0_f64);
+    for r in 0..n_tr {
+        let gi = tr[r];
+        let g_row = &gram[gi * n_all..(gi + 1) * n_all];
+        let di = diag_tr[r];
+        let out_row = &mut k_tr[r * n_tr..(r + 1) * n_tr];
+        for c in 0..n_tr {
+            let d2 = (di + diag_tr[c] - 2.0 * g_row[tr[c]]).max(0.0);
+            out_row[c] = (-gamma_scaled * d2).exp();
+        }
+        out_row[r] = 1.0;
+    }
+
+    k_te.resize(n_te * n_tr, 0.0_f64);
+    if n_te > 0 && n_tr > 0 {
+        for r in 0..n_te {
+            let gi = te[r];
+            let g_row = &gram[gi * n_all..(gi + 1) * n_all];
+            let di = diag_te[r];
+            let out_row = &mut k_te[r * n_tr..(r + 1) * n_tr];
+            for c in 0..n_tr {
+                let d2 = (di + diag_tr[c] - 2.0 * g_row[tr[c]]).max(0.0);
+                out_row[c] = (-gamma_scaled * d2).exp();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct KrrCvScratch {
+    f_tr_glob: Vec<usize>,
+    f_va_glob: Vec<usize>,
+    diag_tr: Vec<f64>,
+    diag_te: Vec<f64>,
+    k_ftr: Vec<f64>,
+    k_fva: Vec<f64>,
+    y_c: Vec<f64>,
+    evals: Vec<f64>,
+    qty: Vec<f64>,
+    k_va_q: Vec<f64>,
+    w_mat: Vec<f64>,
+    pred_mat: Vec<f64>,
+    eigh: EighScratch,
+}
+
 /// Evaluate a list of (gamma_scaled, alphas) on K-fold inner CV using exact eigendecomposition
-/// reused across all alphas for each (fold, gamma_scaled).
-fn eval_krr_grid_cv(
+/// reused across all alphas for each (fold, gamma_scaled), using a fixed pool of reusable
+/// worker scratch buffers dispatched dynamically via an atomic task cursor.
+#[allow(clippy::too_many_arguments)]
+fn eval_krr_grid_cv_with_scratches(
     gram: &[f64],
     n_all: usize,
     tr_global: &[usize],
@@ -362,6 +431,7 @@ fn eval_krr_grid_cv(
     folds: &[(Vec<usize>, Vec<usize>)],
     gammas: &[f64],
     alphas: &[f64],
+    scratches: &mut [KrrCvScratch],
 ) -> (f64, f64, f64, f64, f64) {
     let n_tr = tr_global.len();
     let n_gammas = gammas.len();
@@ -375,76 +445,137 @@ fn eval_krr_grid_cv(
 
     // Guard BLAS/LAPACK to 1 thread per Rayon worker to avoid oversubscription across
     // parallel (gamma, fold) eigendecompositions.
-    let _blas_guard = if rayon::current_num_threads() > 1 {
+    let active_workers = scratches.len().min(tasks.len()).max(1);
+    let _blas_guard = if active_workers > 1 && rayon::current_num_threads() > 1 {
         Some(BlasThreadGuard::enter(1))
     } else {
         None
     };
 
-    // For each (gamma_idx, fold_idx), compute validation predictions for every alpha
-    let fold_preds: Vec<(usize, usize, Vec<Vec<f64>>)> = tasks
-        .par_iter()
-        .map(|&(gi, fi)| {
-            let gamma_s = gammas[gi];
-            let (ref f_tr_loc, ref f_va_loc) = folds[fi];
-            let n_ftr = f_tr_loc.len();
-            let n_fva = f_va_loc.len();
-            let f_tr_glob: Vec<usize> = f_tr_loc.iter().map(|&i| tr_global[i]).collect();
-            let f_va_glob: Vec<usize> = f_va_loc.iter().map(|&i| tr_global[i]).collect();
-
-            let (k_ftr, k_fva) =
-                build_rbf_kernels_from_gram(gram, n_all, &f_tr_glob, &f_va_glob, gamma_s);
-            let y_mean = f_tr_loc.iter().map(|&i| y_tr[i]).sum::<f64>() / (n_ftr as f64);
-            let y_c: Vec<f64> = f_tr_loc.iter().map(|&i| y_tr[i] - y_mean).collect();
-
-            let (evals, q_row, _backend) = symmetric_eigh_f64_row_major(&k_ftr, n_ftr)
-                .expect("KRR symmetric_eigh_f64_row_major failed");
-            let mut qty = vec![0.0_f64; n_ftr];
-            dgemm_row_major_f64(true, false, n_ftr, 1, n_ftr, &q_row, &y_c, &mut qty);
-            // Precompute K_va * Q once -> shape (n_fva x n_ftr)
-            let mut k_va_q = vec![0.0_f64; n_fva * n_ftr];
-            dgemm_row_major_f64(false, false, n_fva, n_ftr, n_ftr, &k_fva, &q_row, &mut k_va_q);
-
-            // Batch all alphas into one BLAS-3 dgemm: (n_fva x n_ftr) * (n_ftr x n_alphas)
-            let mut w_mat = vec![0.0_f64; n_ftr * n_alphas];
-            for i in 0..n_ftr {
-                let ev = evals[i].max(0.0);
-                let qi = qty[i];
-                let row = &mut w_mat[i * n_alphas..(i + 1) * n_alphas];
-                for (ai, &alpha) in alphas.iter().enumerate() {
-                    row[ai] = qi / (ev + alpha.max(1e-12));
+    // Strictly bound working memory to `active_workers` pre-allocated scratch buffers
+    // shared across all tasks (and across coarse + fine tuning stages).
+    let next_task = AtomicUsize::new(0);
+    let worker_batches: Vec<Vec<(usize, usize, Vec<Vec<f64>>)>> = scratches[..active_workers]
+        .par_iter_mut()
+        .map(|sc| {
+            let mut local_preds: Vec<(usize, usize, Vec<Vec<f64>>)> = Vec::new();
+            loop {
+                let idx = next_task.fetch_add(1, Ordering::Relaxed);
+                if idx >= tasks.len() {
+                    break;
                 }
-            }
-            let mut pred_mat = vec![0.0_f64; n_fva * n_alphas];
-            dgemm_row_major_f64(
-                false,
-                false,
-                n_fva,
-                n_alphas,
-                n_ftr,
-                &k_va_q,
-                &w_mat,
-                &mut pred_mat,
-            );
-            let mut preds_per_alpha = vec![Vec::with_capacity(n_fva); n_alphas];
-            for r in 0..n_fva {
-                let row = &pred_mat[r * n_alphas..(r + 1) * n_alphas];
-                for ai in 0..n_alphas {
-                    preds_per_alpha[ai].push(y_mean + row[ai]);
+                let (gi, fi) = tasks[idx];
+                let gamma_s = gammas[gi];
+                let (ref f_tr_loc, ref f_va_loc) = folds[fi];
+                let n_ftr = f_tr_loc.len();
+                let n_fva = f_va_loc.len();
+                sc.f_tr_glob.clear();
+                sc.f_tr_glob.extend(f_tr_loc.iter().map(|&i| tr_global[i]));
+                sc.f_va_glob.clear();
+                sc.f_va_glob.extend(f_va_loc.iter().map(|&i| tr_global[i]));
+
+                fill_rbf_kernels_from_gram_seq(
+                    gram,
+                    n_all,
+                    &sc.f_tr_glob,
+                    &sc.f_va_glob,
+                    gamma_s,
+                    &mut sc.diag_tr,
+                    &mut sc.diag_te,
+                    &mut sc.k_ftr,
+                    &mut sc.k_fva,
+                );
+                let y_mean = f_tr_loc.iter().map(|&i| y_tr[i]).sum::<f64>() / (n_ftr as f64);
+                sc.y_c.clear();
+                sc.y_c.extend(f_tr_loc.iter().map(|&i| y_tr[i] - y_mean));
+
+                // In-place eigendecomposition overwrites `sc.k_ftr` with row-major `Q`.
+                if symmetric_eigh_f64_inplace_with_scratch(
+                    &mut sc.k_ftr,
+                    n_ftr,
+                    &mut sc.evals,
+                    &mut sc.eigh,
+                )
+                .is_err()
+                {
+                    // Rare fallback if primary in-place dsyevd fails: rebuild k_ftr and run full fallback chain.
+                    fill_rbf_kernels_from_gram_seq(
+                        gram,
+                        n_all,
+                        &sc.f_tr_glob,
+                        &sc.f_va_glob,
+                        gamma_s,
+                        &mut sc.diag_tr,
+                        &mut sc.diag_te,
+                        &mut sc.k_ftr,
+                        &mut sc.k_fva,
+                    );
+                    let (evals_fb, q_fb, _backend) = symmetric_eigh_f64_row_major(&sc.k_ftr, n_ftr)
+                        .expect("KRR symmetric_eigh_f64_row_major failed");
+                    sc.evals.clear();
+                    sc.evals.extend_from_slice(&evals_fb);
+                    sc.k_ftr.copy_from_slice(&q_fb);
                 }
+
+                sc.qty.resize(n_ftr, 0.0_f64);
+                dgemm_row_major_f64(true, false, n_ftr, 1, n_ftr, &sc.k_ftr, &sc.y_c, &mut sc.qty);
+                // Precompute K_va * Q once -> shape (n_fva x n_ftr)
+                sc.k_va_q.resize(n_fva * n_ftr, 0.0_f64);
+                dgemm_row_major_f64(
+                    false,
+                    false,
+                    n_fva,
+                    n_ftr,
+                    n_ftr,
+                    &sc.k_fva,
+                    &sc.k_ftr,
+                    &mut sc.k_va_q,
+                );
+
+                // Batch all alphas into one BLAS-3 dgemm: (n_fva x n_ftr) * (n_ftr x n_alphas)
+                sc.w_mat.resize(n_ftr * n_alphas, 0.0_f64);
+                for i in 0..n_ftr {
+                    let ev = sc.evals[i].max(0.0);
+                    let qi = sc.qty[i];
+                    let row = &mut sc.w_mat[i * n_alphas..(i + 1) * n_alphas];
+                    for (ai, &alpha) in alphas.iter().enumerate() {
+                        row[ai] = qi / (ev + alpha.max(1e-12));
+                    }
+                }
+                sc.pred_mat.resize(n_fva * n_alphas, 0.0_f64);
+                dgemm_row_major_f64(
+                    false,
+                    false,
+                    n_fva,
+                    n_alphas,
+                    n_ftr,
+                    &sc.k_va_q,
+                    &sc.w_mat,
+                    &mut sc.pred_mat,
+                );
+                let mut preds_per_alpha = vec![Vec::with_capacity(n_fva); n_alphas];
+                for r in 0..n_fva {
+                    let row = &sc.pred_mat[r * n_alphas..(r + 1) * n_alphas];
+                    for ai in 0..n_alphas {
+                        preds_per_alpha[ai].push(y_mean + row[ai]);
+                    }
+                }
+                local_preds.push((gi, fi, preds_per_alpha));
             }
-            (gi, fi, preds_per_alpha)
+            local_preds
         })
         .collect();
 
     // Aggregate out-of-fold predictions per (gamma_idx, alpha_idx)
     let mut oof = vec![vec![vec![0.0_f64; n_tr]; n_alphas]; n_gammas];
-    for (gi, fi, preds_per_alpha) in fold_preds {
-        let f_va_loc = &folds[fi].1;
-        for ai in 0..n_alphas {
-            let p = &preds_per_alpha[ai];
-            for (k, &loc) in f_va_loc.iter().enumerate() {
-                oof[gi][ai][loc] = p[k];
+    for batch in worker_batches {
+        for (gi, fi, preds_per_alpha) in batch {
+            let f_va_loc = &folds[fi].1;
+            for ai in 0..n_alphas {
+                let p = &preds_per_alpha[ai];
+                for (k, &loc) in f_va_loc.iter().enumerate() {
+                    oof[gi][ai][loc] = p[k];
+                }
             }
         }
     }
@@ -478,6 +609,32 @@ fn eval_krr_grid_cv(
     }
 
     (best_gamma, best_alpha, best_r2, best_pearson, best_rmse)
+}
+
+#[cfg(test)]
+fn eval_krr_grid_cv(
+    gram: &[f64],
+    n_all: usize,
+    tr_global: &[usize],
+    y_tr: &[f64],
+    folds: &[(Vec<usize>, Vec<usize>)],
+    gammas: &[f64],
+    alphas: &[f64],
+) -> (f64, f64, f64, f64, f64) {
+    let max_tasks = (gammas.len() * folds.len()).max(1);
+    let n_workers = rayon::current_num_threads().max(1).min(max_tasks);
+    let mut scratches: Vec<KrrCvScratch> =
+        (0..n_workers).map(|_| KrrCvScratch::default()).collect();
+    eval_krr_grid_cv_with_scratches(
+        gram,
+        n_all,
+        tr_global,
+        y_tr,
+        folds,
+        gammas,
+        alphas,
+        &mut scratches,
+    )
 }
 
 /// Center train Gram K_tr (n_tr x n_tr) and cross Gram K_te (n_te x n_tr) in feature space.
@@ -903,8 +1060,22 @@ pub fn gs_krr_cv_tune_from_gram_f64<'py>(
     let res = py.detach(|| {
         run_with_pool(&pool, || {
             let folds = make_kfold_splits(tr.len(), cv_folds, seed);
-            let (mut bg, mut ba, mut br2, mut bp, mut brmse) =
-                eval_krr_grid_cv(gram_slice, n_all, &tr, y_tr, &folds, &gammas, &alphas);
+            let max_tasks = (gammas.len() * folds.len())
+                .max(if refine { 5 * folds.len() } else { 0 })
+                .max(1);
+            let n_workers = rayon::current_num_threads().max(1).min(max_tasks);
+            let mut scratches: Vec<KrrCvScratch> =
+                (0..n_workers).map(|_| KrrCvScratch::default()).collect();
+            let (mut bg, mut ba, mut br2, mut bp, mut brmse) = eval_krr_grid_cv_with_scratches(
+                gram_slice,
+                n_all,
+                &tr,
+                y_tr,
+                &folds,
+                &gammas,
+                &alphas,
+                &mut scratches,
+            );
 
             if refine {
                 let fine_gammas = vec![
@@ -921,7 +1092,7 @@ pub fn gs_krr_cv_tune_from_gram_f64<'py>(
                     ba * 2.0,
                     ba * 5.0,
                 ];
-                let (fg, fa, fr2, fp, frmse) = eval_krr_grid_cv(
+                let (fg, fa, fr2, fp, frmse) = eval_krr_grid_cv_with_scratches(
                     gram_slice,
                     n_all,
                     &tr,
@@ -929,6 +1100,7 @@ pub fn gs_krr_cv_tune_from_gram_f64<'py>(
                     &folds,
                     &fine_gammas,
                     &fine_alphas,
+                    &mut scratches,
                 );
                 if (fp > bp + 1e-12) || ((fp - bp).abs() <= 1e-12 && fr2 > br2 + 1e-12) {
                     bg = fg;

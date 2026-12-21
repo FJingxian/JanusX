@@ -2534,7 +2534,10 @@ fn build_farmcpu_gpu_resident_cache(
         && farmcpu_gpu_resident_enabled()
         && !force_stream
     {
-        if let Some(res_bed) = packed_source.resident_packed_bed() {
+        if let Some(res_bed) = packed_source
+            .resident_packed_bed()
+            .filter(|rb| rb.packed_bed_page_aligned().is_some())
+        {
             let fail_nocopy = |reason: String| -> Result<Option<FarmcpuGpuResidentCache>, String> {
                 let msg = format!(
                     "[FarmCPU Metal -pg zero-copy] failed (no copy fallback): {reason} (m={m}, n_samples={n_samples}, bytes_per_snp={bytes_per_snp}, resident_n_snps={}, resident_bytes_per_snp={})",

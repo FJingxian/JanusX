@@ -3335,7 +3335,9 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                     if allow_full {
                         if let RrblupPcgSource::Windowed { matrix, .. } = &source {
                             if let Some(res_bed) = matrix.resident_packed_bed() {
-                                if ctx.backend_tag().eq_ignore_ascii_case("metal") {
+                                if ctx.backend_tag().eq_ignore_ascii_case("metal")
+                                    && res_bed.packed_bed_page_aligned().is_some()
+                                {
                                     let (_, compact_ztz_gpu, _, _) =
                                         ctx.rsvd_resident_peaks(0, m, padded_n, 1, false);
                                     let mat = ctx
@@ -12270,7 +12272,7 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
         clear_rrblup_gpu_resident_cache();
 
         if allow_full && ctx.backend_tag().eq_ignore_ascii_case("metal") {
-            if let Some(res_bed) = matrix.resident_packed_bed() {
+            if let Some(res_bed) = matrix.resident_packed_bed().filter(|rb| rb.packed_bed_page_aligned().is_some()) {
                 let mut cand_k = tasks.len().min(32);
                 let mut last_nocopy_err: Option<String> = None;
                 while cand_k >= 1 {
@@ -14473,7 +14475,7 @@ fn plan_rrblup_grm_shared_resident_cache(
     let allow_full = max_res_override.map_or(true, |cap| cap >= m);
     let is_metal = backend_tag.eq_ignore_ascii_case("metal");
     if is_metal && allow_full {
-        if let Some(res_bed) = resident_bed {
+        if let Some(res_bed) = resident_bed.filter(|rb| rb.packed_bed_page_aligned().is_some()) {
             let mut pcg_luts = Vec::new();
             crate::bed2bit_gpu::build_standardized_luts_f32(
                 row_flip,

@@ -1376,13 +1376,23 @@ fn lapack_dsyevr_col_major_raw(
     ))
 }
 
+#[derive(Default)]
+pub(crate) struct EighScratch {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    work: Vec<f64>,
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    iwork: Vec<CblasInt>,
+}
+
 #[inline]
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn lapack_dsyevd_col_major_raw_inplace(
+fn lapack_dsyevd_col_major_raw_inplace_with_scratch(
     a_col_major: &mut [f64],
     n: usize,
     jobz: EighJobz,
-) -> Result<(Vec<f64>, &'static str), String> {
+    w_out: &mut Vec<f64>,
+    scratch: &mut EighScratch,
+) -> Result<&'static str, String> {
     let n_i = n as CblasInt;
     let lda = n_i;
     let jobz_flag = [
@@ -1392,7 +1402,7 @@ fn lapack_dsyevd_col_major_raw_inplace(
     let uplo = [b'U' as std::os::raw::c_char, 0];
     let need_vec = matches!(jobz, EighJobz::ValuesAndVectors);
 
-    let mut w = vec![0.0_f64; n];
+    w_out.resize(n, 0.0_f64);
     let mut info: CblasInt = 0;
     let mut lwork: CblasInt = -1;
     let mut liwork: CblasInt = -1;
@@ -1406,7 +1416,7 @@ fn lapack_dsyevd_col_major_raw_inplace(
             &n_i,
             a_col_major.as_mut_ptr(),
             &lda,
-            w.as_mut_ptr(),
+            w_out.as_mut_ptr(),
             work_q.as_mut_ptr(),
             &lwork,
             iwork_q.as_mut_ptr(),
@@ -1423,8 +1433,12 @@ fn lapack_dsyevd_col_major_raw_inplace(
 
     let (lwork_use, lwork_len) = lapack_f64_workspace_len(work_q[0], "dsyevd")?;
     let (liwork_use, liwork_len) = lapack_i32_workspace_len(iwork_q[0], "dsyevd")?;
-    let mut work = vec![0.0_f64; lwork_len];
-    let mut iwork = vec![0 as CblasInt; liwork_len];
+    if scratch.work.len() < lwork_len {
+        scratch.work.resize(lwork_len, 0.0_f64);
+    }
+    if scratch.iwork.len() < liwork_len {
+        scratch.iwork.resize(liwork_len, 0 as CblasInt);
+    }
     info = 0;
     lwork = lwork_use;
     liwork = liwork_use;
@@ -1435,10 +1449,10 @@ fn lapack_dsyevd_col_major_raw_inplace(
             &n_i,
             a_col_major.as_mut_ptr(),
             &lda,
-            w.as_mut_ptr(),
-            work.as_mut_ptr(),
+            w_out.as_mut_ptr(),
+            scratch.work.as_mut_ptr(),
             &lwork,
-            iwork.as_mut_ptr(),
+            scratch.iwork.as_mut_ptr(),
             &liwork,
             &mut info,
         )
@@ -1453,7 +1467,26 @@ fn lapack_dsyevd_col_major_raw_inplace(
     if need_vec {
         transpose_square_inplace(a_col_major, n);
     }
-    Ok((w, lapack_dsyevd_backend_label()))
+    Ok(lapack_dsyevd_backend_label())
+}
+
+#[inline]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn lapack_dsyevd_col_major_raw_inplace(
+    a_col_major: &mut [f64],
+    n: usize,
+    jobz: EighJobz,
+) -> Result<(Vec<f64>, &'static str), String> {
+    let mut w = Vec::new();
+    let mut scratch = EighScratch::default();
+    let backend = lapack_dsyevd_col_major_raw_inplace_with_scratch(
+        a_col_major,
+        n,
+        jobz,
+        &mut w,
+        &mut scratch,
+    )?;
+    Ok((w, backend))
 }
 
 #[inline]
@@ -1608,6 +1641,50 @@ pub fn symmetric_eigh_f64_row_major(
     )?;
     let vecs = evecs.ok_or_else(|| "eigh internal error: missing eigenvectors".to_string())?;
     Ok((evals, vecs, backend))
+}
+
+/// In-place symmetric eigendecomposition reusing caller-owned `EighScratch`.
+/// Overwrites `a_sym_row_major` with row-major eigenvectors `Q` (columns are
+/// eigenvectors) and writes ascending eigenvalues into `evals_out`.
+pub(crate) fn symmetric_eigh_f64_inplace_with_scratch(
+    a_sym_row_major: &mut [f64],
+    n: usize,
+    evals_out: &mut Vec<f64>,
+    scratch: &mut EighScratch,
+) -> Result<&'static str, String> {
+    validate_eigh_dims(n, a_sym_row_major.len(), "symmetric_eigh_f64_inplace_with_scratch")?;
+    if n == 0 {
+        evals_out.clear();
+        return Ok("empty");
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        let primary = resolve_eigh_driver_for_problem(
+            resolve_eigh_driver_from_env(),
+            n,
+            EighJobz::ValuesAndVectors,
+        );
+        if matches!(primary, EighDriver::Dsyevd) {
+            symmetrize_square_inplace_f64(
+                a_sym_row_major,
+                n,
+                "symmetric_eigh_f64_inplace_with_scratch",
+            )?;
+            return lapack_dsyevd_col_major_raw_inplace_with_scratch(
+                a_sym_row_major,
+                n,
+                EighJobz::ValuesAndVectors,
+                evals_out,
+                scratch,
+            );
+        }
+    }
+    let _ = scratch;
+    let (evals, vecs, backend) = symmetric_eigh_f64_row_major(a_sym_row_major, n)?;
+    evals_out.clear();
+    evals_out.extend_from_slice(&evals);
+    a_sym_row_major.copy_from_slice(&vecs);
+    Ok(backend)
 }
 
 #[pyfunction]

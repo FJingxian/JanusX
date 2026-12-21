@@ -82,6 +82,9 @@ import queue as queue_mod
 import concurrent.futures as cf
 from ._kernel_ml import (
     KERNEL_ML_METHODS as _KERNEL_ML_METHODS,
+    compute_packed_gram_cache_signature,
+    estimate_kernel_ml_cv_memory_bytes,
+    symmetrize_square_inplace,
     PACKED_RUST_ML_METHODS as _PACKED_RUST_ML_METHODS,
     can_use_dense_enet_ml as _can_use_dense_enet_ml,
     can_use_dense_gbdt_ml as _can_use_dense_gbdt_ml,
@@ -258,9 +261,11 @@ from janusx.script._common.grmio import (
     grm_load_status_fail,
     grm_load_status_open,
     latest_genotype_mtime,
+    load_grm_matrix,
     load_or_materialize_square_grm_cache,
     load_square_grm_npy_memmap,
     read_id_file,
+    resolve_grm_id_path,
 )
 from janusx.script._common.genoio import (
     determine_genotype_source_from_args,
@@ -1098,9 +1103,12 @@ def _packed_ctx_prefers_metadata_stream(
 
 
 def _looks_like_packed_ctx(obj: typing.Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    if bool(obj.get("__gs_external_grm_mode__", False)) and ("__gs_ml_std_gram_cache__" in obj):
+        return True
     return (
-        isinstance(obj, dict)
-        and ("n_samples" in obj)
+        ("n_samples" in obj)
         and ("maf" in obj)
         and (("packed" in obj) or ("source_prefix" in obj))
     )
@@ -3983,7 +3991,7 @@ def _build_gs_cv_fold_subrows(
                 "fold": f"Fold {fid}",
                 "n_train": f.get("n_train"),
                 "n_predict": f.get("n_valid"),
-                "snps": int(eff_snp),
+                "snps": (int(eff_snp) if int(eff_snp) > 0 else None),
                 "pearson": f.get("pearson"),
                 "rmse": f.get("rmse"),
                 "r2": f.get("r2"),
@@ -5745,8 +5753,8 @@ def _build_gblup_cv_grm_once(
 
     if grm.ndim != 2 or grm.shape[0] != grm.shape[1]:
         raise ValueError(f"GBLUP CV GRM must be square; got shape={grm.shape}.")
-    grm = 0.5 * (grm + grm.T)
-    return np.ascontiguousarray(grm, dtype=np.float64)
+    grm = np.ascontiguousarray(grm, dtype=np.float64)
+    return symmetrize_square_inplace(grm)
 
 
 def _rrblup_standardized_grm_disk_cache_paths(
@@ -5779,6 +5787,22 @@ def _rrblup_standardized_grm_disk_cache_paths(
         if np.isfinite(het_val) and het_val < 1.0:
             cache_prefix = f"{cache_prefix}.het{het_val:g}"
     mgrm_tag = "2_hwe" if std_mode_norm == "hwe_global" else "2_emp"
+    m_active = int(_packed_ctx_active_rows(packed_ctx))
+    if m_active > 0:
+        active_rows = np.arange(m_active, dtype=np.int64)
+        _decode_rows, row_flip, row_maf, _ = _resolve_packed_decode_rows_and_metadata(
+            packed_ctx,
+            active_rows,
+        )
+        source_row_indices = _packed_ctx_active_row_idx(packed_ctx)
+        cache_sig = compute_packed_gram_cache_signature(
+            packed_ctx,
+            row_source_indices=source_row_indices,
+            row_flip=row_flip,
+            row_maf=row_maf,
+            mgrm_tag=mgrm_tag,
+        )
+        cache_prefix = f"{cache_prefix}.sig{cache_sig}"
     grm_path, id_path = grm_cache_paths(cache_prefix, mgrm=mgrm_tag)
     return source_prefix, grm_path, id_path
 
@@ -6537,8 +6561,9 @@ def _fit_gblup_reml_from_grm(
         }
 
     x = np.ones((n, 1), dtype=np.float64)
-    g_fit = np.ascontiguousarray(0.5 * (g_base + g_base.T), dtype=np.float64)
-    g_fit += np.eye(n, dtype=np.float64) * np.float64(1e-6)
+    g_fit = np.array(g_base, dtype=np.float64, order="C", copy=True)
+    g_fit = symmetrize_square_inplace(g_fit)
+    g_fit.flat[:: n + 1] += np.float64(1e-6)
     evals, evec = np.linalg.eigh(g_fit)
     evals = np.asarray(evals, dtype=np.float64)
     evec = np.asarray(evec, dtype=np.float64)
@@ -13846,7 +13871,11 @@ def _run_method_task(
             spear = float(fold_metrics.get("spearman", np.nan))
             r2 = float(fold_metrics.get("r2", np.nan))
             mse = float(fold_metrics.get("mse", np.nan))
+            rmse = float(np.sqrt(mse)) if (np.isfinite(mse) and mse >= 0.0) else float("nan")
             mae = float(fold_metrics.get("mae", np.nan))
+            fold_shared_solve = bool(
+                method == "rrBLUP" and ("fold", int(fold_id)) in rrblup_batch_precomputed
+            )
             elapsed = float(time.time() - t_fold)
             fold_rows.append((method, int(fold_id), pear, spear, r2, float(pve), elapsed, mse, mae))
             _emit_stage(
@@ -13860,9 +13889,11 @@ def _run_method_task(
                 spearman=float(spear),
                 r2=float(r2),
                 mse=float(mse),
+                rmse=float(rmse),
                 mae=float(mae),
                 pve=float(pve),
                 elapsed=float(max(0.0, elapsed)),
+                shared_solve=bool(fold_shared_solve),
             )
             if progress_queue is not None:
                 try:
@@ -17245,6 +17276,20 @@ def _run_methods_parallel(
     def _resolve_blup_dispatch_runtime() -> BlupDispatch:
         n_train_local = int(np.asarray(train_pheno).reshape(-1).shape[0])
         if isinstance(packed_ctx, dict) and bool(packed_ctx.get("__gblup_force_gblup_dispatch__", False)):
+            if bool(packed_ctx.get("__gs_external_grm_mode__", False)):
+                grm_kind_lbl = str(packed_ctx.get("__gs_external_grm_kind__", "GRM") or "GRM")
+                return BlupDispatch(
+                    requested_method=BLUP_METHOD,
+                    effective_method=_GBLUP_METHOD_ADD,
+                    rrblup_solver=None,
+                    rrblup_exact_backend=None,
+                    route_key="gblup_external_grm",
+                    route_label=f"GBLUP (external {grm_kind_lbl})",
+                    n_samples=int(n_train_local),
+                    n_markers=0,
+                    threshold_n=int(BLUP_SMALL_N),
+                    threshold_m=0,
+                )
             n_ibd_bins = int(packed_ctx.get("__gblup_ibd_bins__", 0))
             return BlupDispatch(
                 requested_method=BLUP_METHOD,
@@ -17405,6 +17450,7 @@ def _run_methods_parallel(
                     search_stage = "Search"
                     stage_starts: dict[str, float] = {}
                     cv_fold_meta: dict[int, dict[str, typing.Any]] = {}
+                    emitted_cv_fold_ids: set[int] = set()
                     task_peak_rss_bytes: int | None = _get_live_process_rss_bytes()
 
                     def _sample_task_rss() -> int | None:
@@ -17420,12 +17466,34 @@ def _run_methods_parallel(
                         cur_rss = _sample_task_rss()
                         if ev == "cv_fold_end":
                             fold_id = int(payload.get("fold", 0) or 0)
+                            fold_el = _gs_finite_or_none(payload.get("elapsed"))
                             cv_fold_meta[fold_id] = {
                                 "n_train": payload.get("n_train"),
                                 "n_valid": payload.get("n_test"),
-                                "elapsed": _gs_finite_or_none(payload.get("elapsed")),
+                                "elapsed": fold_el,
                                 "rss_bytes": cur_rss,
                             }
+                            if fold_id > 0 and fold_id not in emitted_cv_fold_ids:
+                                fold_shared = bool(payload.get("shared_solve", False))
+                                fold_mse = _gs_finite_or_none(payload.get("mse"))
+                                fold_rmse = _gs_finite_or_none(payload.get("rmse"))
+                                if fold_rmse is None and fold_mse is not None and fold_mse >= 0.0:
+                                    fold_rmse = float(np.sqrt(fold_mse))
+                                task_rep.emit_subrow(
+                                    trait=str(progress_trait),
+                                    model=m_disp,
+                                    fold=f"Fold {fold_id}",
+                                    n_train=payload.get("n_train"),
+                                    n_predict=payload.get("n_test"),
+                                    snps=(int(progress_snps) if (progress_snps is not None and int(progress_snps) > 0) else None),
+                                    pearson=_gs_finite_or_none(payload.get("pearson")),
+                                    rmse=fold_rmse,
+                                    r2=_gs_finite_or_none(payload.get("r2")),
+                                    pve=_gs_finite_or_none(payload.get("pve")),
+                                    time_s=(None if fold_shared else fold_el),
+                                    rss_bytes=cur_rss,
+                                )
+                                emitted_cv_fold_ids.add(fold_id)
                             return
                         stage_key, _, action = ev.rpartition("_")
                         stage_names = {
@@ -17567,6 +17635,7 @@ def _run_methods_parallel(
                     res["__stage_lines_emitted"] = True
                     res["__cv_line_emitted"] = True
                     res["__cv_fold_meta"] = dict(cv_fold_meta)
+                    res["__emitted_cv_fold_ids"] = set(emitted_cv_fold_ids)
                     res["__task_peak_rss_bytes"] = task_peak_rss_bytes
                     res["__active_task_reporter"] = task_rep
                     out.append(res)
@@ -19912,12 +19981,19 @@ def _maybe_preload_gs_pgen_resident(
         return None
 
     src_label = os.path.basename(src_path)
+    _pre_rep = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
+    _use_prep_stage = bool(_pre_rep is not None and not getattr(_pre_rep, "_task_phase_active", False))
+    preload_stage_label = f"Preloading genotype from {src_label}"
+    preload_open = f"{preload_stage_label}..."
     if explicit_pg:
-        preload_open = f"Preloading genotype from {src_label}..."
-        preload_fail = f"Preloading genotype from {src_label} ...Failed"
-        with CliStatus(
+        t_pre = time.monotonic()
+        with (
+            _pre_rep.prep_stage(preload_stage_label, kind="indeterminate")
+            if _use_prep_stage
+            else contextlib.nullcontext()
+        ), CliStatus(
             preload_open,
-            enabled=bool(use_spinner),
+            enabled=bool(use_spinner and (not _use_prep_stage)),
             use_process=True,
         ) as preload_task:
             try:
@@ -19930,27 +20006,39 @@ def _maybe_preload_gs_pgen_resident(
                 )
                 return None
             preload_elapsed = preload_task.clear()
-            preload_done = (
-                f"Preloaded genotype: {src_label} "
-                f"(n={int(reg[0]):,}, SNPs={format_compact_snp_count(int(reg[1]))}, {_format_debug_bytes(int(reg[2]))})"
-            )
-            if preload_elapsed is not None:
-                preload_done = f"{preload_done} [{format_elapsed(preload_elapsed)}]"
-            _pre_rep = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
-            if _pre_rep is not None and not getattr(_pre_rep, "_task_phase_active", False):
-                _pre_rep.prep(preload_done)
-            else:
-                logger.info(preload_done)
+        if preload_elapsed is None:
+            preload_elapsed = max(0.0, time.monotonic() - t_pre)
+        preload_done = (
+            f"Preloaded genotype: {src_label} "
+            f"(n={int(reg[0]):,}, SNPs={format_compact_snp_count(int(reg[1]))}, {_format_debug_bytes(int(reg[2]))})"
+        )
+        if preload_elapsed is not None:
+            preload_done = f"{preload_done} [{format_elapsed(preload_elapsed)}]"
+        if _use_prep_stage:
+            _pre_rep.prep(preload_done)
+        else:
+            logger.info(preload_done)
     else:
-        try:
-            reg = _jxrs.gwas_memload_register(src_path, int(max(1, int(threads))))
-        except Exception as exc:
-            if debug_mode:
-                logger.warning(
-                    "[GS] Resident genotype preload failed (%s); falling back to streaming from disk.",
-                    exc,
-                )
-            return None
+        with (
+            _pre_rep.prep_stage(preload_stage_label, kind="indeterminate")
+            if _use_prep_stage
+            else contextlib.nullcontext()
+        ), CliStatus(
+            preload_open,
+            enabled=bool(use_spinner and (not _use_prep_stage)),
+            use_process=True,
+        ) as preload_task:
+            try:
+                reg = _jxrs.gwas_memload_register(src_path, int(max(1, int(threads))))
+            except Exception as exc:
+                preload_task.clear()
+                if debug_mode:
+                    logger.warning(
+                        "[GS] Resident genotype preload failed (%s); falling back to streaming from disk.",
+                        exc,
+                    )
+                return None
+            preload_task.clear()
         if debug_mode:
             logger.info(
                 "[GS-DEBUG] Preloaded %s into resident cache: n=%d nSNP=%d bytes=%s",
@@ -20570,48 +20658,31 @@ def _report_hash_kernel_sanity_check(
                 f"ΔPVE={float(qc_row['pve_delta']):.3f}",
             ]
 
-        if use_spinner:
-            qc = _run_indeterminate_task_with_progress_bar(
-                desc="Estimate",
-                enabled=True,
-                runner=lambda: _hash_kernel_sanity_check(
-                    packed_ctx=packed_ctx,
-                    sample_ids=np.asarray(sample_ids, dtype=str),
-                    pheno=pheno,
-                    hash_dim=(None if hash_dim is None else int(hash_dim)),
-                    hash_seed=int(hash_seed),
-                    standardize=bool(hash_standardize),
-                    n_jobs=max(1, int(n_jobs)),
-                    baseline_packed_ctx=baseline_packed_ctx,
-                    sample_n=int(_HASH_KERNEL_QC_SAMPLE_N),
-                ),
-            )
-            _est_msg = f"Estimated hash kernel QC ({', '.join(_estimate_details(qc))}) [{format_elapsed(time.monotonic() - t0)}]"
-            _est_rep = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
-            if _est_rep is not None and not getattr(_est_rep, "_task_phase_active", False):
-                _est_rep.prep(_est_msg)
-            elif logger is not None:
-                logger.info(_est_msg)
-        else:
-            with CliStatus("Running estimate...", enabled=use_spinner) as task:
-                qc = _hash_kernel_sanity_check(
-                    packed_ctx=packed_ctx,
-                    sample_ids=np.asarray(sample_ids, dtype=str),
-                    pheno=pheno,
-                    hash_dim=(None if hash_dim is None else int(hash_dim)),
-                    hash_seed=int(hash_seed),
-                    standardize=bool(hash_standardize),
-                    n_jobs=max(1, int(n_jobs)),
-                    baseline_packed_ctx=baseline_packed_ctx,
-                    sample_n=int(_HASH_KERNEL_QC_SAMPLE_N),
-                )
-                _est_dt = task.clear()
-                _est_msg = f"Estimated hash kernel QC ({', '.join(_estimate_details(qc))})" + (f" [{format_elapsed(_est_dt)}]" if _est_dt is not None else "")
-                _est_rep = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
-                if _est_rep is not None and not getattr(_est_rep, "_task_phase_active", False):
-                    _est_rep.prep(_est_msg)
-                elif logger is not None:
-                    logger.info(_est_msg)
+        _est_rep = getattr(logger, "_janusx_run_reporter", None) if logger is not None else None
+        qc = _run_indeterminate_task_with_progress_bar(
+            desc="Running hash kernel QC estimate",
+            enabled=bool(use_spinner),
+            reporter=_est_rep,
+            runner=lambda: _hash_kernel_sanity_check(
+                packed_ctx=packed_ctx,
+                sample_ids=np.asarray(sample_ids, dtype=str),
+                pheno=pheno,
+                hash_dim=(None if hash_dim is None else int(hash_dim)),
+                hash_seed=int(hash_seed),
+                standardize=bool(hash_standardize),
+                n_jobs=max(1, int(n_jobs)),
+                baseline_packed_ctx=baseline_packed_ctx,
+                sample_n=int(_HASH_KERNEL_QC_SAMPLE_N),
+            ),
+        )
+        _est_msg = (
+            f"Estimated hash kernel QC ({', '.join(_estimate_details(qc))}) "
+            f"[{format_elapsed(time.monotonic() - t0)}]"
+        )
+        if _est_rep is not None and not getattr(_est_rep, "_task_phase_active", False):
+            _est_rep.prep(_est_msg)
+        elif logger is not None:
+            logger.info(_est_msg)
         if bool(debug_mode):
             logger.info(
                 "Estimate details: "
@@ -20708,12 +20779,37 @@ def _compact_done_message(name: str, details: list[str] | None = None) -> str:
     return f"{base} ({', '.join(chosen)})"
 
 
+@contextlib.contextmanager
+def _gs_reporter_stage(
+    reporter: RunReporter | None,
+    label: str,
+) -> typing.Iterator[None]:
+    if reporter is None:
+        yield
+        return
+    if getattr(reporter, "_task_phase_active", False) or getattr(
+        reporter, "_table_header_printed", False
+    ):
+        reporter.live_stage_start(label)
+        try:
+            yield
+        finally:
+            reporter.live_stage_end()
+    else:
+        with reporter.prep_stage(label, kind="indeterminate"):
+            yield
+
+
 def _run_indeterminate_task_with_progress_bar(
     *,
     desc: str,
     enabled: bool,
     runner: typing.Callable[[], typing.Any],
+    reporter: RunReporter | None = None,
 ) -> typing.Any:
+    if reporter is not None:
+        with _gs_reporter_stage(reporter, str(desc)):
+            return runner()
     if not bool(enabled):
         return runner()
     # This runner has no measurable work total. Keep elapsed time visible
@@ -20904,6 +21000,7 @@ def parse_args(argv: typing.Optional[list[str]] = None):
             "jx gs -hmp geno.hmp.gz -p pheno.tsv -BLUP -cv 5",
             "jx gs -file geno_prefix -p pheno.tsv -BLUP -cv 5",
             "jx gs -bfile geno_prefix -p pheno.tsv -BLUP -cv 5",
+            "jx gs -k geno.cGRM.npy -p pheno.tsv -BLUP -KRR -SVM -PLS -cv 5",
             "jx gs -vcf geno.vcf.gz -p pheno.tsv -GBDT -SVM -ENET -PLS -KRR -cv 5",
             "jx gs -vcf geno.vcf.gz -p pheno.tsv -BLUP -BayesA -cv 5",
             "jx gs -h -dev",
@@ -20924,6 +21021,20 @@ def parse_args(argv: typing.Optional[list[str]] = None):
         help=(
             "JanusX binary ancestry .jhibd file for haplotype-IBD GBLUP "
             "(currently supported only with -BLUP/-GBLUP)."
+        ),
+    )
+    geno_group.add_argument(
+        "-k",
+        "--grm",
+        dest="grm",
+        type=str,
+        default=None,
+        metavar="FILE",
+        help=(
+            "Precomputed dense GRM matrix (.npy or text with matching .id file, "
+            "e.g. .cGRM.npy or .sGRM.npy from 'jx grm') without genotype input. "
+            "Supports kernel-based models only (-BLUP, -KRR, -SVM, -PLS); "
+            "incompatible with marker-level models (Bayes/ENET/GBDT) and --save-model."
         ),
     )
     phenotype_group = parser.add_argument_group(
@@ -21180,7 +21291,6 @@ def parse_args(argv: typing.Optional[list[str]] = None):
     )
     optional_group.add_argument(
         "-limit-predtrain", "--limit-predtrain",
-        "-limit-train", "--limit-train",
         type=int,
         default=None,
         dest="limit_predtrain",
@@ -21461,7 +21571,7 @@ def parse_args(argv: typing.Optional[list[str]] = None):
     )
 
     args, extras = parser.parse_known_args(argv)
-    has_genotype = bool(args.vcf or args.hmp or args.bfile or args.pfile or args.file or getattr(args, "ibd", None))
+    has_genotype = bool(args.vcf or args.hmp or args.bfile or args.pfile or args.file or getattr(args, "ibd", None) or getattr(args, "grm", None))
     has_pheno = bool(args.pheno)
     model_paths = [
         str(safe_expanduser(str(path).strip()))
@@ -21481,10 +21591,10 @@ def parse_args(argv: typing.Optional[list[str]] = None):
     if (not has_pheno) and (not has_model) and (not has_genotype):
         parser.error(
             "the following arguments are required: (-p/--pheno | -model/--model) & "
-            "(-vcf VCF | -hmp HMP | -file FILE | -bfile BFILE | -pfile PFILE | -ibd IBD)"
+            "(-vcf VCF | -hmp HMP | -file FILE | -bfile BFILE | -pfile PFILE | -ibd IBD | -k GRM)"
         )
     if not has_genotype:
-        parser.error("the following arguments are required: (-vcf VCF | -hmp HMP | -file FILE | -bfile BFILE | -pfile PFILE | -ibd IBD)")
+        parser.error("the following arguments are required: (-vcf VCF | -hmp HMP | -file FILE | -bfile BFILE | -pfile PFILE | -ibd IBD | -k GRM)")
     if (not has_pheno) and (not has_model):
         parser.error("the following arguments are required: (-p/--pheno | -model/--model)")
     if has_pheno and len(model_paths) > 1:
@@ -21521,7 +21631,7 @@ def parse_args(argv: typing.Optional[list[str]] = None):
     except ValueError as e:
         parser.error(str(e))
     if (args.limit_predtrain is not None) and (int(args.limit_predtrain) < 0):
-        parser.error("--limit-predtrain/--limit-train must be >= 0.")
+        parser.error("--limit-predtrain must be >= 0.")
     if (not np.isfinite(float(args.rrblup_lambda))) or (float(args.rrblup_lambda) < 0.0):
         parser.error("--rrblup-lambda must be a finite value >= 0.")
     try:
@@ -21655,10 +21765,18 @@ def _resolve_gs_pipeline_paths(
                 base = base[: -len(ext)]
                 break
         auto_prefix = base
+    elif getattr(args, "grm", None):
+        gfile = str(args.grm)
+        base = os.path.basename(gfile)
+        for ext in (".cgrm.npy", ".sgrm.npy", ".cgrm.txt", ".sgrm.txt", ".npy", ".txt", ".tsv", ".csv"):
+            if base.lower().endswith(ext):
+                base = base[: -len(ext)]
+                break
+        auto_prefix = base or "grm"
     elif args.bfile or args.pfile or getattr(args, "ibd", None):
         gfile, auto_prefix = determine_genotype_source_from_args(args)
     else:
-        raise ValueError("No genotype input detected. Use -vcf, -hmp, -file, -bfile, -pfile or -ibd.")
+        raise ValueError("No genotype input detected. Use -vcf, -hmp, -file, -bfile, -pfile, -ibd or -k/--grm.")
 
     out_dir, outprefix, out_stem = apply_output_prefix_compat(args, auto_prefix, argv=argv)
     gs_model_dir = os.path.join(str(out_dir), f"{out_stem}.gs.model")
@@ -21744,6 +21862,7 @@ def _precompute_rrblup_multi_trait_batch(
     wave_index: int = 1,
     wave_total: int = 1,
     device_spec: str | None = None,
+    reporter: typing.Any = None,
 ) -> dict[str, dict[str, typing.Any]]:
     """Jointly precompute HE variance components and multi-RHS PCG across eligible rrBLUP traits.
 
@@ -21915,13 +22034,22 @@ def _precompute_rrblup_multi_trait_batch(
     # Keep the live label short enough for the spinner and elapsed clock.
     wave_label = f"Wave {wave_index}/{wave_total}" if wave_total > 1 else f"Wave {wave_index}"
     live_label = f"BLUP {wave_index}/{wave_total}" if wave_total > 1 else "BLUP"
-    he_status_ctx = CliStatus(
-        f"{live_label} / Variance estimation...",
-        enabled=bool(stdout_is_tty() and len(he_groups) > 0),
-        show_elapsed=True,
-        force_animate=True,
-    )
-    he_status_ctx.__enter__()
+    he_stage_label = f"{live_label} / Variance estimation ({len(eligible_traits)} traits)"
+    he_status_ctx: CliStatus | None = None
+    if len(he_groups) > 0:
+        if reporter is not None:
+            if getattr(reporter, "interactive", False):
+                reporter.live_stage_start(he_stage_label)
+            else:
+                reporter._write_console(f"  STAGE  [wave] {he_stage_label}")
+        else:
+            he_status_ctx = CliStatus(
+                f"{live_label} / Variance estimation...",
+                enabled=bool(stdout_is_tty()),
+                show_elapsed=True,
+                force_animate=True,
+            )
+            he_status_ctx.__enter__()
     try:
       for group_items in he_groups.values():
         rep = group_items[0]
@@ -22069,7 +22197,11 @@ def _precompute_rrblup_multi_trait_batch(
                         flush=True,
                     )
     finally:
-        he_status_ctx.__exit__(None, None, None)
+        if reporter is not None and len(he_groups) > 0:
+            if getattr(reporter, "interactive", False):
+                reporter.live_stage_end()
+        elif he_status_ctx is not None:
+            he_status_ctx.__exit__(None, None, None)
 
     he_elapsed_sec = float(max(0.0, time.monotonic() - t_he_start))
     ready_traits = [
@@ -22242,13 +22374,24 @@ def _precompute_rrblup_multi_trait_batch(
             t_pcg_group = time.monotonic()
             tty_pcg_live = bool(stdout_is_tty())
             n_tasks_live = int(len(task_meta))
-            with CliStatus(
-                f"{live_label} / PCG ({n_tasks_live}t)...",
-                enabled=tty_pcg_live,
-                show_elapsed=True,
-                force_animate=True,
-            ) as pcg_status:
-                if tty_pcg_live:
+            pcg_stage_base = f"{live_label} / Joint PCG ({n_tasks_live} systems)"
+            pcg_status_ctx: CliStatus | None = None
+            if reporter is not None:
+                if getattr(reporter, "interactive", False):
+                    reporter.live_stage_start(pcg_stage_base)
+                else:
+                    reporter._write_console(f"  STAGE  [wave] {pcg_stage_base}")
+            else:
+                pcg_status_ctx = CliStatus(
+                    f"{live_label} / PCG ({n_tasks_live}t)...",
+                    enabled=tty_pcg_live,
+                    show_elapsed=True,
+                    force_animate=True,
+                )
+                pcg_status_ctx.__enter__()
+            try:
+                _rep_interactive = bool(reporter is not None and getattr(reporter, "interactive", False))
+                if _rep_interactive or (reporter is None and tty_pcg_live):
                     _last_pcg_ui_ts = [t_pcg_group]
 
                     def _on_mt_pcg_progress(
@@ -22259,21 +22402,35 @@ def _precompute_rrblup_multi_trait_batch(
                         try:
                             it_now = int(max(0, int(done)))
                             now = time.monotonic()
+                            tot_i = int(total_iters) if int(total_iters) > 0 else int(pcg_max_iter_b)
                             is_final = (int(total_iters) > 0 and it_now >= int(total_iters))
-                            if (now - _last_pcg_ui_ts[0]) < 1.0 and not (
+                            if (now - _last_pcg_ui_ts[0]) < 0.5 and not (
                                 is_final and _last_pcg_ui_ts[0] > t_pcg_group
                             ):
                                 return
                             _last_pcg_ui_ts[0] = now
                             res_f = float(rel_res_now)
-                            if np.isfinite(res_f):
-                                pcg_status.set_desc(
-                                    f"{live_label} / PCG ({n_tasks_live}t) / it {it_now} / {res_f:.1e}"
+                            if _rep_interactive:
+                                st_txt = (
+                                    f"{pcg_stage_base} / res {res_f:.1e}"
+                                    if np.isfinite(res_f)
+                                    else pcg_stage_base
                                 )
-                            else:
-                                pcg_status.set_desc(
-                                    f"{live_label} / PCG ({n_tasks_live}t) / it {it_now}"
+                                reporter.live_stage_progress(
+                                    min(it_now, tot_i),
+                                    tot_i,
+                                    stage=st_txt,
+                                    kind="bounded",
                                 )
+                            elif pcg_status_ctx is not None:
+                                if np.isfinite(res_f):
+                                    pcg_status_ctx.set_desc(
+                                        f"{live_label} / PCG ({n_tasks_live}t) / it {it_now} / {res_f:.1e}"
+                                    )
+                                else:
+                                    pcg_status_ctx.set_desc(
+                                        f"{live_label} / PCG ({n_tasks_live}t) / it {it_now}"
+                                    )
                         except Exception:
                             return
 
@@ -22294,6 +22451,12 @@ def _precompute_rrblup_multi_trait_batch(
                         lam_list,
                         **batch_kwargs,
                     )
+            finally:
+                if reporter is not None:
+                    if getattr(reporter, "interactive", False):
+                        reporter.live_stage_end()
+                elif pcg_status_ctx is not None:
+                    pcg_status_ctx.__exit__(None, None, None)
             pcg_elapsed_sec += float(max(0.0, time.monotonic() - t_pcg_group))
             if batch_fn_with_meta is not None:
                 batch_outs, _raw_meta_mt = _raw_batch_ret_g
@@ -22683,11 +22846,20 @@ def _run_gs_pipeline_impl_body(
 
     manual_packed_preprocess_requested = bool(args.hash_dim is not None)
     ibd_mode = bool(getattr(args, "ibd", None))
+    grm_mode = bool(getattr(args, "grm", None))
+    no_geno_mode = bool(ibd_mode or grm_mode)
+    grm_kind_label = "custom"
+    if grm_mode:
+        _grm_low = os.path.basename(str(gfile)).lower()
+        if "cgrm" in _grm_low:
+            grm_kind_label = "cGRM"
+        elif "sgrm" in _grm_low:
+            grm_kind_label = "sGRM"
     rr_solver_mode = str(rrblup_solver).strip().lower()
-    gfile_is_plink = False if ibd_mode else _is_plink_prefix(str(gfile))
+    gfile_is_plink = False if no_geno_mode else _is_plink_prefix(str(gfile))
     gfile_lower = str(gfile).strip().lower()
     bfile_non_plink_path = bool(
-        (not ibd_mode)
+        (not no_geno_mode)
         and (args.bfile or args.pfile)
         and (not gfile_is_plink)
         and os.path.isfile(str(gfile))
@@ -22704,10 +22876,10 @@ def _run_gs_pipeline_impl_body(
             or gfile_lower.endswith(".bin")
         )
     )
-    file_input_requested = bool((not ibd_mode) and (args.file or bfile_file_fallback_requested))
+    file_input_requested = bool((not no_geno_mode) and (args.file or bfile_file_fallback_requested))
     file_txt_like_requested = bool(file_input_requested and _is_txt_like_input(str(gfile)))
     input_vcf_hmp_requested = bool(
-        (not ibd_mode)
+        (not no_geno_mode)
         and (
             bool(args.vcf)
             or bool(args.hmp)
@@ -22718,7 +22890,7 @@ def _run_gs_pipeline_impl_body(
             )
         )
     )
-    input_cacheable_requested = bool((not ibd_mode) and (input_vcf_hmp_requested or file_input_requested))
+    input_cacheable_requested = bool((not no_geno_mode) and (input_vcf_hmp_requested or file_input_requested))
     file_memmap_preferred = bool(
         file_input_requested
         and (
@@ -22953,6 +23125,34 @@ def _run_gs_pipeline_impl_body(
             raise ValueError("jx gs -ibd does not support --hash.")
         if bool(getattr(args, "save_model", False)):
             raise ValueError("jx gs -ibd does not support --save-model yet.")
+    if grm_mode:
+        if str(gfile).strip().lower().endswith(".spgrm"):
+            raise ValueError(
+                "jx gs -k/--grm requires a dense GRM (.npy or text matrix with matching .id); "
+                "sparse .spgrm matrices are not supported."
+            )
+        if not os.path.isfile(str(gfile)):
+            raise FileNotFoundError(f"GRM file not found: {gfile}")
+        if model_mode:
+            raise ValueError(
+                "jx gs -k/--grm does not support --model (loaded marker models require genotypes)."
+            )
+        if not bool(args.pheno):
+            raise ValueError("jx gs -k/--grm requires a phenotype file (-p/--pheno).")
+        allowed_grm_methods = {BLUP_METHOD, _GBLUP_METHOD_ADD, "KRR", "SVM", "PLS"}
+        unsupported_grm = [str(m) for m in methods if str(m) not in allowed_grm_methods]
+        if len(unsupported_grm) > 0:
+            raise ValueError(
+                "jx gs -k/--grm supports kernel-based models only (-BLUP, -KRR, -SVM, -PLS); "
+                f"marker-level models require genotype input (unsupported: {', '.join(unsupported_grm)})."
+            )
+        if getattr(args, "hash_dim", None) is not None:
+            raise ValueError("jx gs -k/--grm does not support --hash.")
+        if bool(getattr(args, "save_model", False)):
+            raise ValueError(
+                "jx gs -k/--grm does not support --save-model "
+                "(exporting .jxmodel marker effects requires genotype input)."
+            )
     if args.BLUP and (not model_mode):
         if getattr(args, "hash_dim", None) is not None:
             logger.error("GS BLUP no longer supports --hash. Use the direct packed path instead.")
@@ -23008,16 +23208,28 @@ def _run_gs_pipeline_impl_body(
         logger.error("Rust backend missing top_fit_model export. Please rebuild JanusX.")
         raise SystemExit(1)
     ml_methods = {"GBDT", "SVM", "ENET", "PLS", "KRR"}
+    _kernel_ml_probe_ctx = (
+        {"source_prefix": str(gfile)}
+        if gfile_is_plink
+        else (
+            {
+                "__gs_external_grm_mode__": True,
+                "__gs_ml_std_gram_cache__": {"gram": np.empty((0, 0), dtype=np.float64)},
+            }
+            if grm_mode
+            else None
+        )
+    )
     _packed_rust_ml_early = {
         str(m)
         for m in methods
         if str(m) in ml_methods
-        and gfile_is_plink
+        and (_kernel_ml_probe_ctx is not None)
         and (not model_mode)
         and (args.hash_dim is None)
         and _can_use_packed_kernel_ml(
             str(m),
-            {"source_prefix": str(gfile)},
+            _kernel_ml_probe_ctx,
             _jxrs,
             save_model_artifact=bool(args.save_model),
         )
@@ -23195,17 +23407,17 @@ def _run_gs_pipeline_impl_body(
             else None
         )
         input_rows: list[tuple[str, object]] = [
-            ("Genotype", gfile),
+            ("GRM", f"{os.path.basename(str(gfile))} ({grm_kind_label})") if grm_mode else ("Genotype", gfile),
             ("Phenotype", args.pheno),
             ("Traits", ncol_cfg),
         ]
         if args.intrans:
             input_rows.append(("Phenotype transform", "inverse-normal"))
-        filter_rows: list[tuple[str, object]] = [
+        filter_rows: list[tuple[str, object]] = [] if grm_mode else [
             ("MAF", float(args.maf)),
             ("Missing", float(args.geno)),
         ]
-        if args.hash_dim is not None:
+        if (not grm_mode) and (args.hash_dim is not None):
             filter_rows.append(
                 (
                     "Hash",
@@ -23226,15 +23438,14 @@ def _run_gs_pipeline_impl_body(
             analysis_rows.append(("Model mode", "on"))
         if top_cfg is not None:
             analysis_rows.append(("TOP", top_cfg))
+        cfg_sections: list[tuple[str, list[tuple[str, object]]]] = [("Input", input_rows)]
+        if filter_rows:
+            cfg_sections.append(("Data filters", filter_rows))
+        cfg_sections.extend([("Analysis", analysis_rows), ("Runtime", [])])
         emit_cli_config_and_log(
             terminal_logger,
             module_name="GS",
-            sections=[
-                ("Input", input_rows),
-                ("Data filters", filter_rows),
-                ("Analysis", analysis_rows),
-                ("Runtime", []),
-            ],
+            sections=cfg_sections,
             args=args,
             requested_threads=int(requested_threads),
             using_threads=int(args.thread),
@@ -23325,10 +23536,10 @@ def _run_gs_pipeline_impl_body(
             or bool(bfile_file_fallback_requested)
         ):
             src_label = os.path.basename(str(gfile).rstrip("/\\")) or str(gfile)
-            with CliStatus(
-                f"Preparing PLINK cache for packed GS from {src_label}...",
-                enabled=use_spinner,
-            ) as task:
+            with gs_reporter.prep_stage(
+                f"Preparing PLINK cache for packed GS from {src_label}",
+                kind="indeterminate",
+            ):
                 try:
                     cached_prefix = prepare_cli_input_cache(
                         str(gfile),
@@ -23339,7 +23550,6 @@ def _run_gs_pipeline_impl_body(
                         threads=int(args.thread),
                     )
                 except Exception as ex:
-                    task.clear()
                     if hard_packed_preprocess_requested:
                         raise
                     logger.warning(
@@ -23352,7 +23562,6 @@ def _run_gs_pipeline_impl_body(
                     gfile_is_plink = True
                 elif cached_prefix is not None:
                     if hard_packed_preprocess_requested:
-                        task.fail("Preparing PLINK cache for packed GS ...Failed")
                         if pcg_packed_preprocess_requested:
                             logger.error(
                                 "rrBLUP solver=pcg requires packed PLINK cache, but input could not be "
@@ -23366,7 +23575,6 @@ def _run_gs_pipeline_impl_body(
                             f"Current input could not be converted to BED: {cached_prefix}."
                         )
                         raise SystemExit(1)
-                    task.clear()
                     logger.warning(
                         "Auto packed LMM cache produced non-PLINK output; fallback to dense path. "
                         f"resolved={cached_prefix}"
@@ -23393,15 +23601,11 @@ def _run_gs_pipeline_impl_body(
     # ------------------------------------------------------------------
     t_loading = time.time()
     psrc = os.path.basename(str(args.pheno).rstrip("/\\")) or str(args.pheno)
-    with CliStatus(
-        f"Loading phenotype from {psrc}...",
-        enabled=bool(use_spinner),
-    ) as task:
-        try:
-            pheno = _load_phenotype_flexible(args.pheno)
-        except Exception:
-            task.fail(f"Loading phenotype from {psrc} ...Failed")
-            raise
+    with gs_reporter.prep_stage(
+        f"Loading phenotype from {psrc}",
+        kind="indeterminate",
+    ):
+        pheno = _load_phenotype_flexible(args.pheno)
 
     if pheno.shape[1] <= 0:
         logger.error(
@@ -23443,6 +23647,11 @@ def _run_gs_pipeline_impl_body(
         logger.info(
             "Phenotype transform: inverse-normal rank transform "
             "(average ties; finite values only; transformed scale)."
+        )
+
+    if bool(log):
+        gs_reporter.prep(
+            f"Loaded phenotype: {psrc} (n={int(pheno.shape[0]):,}, traits={int(pheno.shape[1])})"
         )
 
     # Runtime-thread default tuning:
@@ -23505,12 +23714,12 @@ def _run_gs_pipeline_impl_body(
     packed_rust_ml_eligible = {
         str(m)
         for m in methods
-        if gfile_is_plink
+        if (_kernel_ml_probe_ctx is not None)
         and (not model_mode)
         and (args.hash_dim is None)
         and _can_use_packed_kernel_ml(
             str(m),
-            {"source_prefix": str(gfile)},
+            _kernel_ml_probe_ctx,
             _jxrs,
             save_model_artifact=bool(args.save_model),
         )
@@ -23545,6 +23754,7 @@ def _run_gs_pipeline_impl_body(
     geno_is_memmap = False
     geno_marker_meta: pd.DataFrame | None = None
     ibd_n_bins: int = 0
+    external_grm_matrix: np.ndarray | None = None
     model_dir_raw_geno_ctx: dict[str, typing.Any] | None = None
     # Keep at most one aligned dense matrix resident at a time, keyed by
     # preprocessing signature so identical models share it while distinct
@@ -23556,16 +23766,8 @@ def _run_gs_pipeline_impl_body(
         with gs_reporter.prep_stage(
             genotype_load_status_open(gsrc).rstrip("."),
             kind="indeterminate",
-        ), CliStatus(
-            genotype_load_status_open(gsrc),
-            enabled=False,
-            use_process=True,
-        ) as task:
-            try:
-                ibd_meta = _jxrs.hgwas_inspect_jhibd(str(gfile))
-            except Exception:
-                task.fail(genotype_load_status_fail(gsrc))
-                raise
+        ):
+            ibd_meta = _jxrs.hgwas_inspect_jhibd(str(gfile))
         samples = np.asarray(ibd_meta["sample_ids"], dtype=str)
         ibd_n_bins = int(ibd_meta["n_bins"])
         geno = None
@@ -23575,6 +23777,179 @@ def _run_gs_pipeline_impl_body(
         packed_lmm_ctx = None
         use_packed_lmm = False
         _ensure_gs_memory_and_config(int(len(samples)), int(ibd_n_bins))
+    elif grm_mode:
+        grm_id_path = resolve_grm_id_path(str(gfile))
+        if not grm_id_path or not os.path.isfile(str(grm_id_path)):
+            raise FileNotFoundError(
+                f"Matching .id file not found for GRM '{gfile}'. "
+                f"Expected '{gfile}.id' (or '<prefix>.id') listing sample IDs in row/column order."
+            )
+        # Validate IDs, matrix dimensions (via zero-copy header/memmap for .npy),
+        # and memory budget BEFORE allocating any full N x N matrix in RAM.
+        grm_ids = np.asarray(read_id_file(str(grm_id_path)), dtype=str).reshape(-1)
+        if int(grm_ids.size) == 0:
+            raise ValueError(f"GRM ID file is empty: {grm_id_path}")
+        if int(np.unique(grm_ids).size) != int(grm_ids.size):
+            raise ValueError(f"Duplicate sample IDs detected in GRM ID file: {grm_id_path}")
+        gfile_is_npy = str(gfile).lower().endswith(".npy")
+        grm_mmap_preview: np.ndarray | None = None
+        if gfile_is_npy:
+            grm_mmap_preview = np.load(str(gfile), mmap_mode="r")
+            if grm_mmap_preview.ndim != 2 or grm_mmap_preview.shape[0] != grm_mmap_preview.shape[1]:
+                bad_shape = tuple(grm_mmap_preview.shape)
+                del grm_mmap_preview
+                raise ValueError(f"GRM matrix must be square (got shape {bad_shape}).")
+            if int(grm_mmap_preview.shape[0]) != int(grm_ids.size):
+                bad_dim = int(grm_mmap_preview.shape[0])
+                del grm_mmap_preview
+                raise ValueError(
+                    f"GRM dimension ({bad_dim}) does not match "
+                    f"ID count ({int(grm_ids.size)}) in '{grm_id_path}'."
+                )
+        _ensure_gs_memory_and_config(int(grm_ids.size), 0)
+        n_grm_total = int(grm_ids.size)
+        full_grm_f64_bytes = n_grm_total * n_grm_total * np.dtype(np.float64).itemsize
+        n_grm_work = int(min(n_grm_total, max(1, int(pheno.shape[0]))))
+        single_work_bytes = n_grm_work * n_grm_work * np.dtype(np.float64).itemsize
+        inner_cv_folds_est = _mlgs_inner_cv(n_grm_work)
+        # Model-specific single-task minimum solver peak (inner CV concurrency for
+        # KRR/PLS/SVM is dynamically throttled to remaining budget at tune time;
+        # we reject up-front only when even a single task cannot fit in budget).
+        peak_model_name = "KERNEL"
+        solver_peak_bytes = int(2 * single_work_bytes)
+        for m_cand in methods:
+            m_key = str(m_cand).strip().upper()
+            if m_key == "BLUP":
+                m_peak = int(4 * single_work_bytes)
+            elif m_key in {"KRR", "SVM", "PLS"}:
+                b_base, b_task, b_final = estimate_kernel_ml_cv_memory_bytes(
+                    m_key,
+                    n_grm_work,
+                    inner_cv_folds_est,
+                )
+                m_peak = int(max(b_base + b_task, b_final))
+            else:
+                m_peak = int(2 * single_work_bytes)
+            if m_peak > solver_peak_bytes or peak_model_name == "KERNEL":
+                solver_peak_bytes = m_peak
+                peak_model_name = m_key
+
+        def _assert_external_grm_budget(required_bytes: int, stage_label: str) -> None:
+            budget_now = int(gs_route_budget_bytes or 0)
+            if int(required_bytes) > budget_now:
+                raise MemoryError(
+                    f"External GRM {stage_label} requires "
+                    f"{_format_debug_bytes(int(required_bytes))} "
+                    f"(n={n_grm_total:,}, n_work={n_grm_work:,}), exceeding GS memory budget "
+                    f"{_format_debug_bytes(budget_now)} "
+                    f"({gs_route_budget_reason or 'budget limit'}). "
+                    "Provide a symmetric C-contiguous float64 .npy GRM for zero-copy memmap "
+                    "or increase available memory / -ram-limit."
+                )
+
+        if grm_mmap_preview is None:
+            _assert_external_grm_budget(
+                full_grm_f64_bytes + solver_peak_bytes,
+                f"float64 matrix load + {peak_model_name} solver peak",
+            )
+        else:
+            is_zero_copy_candidate = (
+                np.dtype(grm_mmap_preview.dtype) == np.dtype(np.float64)
+                and bool(grm_mmap_preview.flags.c_contiguous)
+            )
+            if not is_zero_copy_candidate:
+                bad_dtype = str(np.dtype(grm_mmap_preview.dtype))
+                need_non_mmap = full_grm_f64_bytes + solver_peak_bytes
+                if need_non_mmap > int(gs_route_budget_bytes or 0):
+                    del grm_mmap_preview
+                    _assert_external_grm_budget(
+                        need_non_mmap,
+                        f"float64 conversion from {bad_dtype} + {peak_model_name} solver peak",
+                    )
+            else:
+                if solver_peak_bytes > int(gs_route_budget_bytes or 0):
+                    del grm_mmap_preview
+                    _assert_external_grm_budget(
+                        solver_peak_bytes,
+                        f"{peak_model_name} single-task solver peak",
+                    )
+
+        with gs_reporter.prep_stage(
+            grm_load_status_open(gsrc).rstrip("."),
+            kind="indeterminate",
+        ):
+            if grm_mmap_preview is not None:
+                n_grm = int(grm_mmap_preview.shape[0])
+                bs_chk = 1024
+                is_sym = True
+                for i_chk in range(0, n_grm, bs_chk):
+                    ie_chk = min(n_grm, i_chk + bs_chk)
+                    row_blk = grm_mmap_preview[i_chk:ie_chk, :]
+                    if not bool(np.all(np.isfinite(row_blk))):
+                        raise ValueError(f"GRM matrix contains NaN or Inf values: {gfile}")
+                    if is_sym:
+                        diag_blk = np.asarray(row_blk[:, i_chk:ie_chk], dtype=np.float64)
+                        if not bool(np.allclose(diag_blk, diag_blk.T, rtol=0.0, atol=1e-12)):
+                            is_sym = False
+                        else:
+                            for j_chk in range(ie_chk, n_grm, bs_chk):
+                                je_chk = min(n_grm, j_chk + bs_chk)
+                                upper_blk = np.asarray(row_blk[:, j_chk:je_chk], dtype=np.float64)
+                                lower_blk = np.asarray(
+                                    grm_mmap_preview[j_chk:je_chk, i_chk:ie_chk],
+                                    dtype=np.float64,
+                                )
+                                if not bool(np.allclose(upper_blk, lower_blk.T, rtol=0.0, atol=1e-12)):
+                                    is_sym = False
+                                    break
+                if (
+                    np.dtype(grm_mmap_preview.dtype) == np.dtype(np.float64)
+                    and bool(grm_mmap_preview.flags.c_contiguous)
+                    and is_sym
+                ):
+                    # Zero-copy read-only memmap: avoids holding a duplicate full matrix in RAM;
+                    # BLUP and kernel ML slice only the active fold/trait submatrices on demand.
+                    grm_f64 = grm_mmap_preview
+                else:
+                    need_sym_copy = full_grm_f64_bytes + solver_peak_bytes
+                    if need_sym_copy > int(gs_route_budget_bytes or 0):
+                        del grm_mmap_preview
+                        _assert_external_grm_budget(
+                            need_sym_copy,
+                            f"in-place symmetrization copy + {peak_model_name} solver peak",
+                        )
+                    grm_f64 = np.array(grm_mmap_preview, dtype=np.float64, order="C", copy=True)
+                    del grm_mmap_preview
+                    if not is_sym:
+                        grm_f64 = symmetrize_square_inplace(grm_f64)
+            else:
+                grm_raw_mat = load_grm_matrix(str(gfile))
+                grm_f64 = np.ascontiguousarray(np.asarray(grm_raw_mat, dtype=np.float64), dtype=np.float64)
+                del grm_raw_mat
+                if grm_f64.ndim != 2 or grm_f64.shape[0] != grm_f64.shape[1]:
+                    raise ValueError(
+                        f"GRM matrix must be square (got shape {tuple(grm_f64.shape)})."
+                    )
+                if int(grm_f64.shape[0]) != int(grm_ids.size):
+                    raise ValueError(
+                        f"GRM dimension ({int(grm_f64.shape[0])}) does not match "
+                        f"ID count ({int(grm_ids.size)}) in '{grm_id_path}'."
+                    )
+                grm_f64 = symmetrize_square_inplace(grm_f64)
+        samples = grm_ids
+        external_grm_matrix = grm_f64
+        geno = None
+        geno_raw = None
+        geno_add_raw = None
+        geno_ml_raw = None
+        packed_lmm_ctx = None
+        use_packed_lmm = False
+        _diag_mean = float(np.mean(np.diag(external_grm_matrix))) if external_grm_matrix.shape[0] > 0 else float("nan")
+        if np.isfinite(_diag_mean) and (_diag_mean < 0.1 or _diag_mean > 10.0):
+            gs_reporter.warn(
+                f"External GRM mean diagonal is {_diag_mean:.4g} (outside [0.1, 10.0]); "
+                "verify scaling if this matrix was not generated by 'jx grm'."
+            )
     elif model_mode and loaded_model_payload_for_preprocess is not None:
         model_file = str(loaded_model_file_for_preprocess or args.model)
         payload = typing.cast(dict[str, typing.Any], loaded_model_payload_for_preprocess)
@@ -23661,37 +24036,29 @@ def _run_gs_pipeline_impl_body(
         with gs_reporter.prep_stage(
             genotype_load_status_open(gsrc).rstrip("."),
             kind="indeterminate",
-        ), CliStatus(
-            genotype_load_status_open(gsrc),
-            enabled=False,
-            use_process=True,
-        ) as task:
-            try:
-                if packed_meta_only_main_requested:
-                    sample_ids, packed_lmm_ctx = _load_plink_stats_for_lmm(
-                        str(gfile),
-                        maf=float(args.maf),
-                        missing_rate=float(args.geno),
-                        het_threshold=float(args.het),
-                        meta_layer=str(packed_meta_layer),
-                    )
-                else:
-                    sample_ids, packed_lmm_ctx = _load_plink_packed_for_lmm(
-                        str(gfile),
-                        maf=float(args.maf),
-                        missing_rate=float(args.geno),
-                        het_threshold=float(args.het),
-                        filter_mode="compact",
-                    )
-            except Exception:
-                task.fail(genotype_load_status_fail(gsrc))
-                raise
-            n = int(sample_ids.shape[0])
-            m = (
-                _packed_ctx_active_rows(packed_lmm_ctx)
-                if packed_lmm_ctx is not None
-                else 0
-            )
+        ):
+            if packed_meta_only_main_requested:
+                sample_ids, packed_lmm_ctx = _load_plink_stats_for_lmm(
+                    str(gfile),
+                    maf=float(args.maf),
+                    missing_rate=float(args.geno),
+                    het_threshold=float(args.het),
+                    meta_layer=str(packed_meta_layer),
+                )
+            else:
+                sample_ids, packed_lmm_ctx = _load_plink_packed_for_lmm(
+                    str(gfile),
+                    maf=float(args.maf),
+                    missing_rate=float(args.geno),
+                    het_threshold=float(args.het),
+                    filter_mode="compact",
+                )
+        n = int(sample_ids.shape[0])
+        m = (
+            _packed_ctx_active_rows(packed_lmm_ctx)
+            if packed_lmm_ctx is not None
+            else 0
+        )
         _emit_packed_load_debug(
             packed_lmm_ctx,
             label="main",
@@ -23737,32 +24104,19 @@ def _run_gs_pipeline_impl_body(
                     f"({_format_debug_bytes(resident_est_bytes)})"
                 ),
                 kind="indeterminate",
-            ), CliStatus(
-                (
-                    "Promoting resident packed payload for Bayes "
-                    f"({_format_debug_bytes(resident_est_bytes)})..."
-                ),
-                enabled=False,
-            ) as task:
-                try:
-                    sample_ids_reload, packed_bayes_ctx = _load_plink_packed_for_lmm(
-                        str(gfile),
-                        maf=float(args.maf),
-                        missing_rate=float(args.geno),
-                        het_threshold=float(args.het),
-                        filter_mode="compact",
+            ):
+                sample_ids_reload, packed_bayes_ctx = _load_plink_packed_for_lmm(
+                    str(gfile),
+                    maf=float(args.maf),
+                    missing_rate=float(args.geno),
+                    het_threshold=float(args.het),
+                    filter_mode="compact",
+                )
+                if int(sample_ids_reload.shape[0]) != int(sample_ids.shape[0]):
+                    raise ValueError(
+                        "Resident Bayes promotion sample count mismatch: "
+                        f"reloaded={sample_ids_reload.shape[0]}, loaded={sample_ids.shape[0]}"
                     )
-                    if int(sample_ids_reload.shape[0]) != int(sample_ids.shape[0]):
-                        raise ValueError(
-                            "Resident Bayes promotion sample count mismatch: "
-                            f"reloaded={sample_ids_reload.shape[0]}, loaded={sample_ids.shape[0]}"
-                        )
-                except Exception:
-                    task.fail(
-                        failed_status_text("Promoting resident packed payload for Bayes")
-                    )
-                    raise
-                task.close()
             gs_reporter.prep(
                 "Prepared resident packed payload for Bayes "
                 f"({_format_debug_bytes(resident_est_bytes)})"
@@ -23836,27 +24190,23 @@ def _run_gs_pipeline_impl_body(
                         f"Hashed genotype (k={hash_dim}, SNPs={int(hash_kept):,}) [{format_elapsed(_hash_dt)}]"
                     )
                 else:
-                    with CliStatus(
-                        f"Hash (k={hash_dim})...",
-                        enabled=use_spinner,
-                    ) as task:
-                        try:
-                            geno_h, hash_scale, hash_kept = _hash_packed_for_gs(
-                                progress_logger=logger,
-                                packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
-                                hash_dim=hash_dim,
-                                hash_seed=int(args.hash_seed),
-                                standardize=bool(hash_std),
-                                n_jobs=max(1, int(args.thread)),
-                            )
-                        except Exception:
-                            task.clear()
-                            logger.error("Hash failed")
-                            raise
-                        _hash_dt = task.clear()
-                        gs_reporter.prep(
-                            f"Hashed genotype (k={hash_dim}, SNPs={int(hash_kept):,})" + (f" [{format_elapsed(_hash_dt)}]" if _hash_dt is not None else "")
+                    t_hash = time.monotonic()
+                    try:
+                        geno_h, hash_scale, hash_kept = _hash_packed_for_gs(
+                            progress_logger=logger,
+                            packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
+                            hash_dim=hash_dim,
+                            hash_seed=int(args.hash_seed),
+                            standardize=bool(hash_std),
+                            n_jobs=max(1, int(args.thread)),
                         )
+                    except Exception:
+                        logger.error("Hash failed")
+                        raise
+                    _hash_dt = max(0.0, time.monotonic() - t_hash)
+                    gs_reporter.prep(
+                        f"Hashed genotype (k={hash_dim}, SNPs={int(hash_kept):,})" + (f" [{format_elapsed(_hash_dt)}]" if _hash_dt is not None else "")
+                    )
 
                 samples = np.asarray(sample_ids, dtype=str)
                 geno = np.ascontiguousarray(np.asarray(geno_h, dtype=np.float32))
@@ -23887,28 +24237,20 @@ def _run_gs_pipeline_impl_body(
         with gs_reporter.prep_stage(
             genotype_load_status_open(gsrc).rstrip("."),
             kind="indeterminate",
-        ), CliStatus(
-            genotype_load_status_open(gsrc),
-            enabled=False,
-            use_process=True,
-        ) as task:
-            try:
-                sample_ids, packed_lmm_ctx = _load_plink_packed_for_lmm(
-                    str(gfile),
-                    maf=float(args.maf),
-                    missing_rate=float(args.geno),
-                    het_threshold=float(args.het),
-                    filter_mode="compact",
-                )
-            except Exception:
-                task.fail(genotype_load_status_fail(gsrc))
-                raise
-            n = int(sample_ids.shape[0])
-            m = (
-                _packed_ctx_active_rows(packed_lmm_ctx)
-                if packed_lmm_ctx is not None
-                else 0
+        ):
+            sample_ids, packed_lmm_ctx = _load_plink_packed_for_lmm(
+                str(gfile),
+                maf=float(args.maf),
+                missing_rate=float(args.geno),
+                het_threshold=float(args.het),
+                filter_mode="compact",
             )
+        n = int(sample_ids.shape[0])
+        m = (
+            _packed_ctx_active_rows(packed_lmm_ctx)
+            if packed_lmm_ctx is not None
+            else 0
+        )
         _emit_packed_load_debug(
             packed_lmm_ctx,
             label="hash",
@@ -23971,27 +24313,23 @@ def _run_gs_pipeline_impl_body(
                 f"Hashed genotype (k={hash_dim}, SNPs={int(hash_kept):,}) [{format_elapsed(_hash_dt)}]"
             )
         else:
-            with CliStatus(
-                f"Hash (k={hash_dim})...",
-                enabled=use_spinner,
-            ) as task:
-                try:
-                    geno_h, hash_scale, hash_kept = _hash_packed_for_gs(
-                        progress_logger=logger,
-                        packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
-                        hash_dim=hash_dim,
-                        hash_seed=int(args.hash_seed),
-                        standardize=bool(hash_std),
-                        n_jobs=max(1, int(args.thread)),
-                    )
-                except Exception:
-                    task.clear()
-                    logger.error("Hash failed")
-                    raise
-                _hash_dt = task.clear()
-                gs_reporter.prep(
-                    f"Hashed genotype (k={hash_dim}, SNPs={int(hash_kept):,})" + (f" [{format_elapsed(_hash_dt)}]" if _hash_dt is not None else "")
+            t_hash = time.monotonic()
+            try:
+                geno_h, hash_scale, hash_kept = _hash_packed_for_gs(
+                    progress_logger=logger,
+                    packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
+                    hash_dim=hash_dim,
+                    hash_seed=int(args.hash_seed),
+                    standardize=bool(hash_std),
+                    n_jobs=max(1, int(args.thread)),
                 )
+            except Exception:
+                logger.error("Hash failed")
+                raise
+            _hash_dt = max(0.0, time.monotonic() - t_hash)
+            gs_reporter.prep(
+                f"Hashed genotype (k={hash_dim}, SNPs={int(hash_kept):,})" + (f" [{format_elapsed(_hash_dt)}]" if _hash_dt is not None else "")
+            )
 
         samples = np.asarray(sample_ids, dtype=str)
         geno = np.ascontiguousarray(np.asarray(geno_h, dtype=np.float32))
@@ -24018,44 +24356,36 @@ def _run_gs_pipeline_impl_body(
         with gs_reporter.prep_stage(
             genotype_load_status_open(gsrc).rstrip("."),
             kind="indeterminate",
-        ), CliStatus(
-            genotype_load_status_open(gsrc),
-            enabled=False,
-            use_process=True,
-        ) as task:
-            try:
-                if file_memmap_preferred and (not bool(args.save_model)):
-                    sample_ids, geno = _build_memmap_cache_from_chunks(
-                        genotype_path=str(gfile),
-                        maf=float(args.maf),
-                        missing_rate=float(args.geno),
-                        het_threshold=float(args.het),
-                        cache_root=os.path.join(args.out, ".janusx_gs_memmap"),
-                        chunk_size=50_000,
+        ):
+            if file_memmap_preferred and (not bool(args.save_model)):
+                sample_ids, geno = _build_memmap_cache_from_chunks(
+                    genotype_path=str(gfile),
+                    maf=float(args.maf),
+                    missing_rate=float(args.geno),
+                    het_threshold=float(args.het),
+                    cache_root=os.path.join(args.out, ".janusx_gs_memmap"),
+                    chunk_size=50_000,
+                )
+                geno_is_memmap = isinstance(geno, np.memmap)
+            else:
+                loaded_genotype = _load_genotype_with_rust_gfreader(
+                    gfile,
+                    maf=args.maf,
+                    missing_rate=args.geno,
+                    het_threshold=float(args.het),
+                    return_site_meta=bool(args.save_model),
+                )
+                if bool(args.save_model):
+                    sample_ids, geno, geno_marker_meta = typing.cast(
+                        tuple[np.ndarray, np.ndarray, pd.DataFrame],
+                        loaded_genotype,
                     )
-                    geno_is_memmap = isinstance(geno, np.memmap)
                 else:
-                    loaded_genotype = _load_genotype_with_rust_gfreader(
-                        gfile,
-                        maf=args.maf,
-                        missing_rate=args.geno,
-                        het_threshold=float(args.het),
-                        return_site_meta=bool(args.save_model),
+                    sample_ids, geno = typing.cast(
+                        tuple[np.ndarray, np.ndarray],
+                        loaded_genotype,
                     )
-                    if bool(args.save_model):
-                        sample_ids, geno, geno_marker_meta = typing.cast(
-                            tuple[np.ndarray, np.ndarray, pd.DataFrame],
-                            loaded_genotype,
-                        )
-                    else:
-                        sample_ids, geno = typing.cast(
-                            tuple[np.ndarray, np.ndarray],
-                            loaded_genotype,
-                        )
-            except Exception:
-                task.fail(genotype_load_status_fail(gsrc))
-                raise
-            m, n = geno.shape
+        m, n = geno.shape
         _ensure_gs_memory_and_config(int(n), int(m))
 
         samples = sample_ids
@@ -24075,6 +24405,8 @@ def _run_gs_pipeline_impl_body(
             geno = _standardize_dense_geno_inplace(geno)  # standardization for marker-effect models
 
     if packed_lmm_ctx is not None:
+        if gs_route_budget_bytes is not None:
+            packed_lmm_ctx["__gs_route_budget_bytes__"] = int(gs_route_budget_bytes)
         _attach_stream_decode_budget_to_packed_ctx(
             packed_ctx=packed_lmm_ctx,
             memory_gb=args.memory,
@@ -24253,29 +24585,25 @@ def _run_gs_pipeline_impl_body(
                             f"Hashed GBLUP kernels (k={hash_dim}, SNPs={int(hash_kept_c):,}) [{format_elapsed(_hash_dt)}]"
                         )
                     else:
-                        with CliStatus(
-                            f"Hash (k={hash_dim})...",
-                            enabled=use_spinner,
-                        ) as task:
-                            try:
-                                train_grm_c, test_train_grm_c, hash_kept_c = _hash_packed_kernels_for_gblup(
-                                    progress_logger=logger,
-                                    packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
-                                    hash_dim=hash_dim,
-                                    hash_seed=int(args.hash_seed),
-                                    standardize=bool(hash_std),
-                                    n_jobs=max(1, int(args.thread)),
-                                    train_sample_indices=np.ascontiguousarray(train_idx_common, dtype=np.int64),
-                                    test_sample_indices=np.ascontiguousarray(test_idx_common, dtype=np.int64),
-                                )
-                            except Exception:
-                                task.clear()
-                                logger.error("Hash failed")
-                                raise
-                            _hash_dt = task.clear()
-                            gs_reporter.prep(
-                                f"Hashed GBLUP kernels (k={hash_dim}, SNPs={int(hash_kept_c):,})" + (f" [{format_elapsed(_hash_dt)}]" if _hash_dt is not None else "")
+                        t_hash = time.monotonic()
+                        try:
+                            train_grm_c, test_train_grm_c, hash_kept_c = _hash_packed_kernels_for_gblup(
+                                progress_logger=logger,
+                                packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
+                                hash_dim=hash_dim,
+                                hash_seed=int(args.hash_seed),
+                                standardize=bool(hash_std),
+                                n_jobs=max(1, int(args.thread)),
+                                train_sample_indices=np.ascontiguousarray(train_idx_common, dtype=np.int64),
+                                test_sample_indices=np.ascontiguousarray(test_idx_common, dtype=np.int64),
                             )
+                        except Exception:
+                            logger.error("Hash failed")
+                            raise
+                        _hash_dt = max(0.0, time.monotonic() - t_hash)
+                        gs_reporter.prep(
+                            f"Hashed GBLUP kernels (k={hash_dim}, SNPs={int(hash_kept_c):,})" + (f" [{format_elapsed(_hash_dt)}]" if _hash_dt is not None else "")
+                        )
                     hash_kernel_cache[key_common] = (
                         np.ascontiguousarray(train_grm_c, dtype=np.float64),
                         np.ascontiguousarray(test_train_grm_c, dtype=np.float64),
@@ -24296,6 +24624,9 @@ def _run_gs_pipeline_impl_body(
         int(ibd_n_bins)
         if ibd_mode
         else (
+            0
+            if grm_mode
+            else (
             int(_packed_ctx_active_rows(packed_lmm_ctx))
             if packed_lmm_ctx is not None
             else (
@@ -24304,10 +24635,11 @@ def _run_gs_pipeline_impl_body(
                 else (int(np.asarray(geno).shape[0]) if geno is not None else 0)
             )
         )
+        )
     )
     shared_additive_gblup_pending_traits: set[str] = (
         set(trait_order)
-        if ibd_mode
+        if (ibd_mode or grm_mode)
         else _plan_shared_additive_gblup_traits(
             pheno=pheno,
             methods=list(methods),
@@ -24326,39 +24658,52 @@ def _run_gs_pipeline_impl_body(
         with gs_reporter.prep_stage(
             f"Building haplotype-IBD GRM from {gsrc} (n={int(len(samples))}, bins={int(ibd_n_bins)})",
             kind="indeterminate",
-        ), CliStatus(
-            f"Building haplotype-IBD GRM from {gsrc} (n={int(len(samples))}, bins={int(ibd_n_bins)})...",
-            enabled=False,
-            force_animate=True,
-        ) as task:
-            try:
-                ibd_idx = np.arange(int(len(samples)), dtype=np.int64)
-                ibd_grm_raw, ibd_eff_bins = _jxrs.hgwas_grm_from_jhibd_f64(
-                    str(gfile),
-                    sample_indices=ibd_idx,
-                    method=1,
-                    threads=max(1, int(args.thread)),
-                )
-                ibd_grm_f64 = np.ascontiguousarray(ibd_grm_raw, dtype=np.float64)
-                shared_additive_gblup_cache = _SharedGblupFullGrmCache(
-                    grm=ibd_grm_f64,
-                    n_samples=int(len(samples)),
-                    n_markers=int(ibd_eff_bins),
-                    storage="ibd-jhibd",
-                    slice_block_rows=int(len(samples)),
-                    persistent=False,
-                    path=str(gfile),
-                    pending_traits=set(shared_additive_gblup_pending_traits),
-                )
-            except Exception:
-                task.fail(failed_status_text("Building haplotype-IBD GRM"))
-                raise
-            task.close()
+        ):
+            ibd_idx = np.arange(int(len(samples)), dtype=np.int64)
+            ibd_grm_raw, ibd_eff_bins = _jxrs.hgwas_grm_from_jhibd_f64(
+                str(gfile),
+                sample_indices=ibd_idx,
+                method=1,
+                threads=max(1, int(args.thread)),
+            )
+            ibd_grm_f64 = np.ascontiguousarray(ibd_grm_raw, dtype=np.float64)
+            shared_additive_gblup_cache = _SharedGblupFullGrmCache(
+                grm=ibd_grm_f64,
+                n_samples=int(len(samples)),
+                n_markers=int(ibd_eff_bins),
+                storage="ibd-jhibd",
+                slice_block_rows=int(len(samples)),
+                persistent=False,
+                path=str(gfile),
+                pending_traits=set(shared_additive_gblup_pending_traits),
+            )
         if bool(debug_mode):
             logger.info(
                 "[GS-DEBUG] haplotype-IBD full-GRM ready "
                 f"n={shared_additive_gblup_cache.n_samples} "
                 f"eff_bins={shared_additive_gblup_cache.n_markers}"
+            )
+    elif grm_mode and len(shared_additive_gblup_pending_traits) > 0:
+        assert external_grm_matrix is not None
+        _ext_is_mmap = isinstance(external_grm_matrix, np.memmap)
+        shared_additive_gblup_cache = _SharedGblupFullGrmCache(
+            grm=external_grm_matrix,
+            n_samples=int(len(samples)),
+            n_markers=0,
+            storage=(
+                f"external-grm-mmap-{grm_kind_label}"
+                if _ext_is_mmap
+                else f"external-grm-{grm_kind_label}"
+            ),
+            slice_block_rows=int(min(2048, max(1, len(samples)))),
+            persistent=True,
+            path=(str(gfile) if _ext_is_mmap else None),
+            pending_traits=set(shared_additive_gblup_pending_traits),
+        )
+        if bool(debug_mode):
+            logger.info(
+                "[GS-DEBUG] external full-GRM ready "
+                f"n={shared_additive_gblup_cache.n_samples} kind={grm_kind_label}"
             )
     elif len(shared_additive_gblup_pending_traits) > 0:
         shared_source_tag = str(
@@ -24385,14 +24730,14 @@ def _run_gs_pipeline_impl_body(
             out_dir=str(args.out),
             cache_key=str(shared_cache_key),
         )
-    if (not ibd_mode) and bool(debug_mode) and len(shared_additive_gblup_pending_traits) > 0:
+    if (not no_geno_mode) and bool(debug_mode) and len(shared_additive_gblup_pending_traits) > 0:
         logger.info(
             "[GS-DEBUG] shared additive GBLUP full-GRM plan "
             f"traits={len(shared_additive_gblup_pending_traits)} "
             f"markers={int(shared_additive_gblup_n_markers)} "
             f"cache={shared_additive_gblup_cache_file}"
         )
-    if (not ibd_mode) and len(shared_additive_gblup_pending_traits) > 0:
+    if (not no_geno_mode) and len(shared_additive_gblup_pending_traits) > 0:
         shared_trait_n = int(len(shared_additive_gblup_pending_traits))
         shared_source_marker = (
             np.asarray(geno_add_raw, dtype=np.float32)
@@ -24426,36 +24771,19 @@ def _run_gs_pipeline_impl_body(
         with gs_reporter.prep_stage(
             shared_grm_load_msg.rstrip("."),
             kind="indeterminate",
-        ), CliStatus(
-            shared_grm_load_msg,
-            enabled=False,
-            force_animate=True,
-        ) as task:
-            try:
-                shared_additive_gblup_cache = _build_shared_additive_gblup_full_grm_cache(
-                    packed_ctx=packed_lmm_ctx,
-                    marker_matrix=shared_source_marker,
-                    source_genofile=str(gfile),
-                    sample_ids=np.asarray(samples, dtype=str),
-                    n_jobs=max(1, int(args.thread)),
-                    memory_gb=args.memory,
-                    cache_path=str(shared_additive_gblup_cache_file or ""),
-                    cache_id_path=str(shared_additive_gblup_cache_id_file or ""),
-                    legacy_cache_path=str(shared_additive_gblup_legacy_cache_file or ""),
-                    pending_traits=set(shared_additive_gblup_pending_traits),
-                )
-            except Exception:
-                task.fail(
-                    grm_load_status_fail(str(shared_additive_gblup_cache_file))
-                    if (
-                        shared_cache_hit
-                        and shared_additive_gblup_cache_file is not None
-                        and str(shared_additive_gblup_cache_file).strip() != ""
-                    )
-                    else failed_status_text("Prebuilding shared additive GBLUP full GRM")
-                )
-                raise
-            task.close()
+        ):
+            shared_additive_gblup_cache = _build_shared_additive_gblup_full_grm_cache(
+                packed_ctx=packed_lmm_ctx,
+                marker_matrix=shared_source_marker,
+                source_genofile=str(gfile),
+                sample_ids=np.asarray(samples, dtype=str),
+                n_jobs=max(1, int(args.thread)),
+                memory_gb=args.memory,
+                cache_path=str(shared_additive_gblup_cache_file or ""),
+                cache_id_path=str(shared_additive_gblup_cache_id_file or ""),
+                legacy_cache_path=str(shared_additive_gblup_legacy_cache_file or ""),
+                pending_traits=set(shared_additive_gblup_pending_traits),
+            )
         if bool(debug_mode):
             logger.info(
                 "[GS-DEBUG] shared additive GBLUP full-GRM ready "
@@ -24489,6 +24817,8 @@ def _run_gs_pipeline_impl_body(
         backend_tags: list[str] = []
         if ibd_mode:
             backend_tags.append("ibd-jhibd")
+        elif grm_mode:
+            backend_tags.append(f"external-grm-{grm_kind_label}")
         elif model_dir_raw_geno_ctx is not None:
             backend_tags.append("model-dir-frozen")
         elif packed_lmm_ctx is not None:
@@ -24503,17 +24833,20 @@ def _run_gs_pipeline_impl_body(
             backend_tags.append("unknown")
         if geno_ml_raw is not None and packed_lmm_ctx is not None:
             backend_tags.append("ml-dense-preload")
-        gs_reporter.prep(
-            f"Loaded phenotype: {psrc} (n={int(pheno.shape[0]):,}, traits={int(pheno.shape[1])})"
-        )
-        gs_reporter.prep(
-            f"Loaded genotype: {gsrc} (n={int(len(samples)):,}, "
-            f"SNPs={format_compact_snp_count(int(loaded_marker_count))})",
-            detail=f"n={int(len(samples))} | nSNP={int(loaded_marker_count)} | backend={' | '.join(backend_tags)}",
-        )
+        if grm_mode:
+            gs_reporter.prep(
+                f"Loaded GRM: {gsrc} (n={int(len(samples)):,}, type={grm_kind_label})",
+                detail=f"n={int(len(samples))} | type={grm_kind_label} | backend={' | '.join(backend_tags)}",
+            )
+        else:
+            gs_reporter.prep(
+                f"Loaded genotype: {gsrc} (n={int(len(samples)):,}, "
+                f"SNPs={format_compact_snp_count(int(loaded_marker_count))})",
+                detail=f"n={int(len(samples))} | nSNP={int(loaded_marker_count)} | backend={' | '.join(backend_tags)}",
+            )
         if ibd_mode:
             gs_reporter.prep(f"Prepared haplotype-IBD GRM (n={int(len(samples)):,})")
-        elif shared_additive_gblup_cache is not None:
+        elif (not grm_mode) and (shared_additive_gblup_cache is not None):
             gs_reporter.prep(
                 f"Prepared shared additive GRM (n={int(shared_additive_gblup_cache.n_samples):,}, "
                 f"m={int(shared_additive_gblup_cache.n_markers):,})"
@@ -24602,7 +24935,7 @@ def _run_gs_pipeline_impl_body(
                     use_packed_lmm=bool(use_packed_lmm),
                     model_mode=bool(model_mode),
                     hash_gblup_only_mode=bool(hash_gblup_only_mode),
-                    ibd_mode=bool(ibd_mode),
+                    ibd_mode=bool(no_geno_mode),
                     cv_enabled=bool(cv_enabled),
                     cv_n_splits=int(args.cv) if cv_enabled else 0,
                     seed=int(args.seed),
@@ -24616,6 +24949,7 @@ def _run_gs_pipeline_impl_body(
                     wave_index=multi_trait_wave_idx,
                     wave_total=multi_trait_wave_total,
                     device_spec=getattr(args, "device", None),
+                    reporter=gs_reporter,
                 )
         t_trait = time.time()
         if _GS_DEBUG_STAGE:
@@ -24673,10 +25007,10 @@ def _run_gs_pipeline_impl_body(
                     f"[GS-DEBUG][{trait_name}] stage=build_sample_indices "
                     f"train={int(train_sample_idx.shape[0])} test={int(test_sample_idx.shape[0])}"
                 )
-        elif ibd_mode:
+        elif ibd_mode or grm_mode:
             if _GS_DEBUG_STAGE:
                 logger.info(
-                    f"[GS-DEBUG][{trait_name}] stage=ibd_grm_indices "
+                    f"[GS-DEBUG][{trait_name}] stage={'grm' if grm_mode else 'ibd_grm'}_indices "
                     f"train={int(train_sample_idx.shape[0])} test={int(test_sample_idx.shape[0])}"
                 )
         elif model_dir_raw_geno_ctx is not None:
@@ -24715,6 +25049,30 @@ def _run_gs_pipeline_impl_body(
                 if ibd_mode:
                     trait_packed_ctx["__gblup_force_gblup_dispatch__"] = True
                     trait_packed_ctx["__gblup_ibd_bins__"] = int(ibd_n_bins)
+                elif grm_mode:
+                    assert external_grm_matrix is not None
+                    trait_packed_ctx["__gblup_force_gblup_dispatch__"] = True
+                    trait_packed_ctx["__gs_external_grm_mode__"] = True
+                    trait_packed_ctx["__gs_external_grm_kind__"] = str(grm_kind_label)
+                    trait_packed_ctx["n_samples"] = int(len(samples))
+                    if gs_route_budget_bytes is not None:
+                        _ext_ram_held = (
+                            0
+                            if isinstance(external_grm_matrix, np.memmap)
+                            else int(external_grm_matrix.nbytes)
+                        )
+                        trait_packed_ctx["__gs_route_budget_bytes__"] = max(
+                            0,
+                            int(gs_route_budget_bytes) - _ext_ram_held,
+                        )
+                    _ext_n = int(len(samples))
+                    trait_packed_ctx["__gs_ml_std_gram_cache__"] = {
+                        "sample_indices": np.arange(_ext_n, dtype=np.int64),
+                        "gram": external_grm_matrix,
+                        "idx_map": {int(i): int(i) for i in range(_ext_n)},
+                        "source": f"external-grm:{grm_kind_label}",
+                        "path": str(gfile),
+                    }
 
         if hash_gblup_only_mode:
             gblup_prep_t0 = time.monotonic()
@@ -24782,32 +25140,28 @@ def _run_gs_pipeline_impl_body(
                                 format_elapsed(time.monotonic() - t_hash),
                             )
                         else:
-                            with CliStatus(
-                                f"Hash (k={hash_dim})...",
-                                enabled=use_spinner,
-                            ) as task:
-                                try:
-                                    train_grm, test_train_grm, hash_kept = _hash_packed_kernels_for_gblup(
-                                        progress_logger=logger,
-                                        packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
-                                        hash_dim=hash_dim,
-                                        hash_seed=int(args.hash_seed),
-                                        standardize=bool(hash_std),
-                                        n_jobs=max(1, int(args.thread)),
-                                        train_sample_indices=np.ascontiguousarray(train_sample_idx, dtype=np.int64),
-                                        test_sample_indices=np.ascontiguousarray(test_sample_idx, dtype=np.int64),
-                                    )
-                                except Exception:
-                                    task.clear()
-                                    logger.error("Hash failed")
-                                    raise
-                                _hash_dt = task.clear()
-                                logger.info(
-                                    "Hashed trait genotype (k=%d, SNPs=%d, gram-only) [%s]",
-                                    int(hash_dim),
-                                    int(hash_kept),
-                                    format_elapsed(_hash_dt if _hash_dt is not None else 0.0),
+                            t_hash = time.monotonic()
+                            try:
+                                train_grm, test_train_grm, hash_kept = _hash_packed_kernels_for_gblup(
+                                    progress_logger=logger,
+                                    packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
+                                    hash_dim=hash_dim,
+                                    hash_seed=int(args.hash_seed),
+                                    standardize=bool(hash_std),
+                                    n_jobs=max(1, int(args.thread)),
+                                    train_sample_indices=np.ascontiguousarray(train_sample_idx, dtype=np.int64),
+                                    test_sample_indices=np.ascontiguousarray(test_sample_idx, dtype=np.int64),
                                 )
+                            except Exception:
+                                logger.error("Hash failed")
+                                raise
+                            _hash_dt = max(0.0, time.monotonic() - t_hash)
+                            logger.info(
+                                "Hashed trait genotype (k=%d, SNPs=%d, gram-only) [%s]",
+                                int(hash_dim),
+                                int(hash_kept),
+                                format_elapsed(_hash_dt if _hash_dt is not None else 0.0),
+                            )
                         train_grm = np.ascontiguousarray(train_grm, dtype=np.float64)
                         test_train_grm = np.ascontiguousarray(test_train_grm, dtype=np.float64)
                         hash_kernel_cache[key_kin] = (train_grm, test_train_grm, int(hash_kept))
@@ -24887,64 +25241,55 @@ def _run_gs_pipeline_impl_body(
                             format_elapsed(time.monotonic() - t_hash),
                         )
                     else:
-                        with CliStatus(
-                            f"Hash (k={hash_dim})...",
-                            enabled=use_spinner,
-                        ) as task:
-                            try:
-                                z_train, hash_scale, hash_kept = _hash_packed_for_gs(
+                        t_hash = time.monotonic()
+                        try:
+                            z_train, hash_scale, hash_kept = _hash_packed_for_gs(
+                                progress_logger=logger,
+                                packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
+                                hash_dim=hash_dim,
+                                hash_seed=int(args.hash_seed),
+                                standardize=bool(hash_std),
+                                n_jobs=max(1, int(args.thread)),
+                                sample_indices=np.ascontiguousarray(train_sample_idx, dtype=np.int64),
+                            )
+                            if int(test_sample_idx.shape[0]) > 0:
+                                z_test, _scale_t, _kept_t = _hash_packed_for_gs(
                                     progress_logger=logger,
                                     packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
                                     hash_dim=hash_dim,
                                     hash_seed=int(args.hash_seed),
                                     standardize=bool(hash_std),
                                     n_jobs=max(1, int(args.thread)),
-                                    sample_indices=np.ascontiguousarray(train_sample_idx, dtype=np.int64),
-                                )
-                                if int(test_sample_idx.shape[0]) > 0:
-                                    z_test, _scale_t, _kept_t = _hash_packed_for_gs(
-                                        progress_logger=logger,
-                                        packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
-                                        hash_dim=hash_dim,
-                                        hash_seed=int(args.hash_seed),
-                                        standardize=bool(hash_std),
-                                        n_jobs=max(1, int(args.thread)),
-                                        sample_indices=np.ascontiguousarray(test_sample_idx, dtype=np.int64),
-                                    )
-                                else:
-                                    z_test = np.zeros((hash_dim, 0), dtype=np.float32)
-                            except Exception:
-                                task.clear()
-                                logger.error("Hash failed")
-                                raise
-                            _hash_dt = task.clear()
-                            logger.info(
-                                "Hashed trait genotype (k=%d, SNPs=%d, scale=%.6g) [%s]",
-                                int(hash_dim),
-                                int(hash_kept),
-                                float(hash_scale),
-                                format_elapsed(_hash_dt if _hash_dt is not None else 0.0),
-                            )
-                    with CliStatus(
-                        "Building hashed GBLUP kinship kernels...",
-                        enabled=use_spinner,
-                    ) as task:
-                        try:
-                            train_grm = build_dense_grm_f64(
-                                np.asarray(z_train, dtype=np.float32),
-                                block_rows=4096,
-                            )
-                            if int(z_test.shape[1]) > 0:
-                                test_train_grm = _build_gblup_test_train_cross_from_markers(
-                                    test_snp=np.asarray(z_test, dtype=np.float32),
-                                    train_snp=np.asarray(z_train, dtype=np.float32),
+                                    sample_indices=np.ascontiguousarray(test_sample_idx, dtype=np.int64),
                                 )
                             else:
-                                test_train_grm = np.zeros((0, int(z_train.shape[1])), dtype=np.float64)
+                                z_test = np.zeros((hash_dim, 0), dtype=np.float32)
                         except Exception:
-                            task.fail("Building hashed GBLUP kinship kernels ...Failed")
+                            logger.error("Hash failed")
                             raise
-                        task.clear()
+                        _hash_dt = max(0.0, time.monotonic() - t_hash)
+                        logger.info(
+                            "Hashed trait genotype (k=%d, SNPs=%d, scale=%.6g) [%s]",
+                            int(hash_dim),
+                            int(hash_kept),
+                            float(hash_scale),
+                            format_elapsed(_hash_dt if _hash_dt is not None else 0.0),
+                        )
+                    with _gs_reporter_stage(
+                        gs_reporter,
+                        "Building hashed GBLUP kinship kernels",
+                    ):
+                        train_grm = build_dense_grm_f64(
+                            np.asarray(z_train, dtype=np.float32),
+                            block_rows=4096,
+                        )
+                        if int(z_test.shape[1]) > 0:
+                            test_train_grm = _build_gblup_test_train_cross_from_markers(
+                                test_snp=np.asarray(z_test, dtype=np.float32),
+                                train_snp=np.asarray(z_train, dtype=np.float32),
+                            )
+                        else:
+                            test_train_grm = np.zeros((0, int(z_train.shape[1])), dtype=np.float64)
                     train_snp = None
                     test_snp = None
                     trait_packed_ctx = {
@@ -25018,35 +25363,31 @@ def _run_gs_pipeline_impl_body(
                             format_elapsed(time.monotonic() - t_hash),
                         )
                     else:
-                        with CliStatus(
-                            f"Hash (k={hash_dim})...",
-                            enabled=use_spinner,
-                        ) as task:
-                            try:
-                                gram, row_sum, row_sq_sum, zy_vec, hash_scale, hash_kept = (
-                                    _hash_packed_ztz_stats_for_gblup(
-                                        progress_logger=logger,
-                                        packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
-                                        hash_dim=hash_dim,
-                                        hash_seed=int(args.hash_seed),
-                                        standardize=bool(hash_std),
-                                        n_jobs=max(1, int(args.thread)),
-                                        train_sample_indices=np.ascontiguousarray(train_sample_idx, dtype=np.int64),
-                                        y_train=np.asarray(train_pheno, dtype=np.float64).reshape(-1),
-                                    )
+                        t_hash = time.monotonic()
+                        try:
+                            gram, row_sum, row_sq_sum, zy_vec, hash_scale, hash_kept = (
+                                _hash_packed_ztz_stats_for_gblup(
+                                    progress_logger=logger,
+                                    packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
+                                    hash_dim=hash_dim,
+                                    hash_seed=int(args.hash_seed),
+                                    standardize=bool(hash_std),
+                                    n_jobs=max(1, int(args.thread)),
+                                    train_sample_indices=np.ascontiguousarray(train_sample_idx, dtype=np.int64),
+                                    y_train=np.asarray(train_pheno, dtype=np.float64).reshape(-1),
                                 )
-                            except Exception:
-                                task.clear()
-                                logger.error("Hash failed")
-                                raise
-                            _hash_dt = task.clear()
-                            logger.info(
-                                "Hashed trait ZtZ stats (k=%d, SNPs=%d, scale=%.6g) [%s]",
-                                int(hash_dim),
-                                int(hash_kept),
-                                float(hash_scale),
-                                format_elapsed(_hash_dt if _hash_dt is not None else 0.0),
                             )
+                        except Exception:
+                            logger.error("Hash failed")
+                            raise
+                        _hash_dt = max(0.0, time.monotonic() - t_hash)
+                        logger.info(
+                            "Hashed trait ZtZ stats (k=%d, SNPs=%d, scale=%.6g) [%s]",
+                            int(hash_dim),
+                            int(hash_kept),
+                            float(hash_scale),
+                            format_elapsed(_hash_dt if _hash_dt is not None else 0.0),
+                        )
 
                     try:
                         fit_fast = _fit_gblup_reml_from_hash_ztz_stats(
@@ -25154,44 +25495,40 @@ def _run_gs_pipeline_impl_body(
                             format_elapsed(time.monotonic() - t_hash),
                         )
                     else:
-                        with CliStatus(
-                            f"Hash (k={hash_dim})...",
-                            enabled=use_spinner,
-                        ) as task:
-                            try:
-                                z_train, hash_scale, hash_kept = _hash_packed_for_gs(
+                        t_hash = time.monotonic()
+                        try:
+                            z_train, hash_scale, hash_kept = _hash_packed_for_gs(
+                                progress_logger=logger,
+                                packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
+                                hash_dim=hash_dim,
+                                hash_seed=int(args.hash_seed),
+                                standardize=bool(hash_std),
+                                n_jobs=max(1, int(args.thread)),
+                                sample_indices=np.ascontiguousarray(train_sample_idx, dtype=np.int64),
+                            )
+                            if int(test_sample_idx.shape[0]) > 0:
+                                z_test, _scale_t, _kept_t = _hash_packed_for_gs(
                                     progress_logger=logger,
                                     packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
                                     hash_dim=hash_dim,
                                     hash_seed=int(args.hash_seed),
                                     standardize=bool(hash_std),
                                     n_jobs=max(1, int(args.thread)),
-                                    sample_indices=np.ascontiguousarray(train_sample_idx, dtype=np.int64),
+                                    sample_indices=np.ascontiguousarray(test_sample_idx, dtype=np.int64),
                                 )
-                                if int(test_sample_idx.shape[0]) > 0:
-                                    z_test, _scale_t, _kept_t = _hash_packed_for_gs(
-                                        progress_logger=logger,
-                                        packed_ctx=typing.cast(dict[str, typing.Any], packed_lmm_ctx),
-                                        hash_dim=hash_dim,
-                                        hash_seed=int(args.hash_seed),
-                                        standardize=bool(hash_std),
-                                        n_jobs=max(1, int(args.thread)),
-                                        sample_indices=np.ascontiguousarray(test_sample_idx, dtype=np.int64),
-                                    )
-                                else:
-                                    z_test = np.zeros((hash_dim, 0), dtype=np.float32)
-                            except Exception:
-                                task.clear()
-                                logger.error("Hash failed")
-                                raise
-                            _hash_dt = task.clear()
-                            logger.info(
-                                "Hashed trait genotype (k=%d, SNPs=%d, scale=%.6g) [%s]",
-                                int(hash_dim),
-                                int(hash_kept),
-                                float(hash_scale),
-                                format_elapsed(_hash_dt if _hash_dt is not None else 0.0),
-                            )
+                            else:
+                                z_test = np.zeros((hash_dim, 0), dtype=np.float32)
+                        except Exception:
+                            logger.error("Hash failed")
+                            raise
+                        _hash_dt = max(0.0, time.monotonic() - t_hash)
+                        logger.info(
+                            "Hashed trait genotype (k=%d, SNPs=%d, scale=%.6g) [%s]",
+                            int(hash_dim),
+                            int(hash_kept),
+                            float(hash_scale),
+                            format_elapsed(_hash_dt if _hash_dt is not None else 0.0),
+                        )
                     train_snp = np.ascontiguousarray(np.asarray(z_train, dtype=np.float32))
                     test_snp = np.ascontiguousarray(np.asarray(z_test, dtype=np.float32))
                     trait_packed_ctx = None
@@ -25227,7 +25564,7 @@ def _run_gs_pipeline_impl_body(
                     raise RuntimeError("Internal error: raw genotype matrix for MLGS is missing.")
                 train_snp_ml = geno_ml_raw[:, trainmask]
                 test_snp_ml = geno_ml_raw[:, testmask]
-        elif (model_dir_raw_geno_ctx is None) and ml_requested:
+        elif (not grm_mode) and (model_dir_raw_geno_ctx is None) and ml_requested:
             if geno_ml_raw is None:
                 raise RuntimeError(
                     "Internal error: ML dense preload is missing for packed GS mixed-method run."
@@ -26281,7 +26618,7 @@ def _run_gs_pipeline_impl_body(
                     "fold": ("Final" if _fold_subrows else None),
                     "n_train": int(np.sum(trainmask)),
                     "n_predict": int(expected_test_n),
-                    "snps": int(eff_snp),
+                    "snps": (int(eff_snp) if int(eff_snp) > 0 else None),
                     "pearson": _fm_cv.get("pearson"),
                     "rmse": _fm_cv.get("rmse"),
                     "r2": _fm_cv.get("r2"),
@@ -26290,8 +26627,18 @@ def _run_gs_pipeline_impl_body(
                     "rss_bytes": _peak_rss_task,
                 }
                 _active_task_rep = res_obj.pop("__active_task_reporter", None)
+                _emitted_fids = res_obj.pop("__emitted_cv_fold_ids", None) or set()
                 if _active_task_rep is not None:
                     for _sr in _fold_subrows:
+                        _sr_fold = str(_sr.get("fold") or "")
+                        _sr_parts = _sr_fold.split()
+                        _sr_fid = (
+                            int(_sr_parts[-1])
+                            if len(_sr_parts) == 2 and _sr_parts[0] == "Fold" and _sr_parts[1].isdigit()
+                            else None
+                        )
+                        if _sr_fid is not None and _sr_fid in _emitted_fids:
+                            continue
                         _active_task_rep.emit_subrow(**_sr)
                     _active_task_rep.result(**_task_metrics)
                     for _sec in _gs_sections:
@@ -26929,7 +27276,7 @@ def _run_gs_pipeline_impl_body(
                         "fold": ("Final" if _fold_subrows_fb else None),
                         "n_train": int(np.sum(trainmask)),
                         "n_predict": int(expected_test_n),
-                        "snps": int(eff_snp),
+                        "snps": (int(eff_snp) if int(eff_snp) > 0 else None),
                         "pearson": _fm_fb.get("pearson"),
                         "rmse": _fm_fb.get("rmse"),
                         "r2": _fm_fb.get("r2"),
@@ -27132,34 +27479,32 @@ def _run_gs_pipeline_impl_body(
                 )
             else:
                 top_selected_models = [str(top_trait_selected_method[t]) for t in top_traits]
-                with CliStatus("Fitting TOP model from OOF predictions...", enabled=use_spinner) as task:
-                    try:
-                        top_model_payload = _jxrs.top_fit_model(
-                            top_train_ids,
-                            top_traits,
-                            y_true_full,
-                            y_pred_full,
-                            selected_models=top_selected_models,
-                            mode=str(args.top_mode),
-                            exact_threshold=int(args.top_exact_threshold),
-                            max_iter=int(args.top_max_iter),
-                            tol=float(args.top_tol),
-                            l2=float(args.top_l2),
-                            batch_size=int(args.top_batch_size),
-                            epochs=int(args.top_epochs),
-                            learning_rate=float(args.top_lr),
-                            seed=int(args.top_seed),
-                            calibration_mode=str(args.top_calibration),
-                        )
-                    except Exception:
-                        task.clear()
-                        raise
-                    task.clear()
-                    logger.info(
-                        "Fitted TOP model (n=%d, k=%d)",
-                        int(y_true_full.shape[0]),
-                        int(y_true_full.shape[1]),
+                with _gs_reporter_stage(
+                    gs_reporter,
+                    "Fitting TOP model from OOF predictions",
+                ):
+                    top_model_payload = _jxrs.top_fit_model(
+                        top_train_ids,
+                        top_traits,
+                        y_true_full,
+                        y_pred_full,
+                        selected_models=top_selected_models,
+                        mode=str(args.top_mode),
+                        exact_threshold=int(args.top_exact_threshold),
+                        max_iter=int(args.top_max_iter),
+                        tol=float(args.top_tol),
+                        l2=float(args.top_l2),
+                        batch_size=int(args.top_batch_size),
+                        epochs=int(args.top_epochs),
+                        learning_rate=float(args.top_lr),
+                        seed=int(args.top_seed),
+                        calibration_mode=str(args.top_calibration),
                     )
+                logger.info(
+                    "Fitted TOP model (n=%d, k=%d)",
+                    int(y_true_full.shape[0]),
+                    int(y_true_full.shape[1]),
+                )
 
         if top_model_payload is not None:
             weights = np.asarray(top_model_payload.get("weights", []), dtype=np.float64).reshape(-1)
@@ -27263,19 +27608,17 @@ def _run_gs_pipeline_impl_body(
                     logger=logger,
                 )
                 if target_values is not None:
-                    with CliStatus("Ranking candidates by TOP target values...", enabled=use_spinner) as task:
-                        try:
-                            rank_payload = _jxrs.top_rank_to_target_values(
-                                top_model_payload,
-                                top_traits,
-                                [str(x) for x in candidate_df.index.to_list()],
-                                np.asarray(candidate_df, dtype=np.float64),
-                                np.asarray(target_values, dtype=np.float64).reshape(-1),
-                            )
-                        except Exception:
-                            task.clear()
-                            raise
-                        task.clear()
+                    with _gs_reporter_stage(
+                        gs_reporter,
+                        "Ranking candidates by TOP target values",
+                    ):
+                        rank_payload = _jxrs.top_rank_to_target_values(
+                            top_model_payload,
+                            top_traits,
+                            [str(x) for x in candidate_df.index.to_list()],
+                            np.asarray(candidate_df, dtype=np.float64),
+                            np.asarray(target_values, dtype=np.float64).reshape(-1),
+                        )
                         logger.info("Ranked candidates by TOP (n=%d)", int(candidate_df.shape[0]))
 
                     rank_rows: list[dict[str, typing.Any]] = []

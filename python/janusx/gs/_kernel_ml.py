@@ -9,6 +9,7 @@ to O(n^2).
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import typing
@@ -24,6 +25,28 @@ def _env_enabled(name: str, default: bool = True) -> bool:
     if raw is None or str(raw).strip() == "":
         return bool(default)
     return str(raw).strip().lower() not in {"0", "false", "off", "no"}
+
+
+def symmetrize_square_inplace(mat: np.ndarray, *, block_size: int = 1024) -> np.ndarray:
+    """Symmetrize a 2D square matrix in-place using O(block_size^2) scratch memory."""
+    if mat.ndim != 2 or mat.shape[0] != mat.shape[1]:
+        raise ValueError(f"Expected square 2D matrix for symmetrization, got shape={mat.shape}.")
+    n = int(mat.shape[0])
+    if n <= 1:
+        return mat
+    if not mat.flags.writeable:
+        mat = np.array(mat, dtype=np.float64, order="C", copy=True)
+    bs = max(64, int(block_size))
+    for i in range(0, n, bs):
+        ie = min(n, i + bs)
+        diag = mat[i:ie, i:ie]
+        diag[:] = 0.5 * (diag + diag.T)
+        for j in range(ie, n, bs):
+            je = min(n, j + bs)
+            avg = 0.5 * (mat[i:ie, j:je] + mat[j:je, i:ie].T)
+            mat[i:ie, j:je] = avg
+            mat[j:je, i:ie] = avg.T
+    return mat
 
 
 def rust_kernel_ml_available(method: str, jxrs: typing.Any) -> bool:
@@ -148,6 +171,16 @@ def can_use_packed_kernel_ml(
         return False
     if not isinstance(packed_ctx, dict):
         return False
+    # External GRM / preloaded Gram mode (e.g. `jx gs -k`): KRR/SVM/PLS run
+    # directly from the supplied n x n kernel matrix without genotype files.
+    if (
+        m in KERNEL_ML_METHODS
+        and (not save_model_artifact)
+        and isinstance(packed_ctx.get("__gs_ml_std_gram_cache__"), dict)
+        and isinstance(packed_ctx["__gs_ml_std_gram_cache__"].get("gram"), np.ndarray)
+        and rust_dense_kernel_ml_available(m, jxrs)
+    ):
+        return True
     if str(packed_ctx.get("source_prefix", "") or "").strip() == "":
         return False
     if not rust_kernel_ml_available(m, jxrs):
@@ -166,6 +199,81 @@ def can_use_packed_kernel_ml(
     return True
 
 
+def compute_packed_gram_cache_signature(
+    packed_ctx: dict[str, typing.Any],
+    *,
+    row_source_indices: np.ndarray,
+    row_flip: np.ndarray,
+    row_maf: np.ndarray,
+    mgrm_tag: str = "2_hwe",
+) -> str:
+    """Compute a deterministic 16-hex SHA-256 signature for exact Gram disk cache matching."""
+    h = hashlib.sha256()
+    h.update(f"mgrm={str(mgrm_tag)}|".encode("utf-8"))
+    h.update(f"n_samples={int(packed_ctx.get('n_samples', 0) or 0)}|".encode("utf-8"))
+    for key in ("filter_maf", "filter_missing_rate", "filter_het_threshold"):
+        raw = packed_ctx.get(key, None)
+        if raw is None:
+            h.update(f"{key}=None|".encode("utf-8"))
+        else:
+            try:
+                h.update(f"{key}={float(raw).hex()}|".encode("utf-8"))
+            except (TypeError, ValueError):
+                h.update(f"{key}={raw!r}|".encode("utf-8"))
+    idx_arr = np.ascontiguousarray(np.asarray(row_source_indices, dtype=np.int64).reshape(-1), dtype=np.int64)
+    flip_arr = np.ascontiguousarray(np.asarray(row_flip, dtype=np.uint8).reshape(-1), dtype=np.uint8)
+    maf_arr = np.ascontiguousarray(np.asarray(row_maf, dtype=np.float64).reshape(-1), dtype=np.float64)
+    h.update(f"m={int(idx_arr.size)}|".encode("utf-8"))
+    h.update(idx_arr.tobytes())
+    h.update(flip_arr.tobytes())
+    h.update(maf_arr.tobytes())
+    return h.hexdigest()[:16]
+
+
+def _kernel_ml_gram_disk_cache_paths(
+    packed_ctx: dict[str, typing.Any],
+    *,
+    cache_sig: str | None = None,
+) -> tuple[str, str, str] | None:
+    """Resolve persistent disk cache paths `(source_prefix, grm_path, id_path)` for `method=2` Gram."""
+    if not _env_enabled("JX_GS_ML_GRAM_DISK_CACHE", default=True):
+        return None
+    if bool(packed_ctx.get("__gs_external_grm_mode__", False)):
+        return None
+    source_prefix = str(packed_ctx.get("source_prefix", "") or "").strip()
+    if source_prefix == "":
+        return None
+    maf_raw = packed_ctx.get("filter_maf", None)
+    geno_raw = packed_ctx.get("filter_missing_rate", None)
+    if maf_raw is None or geno_raw is None:
+        return None
+    try:
+        maf_val = float(maf_raw)
+        geno_val = float(geno_raw)
+    except (TypeError, ValueError):
+        return None
+    from janusx.script._common.grmio import grm_cache_paths, grm_cache_prefix_with_params
+
+    cache_prefix = grm_cache_prefix_with_params(
+        source_prefix,
+        maf=maf_val,
+        geno=geno_val,
+        snps_only=False,
+    )
+    het_raw = packed_ctx.get("filter_het_threshold", None)
+    if het_raw is not None:
+        try:
+            het_val = float(het_raw)
+            if np.isfinite(het_val) and het_val < 1.0:
+                cache_prefix = f"{cache_prefix}.het{het_val:g}"
+        except (TypeError, ValueError):
+            pass
+    if cache_sig:
+        cache_prefix = f"{cache_prefix}.sig{str(cache_sig).strip()}"
+    grm_path, id_path = grm_cache_paths(cache_prefix, mgrm="2_hwe")
+    return source_prefix, grm_path, id_path
+
+
 def ensure_standardized_gram_for_packed_ctx(
     packed_ctx: dict[str, typing.Any],
     sample_indices: np.ndarray,
@@ -177,7 +285,8 @@ def ensure_standardized_gram_for_packed_ctx(
     """
     Build (or reuse cached) standardized Gram matrix G = (1/m) Z Z^T for
     `sample_indices` using Rust + GPU 2-bit streaming (`grm_bed_f64_from_meta`,
-    method=2). Returns (gram_f64, global_idx_to_local_pos).
+    method=2), backed by persistent disk GRM cache (`mgrm="2_hwe"`).
+    Returns `(gram_f64, global_idx_to_local_pos)`.
     """
     sidx = np.unique(np.ascontiguousarray(np.asarray(sample_indices, dtype=np.int64).reshape(-1)))
     if int(sidx.size) == 0:
@@ -188,6 +297,13 @@ def ensure_standardized_gram_for_packed_ctx(
         cached_sidx = cache.get("sample_indices")
         cached_gram = cache.get("gram")
         cached_map = cache.get("idx_map")
+        if isinstance(cached_gram, np.ndarray) and cached_gram.ndim == 2 and cached_gram.shape[0] == cached_gram.shape[1]:
+            if cached_sidx is None:
+                cached_sidx = np.arange(int(cached_gram.shape[0]), dtype=np.int64)
+                cache["sample_indices"] = cached_sidx
+            if cached_map is None:
+                cached_map = {int(g): int(i) for i, g in enumerate(cached_sidx.tolist())}
+                cache["idx_map"] = cached_map
         if (
             isinstance(cached_sidx, np.ndarray)
             and isinstance(cached_gram, np.ndarray)
@@ -209,11 +325,12 @@ def ensure_standardized_gram_for_packed_ctx(
             int(
                 packed_ctx.get(
                     "__gblup_grm_block_rows__",
-                    min(4096, int(sidx.size)),
+                    min(4096, max(1, n_samples_total or int(sidx.size))),
                 )
             ),
         )
     )
+
     (
         source_prefix,
         _site_keep_arg,
@@ -222,6 +339,115 @@ def ensure_standardized_gram_for_packed_ctx(
         row_maf_arg,
         mmap_window_mb,
     ) = meta_helper(packed_ctx, block_rows=int(block_cols))
+
+    # Persistent disk GRM cache (`mgrm="2_hwe"`): keyed with exact marker & filter
+    # SHA-256 signature so near-boundary MAF/geno/het changes never falsely hit.
+    cache_sig = compute_packed_gram_cache_signature(
+        packed_ctx,
+        row_source_indices=row_source_indices_arg,
+        row_flip=row_flip_arg,
+        row_maf=row_maf_arg,
+        mgrm_tag="2_hwe",
+    )
+    disk_cache_info = _kernel_ml_gram_disk_cache_paths(packed_ctx, cache_sig=cache_sig)
+    sample_ids_raw = packed_ctx.get("sample_ids") if disk_cache_info is not None else None
+    sample_id_list = (
+        np.asarray(sample_ids_raw, dtype=str).reshape(-1).tolist()
+        if sample_ids_raw is not None
+        else []
+    )
+    if disk_cache_info is not None and n_samples_total > 0 and len(sample_id_list) == n_samples_total:
+        from janusx.script._common.genoio import write_id_file
+        from janusx.script._common.grmio import (
+            grm_cache_lock,
+            latest_genotype_mtime,
+            load_square_grm_npy_memmap,
+            read_id_file,
+        )
+        from janusx.script._common.grmstable import save_grm_npy_blocked
+
+        disk_source_prefix, cache_path, cache_id_path = disk_cache_info
+        cache_dir = os.path.dirname(cache_path)
+        if cache_dir != "":
+            try:
+                os.makedirs(cache_dir, exist_ok=True)
+            except OSError:
+                pass
+        with grm_cache_lock(cache_path):
+            full_gram: np.ndarray | None = None
+            cache_source = "computed"
+            try:
+                g_mtime = latest_genotype_mtime(disk_source_prefix)
+                if (
+                    os.path.isfile(cache_path)
+                    and os.path.isfile(cache_id_path)
+                    and read_id_file(cache_id_path) == sample_id_list
+                    and (g_mtime is None or g_mtime <= os.path.getmtime(cache_path))
+                ):
+                    mm = load_square_grm_npy_memmap(
+                        cache_path,
+                        expected_n=n_samples_total,
+                        expected_dtype=np.float64,
+                    )
+                    if mm.flags.c_contiguous:
+                        full_gram = mm
+                    else:
+                        full_gram = np.ascontiguousarray(mm, dtype=np.float64)
+                        del mm
+                    cache_source = "disk-cache"
+            except (OSError, ValueError, EOFError):
+                full_gram = None
+
+            if full_gram is None:
+                gram_raw = jxrs.grm_bed_f64_from_meta(
+                    source_prefix,
+                    row_source_indices_arg,
+                    row_flip_arg,
+                    row_maf_arg,
+                    sample_indices=None,
+                    method=2,  # StreamKernelMode::StandardizedAdditive: G = (1/m) Z Z^T
+                    block_cols=int(block_cols),
+                    threads=max(1, int(n_jobs)),
+                    progress_callback=None,
+                    progress_every=0,
+                    mmap_window_mb=int(mmap_window_mb),
+                )
+                full_gram = np.ascontiguousarray(np.asarray(gram_raw, dtype=np.float64), dtype=np.float64)
+                del gram_raw
+                full_gram = symmetrize_square_inplace(full_gram)
+                tmp_grm = f"{cache_path}.tmp.{os.getpid()}"
+                tmp_ids = f"{cache_id_path}.tmp.{os.getpid()}"
+                try:
+                    save_grm_npy_blocked(
+                        tmp_grm,
+                        full_gram,
+                        dtype=np.float64,
+                        block_rows=int(max(256, min(2048, n_samples_total))),
+                    )
+                    write_id_file(tmp_ids, sample_id_list)
+                    os.replace(tmp_grm, cache_path)
+                    os.replace(tmp_ids, cache_id_path)
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    for p_tmp in (tmp_grm, tmp_ids):
+                        if os.path.exists(p_tmp):
+                            try:
+                                os.remove(p_tmp)
+                            except OSError:
+                                pass
+
+            full_sidx = np.arange(n_samples_total, dtype=np.int64)
+            full_map = {int(i): int(i) for i in range(n_samples_total)}
+            packed_ctx["__gs_ml_std_gram_cache__"] = {
+                "sample_indices": full_sidx,
+                "gram": full_gram,
+                "idx_map": full_map,
+                "source": cache_source,
+                "path": cache_path,
+                "signature": cache_sig,
+            }
+            return full_gram, full_map
 
     sidx_arg = None if full_identity else sidx
     gram_raw = jxrs.grm_bed_f64_from_meta(
@@ -238,12 +464,14 @@ def ensure_standardized_gram_for_packed_ctx(
         mmap_window_mb=int(mmap_window_mb),
     )
     gram = np.ascontiguousarray(np.asarray(gram_raw, dtype=np.float64), dtype=np.float64)
-    gram = 0.5 * (gram + gram.T)
+    del gram_raw
+    gram = symmetrize_square_inplace(gram)
     idx_map = {int(g_idx): int(pos) for pos, g_idx in enumerate(sidx.tolist())}
     packed_ctx["__gs_ml_std_gram_cache__"] = {
         "sample_indices": sidx,
         "gram": gram,
         "idx_map": idx_map,
+        "source": "computed",
     }
     return gram, idx_map
 
@@ -329,6 +557,130 @@ def _resolve_dense_gram_budget_bytes() -> tuple[int | None, int | None]:
     return int(budget_bytes), int(effective_avail)
 
 
+def estimate_kernel_ml_cv_memory_bytes(
+    method: str,
+    n_train: int,
+    cv_folds: int,
+) -> tuple[int, int, int]:
+    """
+    Estimate `(shared_base_bytes, per_concurrent_task_bytes, final_fit_bytes)`
+    for Rust kernel ML inner CV and final fit on `n_train` samples.
+
+    Accounts for actual Rust working allocations plus allocator/LAPACK headroom:
+    - KRR: each Rayon worker reuses a per-thread `KrrCvScratch` buffer with
+      in-place `dsyevd` (`k_ftr` overwritten by `Q` + 2x LAPACK workspace =
+      3 * n_ftr^2 * 8, plus `k_fva` & `k_va_q` = 2 * n_fva * n_ftr * 8) with
+      a 1.5x allocator/Accelerate safety margin.
+    - PLS: per `fold` task holds centered `k_ftr_c`, mutable deflation copy
+      `k_cur` (~2 * n_ftr^2 * 8), plus `k_fva_c` (n_fva * n_ftr * 8) with a
+      1.25x safety margin.
+    - SVM: pre-builds all `cv_folds` fold RBF kernels per `gamma` as shared
+      base (`cv_folds * (n_ftr^2 + n_fva * n_ftr) * 8`), while each SMO task
+      only allocates O(n_ftr) vectors.
+    """
+    m = str(method).strip().upper()
+    n = max(1, int(n_train))
+    f = max(2, min(int(cv_folds), max(2, n)))
+    n_fva = max(1, (n + f - 1) // f)
+    n_ftr = max(1, n - (n // f))
+    elem = 8  # float64
+
+    if m == "KRR":
+        base_bytes = 0
+        raw_task = (3 * n_ftr * n_ftr + 2 * n_fva * n_ftr) * elem
+        per_task_bytes = (raw_task * 3) // 2
+        final_fit_bytes = (3 * n * n * elem * 5) // 4
+        return int(base_bytes), int(per_task_bytes), int(final_fit_bytes)
+
+    if m == "PLS":
+        base_bytes = 0
+        raw_task = (2 * n_ftr * n_ftr + n_fva * n_ftr) * elem
+        per_task_bytes = (raw_task * 5) // 4
+        final_fit_bytes = (2 * n * n * elem * 5) // 4
+        return int(base_bytes), int(per_task_bytes), int(final_fit_bytes)
+
+    if m == "SVM":
+        raw_base = f * (n_ftr * n_ftr + n_fva * n_ftr) * elem
+        base_bytes = (raw_base * 5) // 4
+        per_task_bytes = max(1, 16 * n_ftr * elem)
+        final_fit_bytes = (2 * n * n * elem * 5) // 4
+        return int(base_bytes), int(per_task_bytes), int(final_fit_bytes)
+
+    raw_task = 2 * n_ftr * n_ftr * elem
+    return 0, int((raw_task * 5) // 4), int((2 * n * n * elem * 5) // 4)
+
+
+def resolve_kernel_ml_cv_threads(
+    method: str,
+    n_train: int,
+    cv_folds: int,
+    requested_threads: int,
+    *,
+    budget_bytes: int | None = None,
+) -> tuple[int, dict[str, int]]:
+    """
+    Dynamically cap inner-CV Rayon concurrency based on per-task workspace and
+    remaining memory budget. Raises `MemoryError` only when even a single task
+    exceeds the available budget.
+    """
+    m = str(method).strip().upper()
+    req_t = max(1, int(requested_threads))
+    base_bytes, per_task_bytes, final_fit_bytes = estimate_kernel_ml_cv_memory_bytes(
+        m,
+        int(n_train),
+        int(cv_folds),
+    )
+    min_single_bytes = max(base_bytes + per_task_bytes, final_fit_bytes)
+
+    eff_budget = budget_bytes
+    if eff_budget is None:
+        eff_budget, _ = _resolve_dense_gram_budget_bytes()
+
+    if eff_budget is None:
+        return req_t, {
+            "effective_threads": req_t,
+            "requested_threads": req_t,
+            "base_bytes": base_bytes,
+            "per_task_bytes": per_task_bytes,
+            "final_fit_bytes": final_fit_bytes,
+            "min_single_bytes": min_single_bytes,
+        }
+
+    budget_int = max(0, int(eff_budget))
+    if min_single_bytes > budget_int:
+        raise MemoryError(
+            f"{m} inner CV single-task workspace requires "
+            f"{min_single_bytes / (1024.0 ** 2):.2f} MiB "
+            f"(n_train={int(n_train)}, cv_folds={int(cv_folds)}), "
+            f"exceeding remaining memory budget {budget_int / (1024.0 ** 2):.2f} MiB. "
+            "Reduce sample count, use -BLUP/-ENET/-GBDT, or increase available memory / -ram-limit."
+        )
+
+    avail_for_tasks = max(0, budget_int - base_bytes)
+    max_conc = max(1, int(avail_for_tasks // max(1, per_task_bytes)))
+    eff_t = max(1, min(req_t, max_conc))
+    if eff_t < req_t:
+        logging.getLogger("janusx.gs").info(
+            "%s inner CV concurrency capped from %d to %d threads "
+            "(per_task=%.2f MiB, base=%.2f MiB, budget=%.2f MiB).",
+            m,
+            req_t,
+            eff_t,
+            per_task_bytes / (1024.0 ** 2),
+            base_bytes / (1024.0 ** 2),
+            budget_int / (1024.0 ** 2),
+        )
+    return eff_t, {
+        "effective_threads": eff_t,
+        "requested_threads": req_t,
+        "base_bytes": base_bytes,
+        "per_task_bytes": per_task_bytes,
+        "final_fit_bytes": final_fit_bytes,
+        "min_single_bytes": min_single_bytes,
+        "budget_bytes": budget_int,
+    }
+
+
 def _tune_svm_precomputed_from_gram(
     gram: np.ndarray,
     train_local: np.ndarray,
@@ -338,9 +690,17 @@ def _tune_svm_precomputed_from_gram(
     seed: int,
     n_jobs: int,
     jxrs: typing.Any,
+    mem_budget_bytes: int | None = None,
 ) -> dict[str, typing.Any]:
     y = _validate_finite_y_train(y_train)
     n_splits = max(2, min(int(cv_folds), max(2, int(train_local.size))))
+    eff_threads, _ = resolve_kernel_ml_cv_threads(
+        "SVM",
+        int(train_local.size),
+        int(n_splits),
+        int(n_jobs),
+        budget_bytes=mem_budget_bytes,
+    )
     bg, bc, beps, br2, bp, brmse = jxrs.gs_svm_cv_tune_from_gram_f64(
         gram,
         train_local,
@@ -351,7 +711,7 @@ def _tune_svm_precomputed_from_gram(
         cv_folds=int(n_splits),
         seed=int(seed),
         tol=1e-3,
-        threads=max(1, int(n_jobs)),
+        threads=max(1, int(eff_threads)),
     )
     return {
         "params": {
@@ -380,6 +740,7 @@ def tune_kernel_ml_from_gram(
     seed: int,
     n_jobs: int,
     jxrs: typing.Any,
+    mem_budget_bytes: int | None = None,
 ) -> dict[str, typing.Any]:
     m = str(method).strip().upper()
     tr_loc = _map_global_to_local(train_global_indices, idx_map)
@@ -387,6 +748,13 @@ def tune_kernel_ml_from_gram(
     folds = max(2, min(int(cv_folds), max(2, int(tr_loc.size))))
 
     if m == "KRR":
+        eff_threads, _ = resolve_kernel_ml_cv_threads(
+            "KRR",
+            int(tr_loc.size),
+            int(folds),
+            int(n_jobs),
+            budget_bytes=mem_budget_bytes,
+        )
         bg, ba, br2, bp, brmse = jxrs.gs_krr_cv_tune_from_gram_f64(
             gram,
             tr_loc,
@@ -396,7 +764,7 @@ def tune_kernel_ml_from_gram(
             cv_folds=int(folds),
             seed=int(seed),
             refine=True,
-            threads=max(1, int(n_jobs)),
+            threads=max(1, int(eff_threads)),
         )
         return {
             "params": {"gamma_scaled": float(bg), "alpha": float(ba)},
@@ -406,6 +774,13 @@ def tune_kernel_ml_from_gram(
         }
 
     if m == "PLS":
+        eff_threads, _ = resolve_kernel_ml_cv_threads(
+            "PLS",
+            int(tr_loc.size),
+            int(folds),
+            int(n_jobs),
+            budget_bytes=mem_budget_bytes,
+        )
         max_comp = min(64, max(1, int(tr_loc.size) - max(1, int(np.ceil(tr_loc.size / folds)))))
         cands = list(range(1, max_comp + 1))
         bk, br2, bp, brmse = jxrs.gs_kpls_cv_tune_from_gram_f64(
@@ -415,7 +790,7 @@ def tune_kernel_ml_from_gram(
             candidate_components=cands,
             cv_folds=int(folds),
             seed=int(seed),
-            threads=max(1, int(n_jobs)),
+            threads=max(1, int(eff_threads)),
         )
         return {
             "params": {"n_components": int(bk)},
@@ -433,6 +808,7 @@ def tune_kernel_ml_from_gram(
             seed=int(seed),
             n_jobs=max(1, int(n_jobs)),
             jxrs=jxrs,
+            mem_budget_bytes=mem_budget_bytes,
         )
 
     raise ValueError(f"Unsupported kernel ML method: {method}")
@@ -457,11 +833,21 @@ def fit_predict_kernel_ml_from_gram(
     meta_helper: typing.Callable[..., tuple] | None = None,
     model_state: dict[str, typing.Any] | None = None,
     _fit_out: dict[str, typing.Any] | None = None,
+    mem_budget_bytes: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     m = str(method).strip().upper()
     tr_loc = _map_global_to_local(train_global_indices, idx_map)
     te_loc = _map_global_to_local(test_global_indices, idx_map)
     y = _validate_finite_y_train(y_train)
+
+    eff_mem_budget = mem_budget_bytes
+    if eff_mem_budget is None and isinstance(packed_ctx, dict):
+        raw_ctx_budget = packed_ctx.get("__gs_route_budget_bytes__", None)
+        if raw_ctx_budget is not None:
+            try:
+                eff_mem_budget = int(raw_ctx_budget)
+            except (TypeError, ValueError):
+                eff_mem_budget = None
 
     pve = float("nan")
     if params is None:
@@ -475,6 +861,7 @@ def fit_predict_kernel_ml_from_gram(
             seed=int(seed),
             n_jobs=max(1, int(n_jobs)),
             jxrs=jxrs,
+            mem_budget_bytes=eff_mem_budget,
         )
         params = dict(tuned["params"])
         pve = float(tuned.get("pve", float("nan")))

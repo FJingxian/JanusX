@@ -4669,7 +4669,7 @@ impl TxtChunkReader {
     }
 }
 
-const PGEN_PACKED_READ_TARGET_BYTES: usize = 16 * 1024 * 1024;
+const PGEN_PACKED_READ_TARGET_BYTES: usize = 64 * 1024 * 1024;
 const PGEN_PACKED_READ_MAX_ROWS: usize = 1 << 15;
 
 #[inline]

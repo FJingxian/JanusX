@@ -6867,6 +6867,7 @@ mod tests {
 
     #[test]
     fn spgrm_explicit_pgen_matches_bed_when_both_families_exist() {
+        Python::initialize();
         let geno = vec![
             vec![Some(0), Some(0), Some(1), Some(2)],
             vec![Some(0), Some(1), Some(1), Some(2)],

@@ -14,6 +14,22 @@ use std::sync::{Arc, Mutex, OnceLock};
 const PGEN_BLOCK_VARIANTS: usize = 1 << 16;
 const PGEN_PARALLEL_WORK_THRESHOLD: usize = 1 << 20;
 const PGEN_PARALLEL_ANCHORS_PER_TASK: usize = 128;
+const PGEN_PARALLEL_TARGET_BYTES_PER_TASK: usize = 2 * 1024 * 1024;
+const PGEN_FIXED_QC_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+#[inline]
+fn pgen_parallel_anchors_per_task(anchors_in_range: usize, bytes_per_variant: usize) -> usize {
+    if anchors_in_range <= 1 {
+        return 1;
+    }
+    let threads = rayon::current_num_threads().max(1);
+    let target_tasks = threads.saturating_mul(4).max(1);
+    let by_threads = anchors_in_range.div_ceil(target_tasks);
+    let by_bytes = (PGEN_PARALLEL_TARGET_BYTES_PER_TASK / bytes_per_variant.max(1)).max(1);
+    by_threads
+        .min(by_bytes)
+        .clamp(1, PGEN_PARALLEL_ANCHORS_PER_TASK)
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct PgenSite {
@@ -1062,33 +1078,86 @@ impl PgenReader {
             return Ok(rows);
         }
 
+        let bps = self.bytes_per_variant;
+        let n_samples = self.n_samples;
+        let use_parallel =
+            rows > 1 && rows.saturating_mul(n_samples) >= PGEN_PARALLEL_WORK_THRESHOLD;
         if let Some(out_packed) = out_packed {
             self.read_source_block(source_start, rows, &mut out_packed[..byte_len])?;
-            for row_idx in 0..rows {
-                let row_start = row_idx * self.bytes_per_variant;
-                let row_end = row_start + self.bytes_per_variant;
-                let stats = count_bed_genotype_row(
-                    &out_packed[row_start..row_end],
-                    self.n_samples,
-                    sample_selection,
-                );
-                let keep = keep_variant(source_start + row_idx, stats);
-                stats_out[row_idx] = stats;
-                keep_out[row_idx] = keep;
-                if !keep {
-                    out_packed[row_start..row_end].fill(0);
+            if use_parallel {
+                out_packed[..byte_len]
+                    .par_chunks_mut(bps)
+                    .zip(stats_out[..rows].par_iter_mut())
+                    .zip(keep_out[..rows].par_iter_mut())
+                    .enumerate()
+                    .for_each(|(row_idx, ((row_packed, stats_dst), keep_dst))| {
+                        let stats = count_bed_genotype_row(row_packed, n_samples, sample_selection);
+                        let keep = keep_variant(source_start + row_idx, stats);
+                        *stats_dst = stats;
+                        *keep_dst = keep;
+                        if !keep {
+                            row_packed.fill(0);
+                        }
+                    });
+            } else {
+                for row_idx in 0..rows {
+                    let row_start = row_idx * bps;
+                    let row_end = row_start + bps;
+                    let stats = count_bed_genotype_row(
+                        &out_packed[row_start..row_end],
+                        n_samples,
+                        sample_selection,
+                    );
+                    let keep = keep_variant(source_start + row_idx, stats);
+                    stats_out[row_idx] = stats;
+                    keep_out[row_idx] = keep;
+                    if !keep {
+                        out_packed[row_start..row_end].fill(0);
+                    }
                 }
             }
         } else {
-            if source_start != self.next_variant {
-                self.reset_to(source_start)?;
-            }
-            let mut scratch = vec![0u8; self.bytes_per_variant];
-            for row_idx in 0..rows {
-                self.read_variant_into(&mut scratch)?;
-                let stats = count_bed_genotype_row(&scratch, self.n_samples, sample_selection);
-                stats_out[row_idx] = stats;
-                keep_out[row_idx] = keep_variant(source_start + row_idx, stats);
+            let chunk_rows = (PGEN_FIXED_QC_CHUNK_BYTES / bps.max(1)).clamp(1, rows);
+            let mut chunk_buf = vec![0u8; chunk_rows * bps];
+            let mut row_offset = 0usize;
+            while row_offset < rows {
+                let cur_rows = (rows - row_offset).min(chunk_rows);
+                let cur_bytes = cur_rows * bps;
+                let got = self.read_source_block(
+                    source_start + row_offset,
+                    cur_rows,
+                    &mut chunk_buf[..cur_bytes],
+                )?;
+                if got != cur_rows {
+                    return Err(format!(
+                        "PGEN fixed QC read returned {got} rows, expected {cur_rows} at source row {}",
+                        source_start + row_offset
+                    ));
+                }
+                let cur_parallel = cur_rows > 1
+                    && cur_rows.saturating_mul(n_samples) >= PGEN_PARALLEL_WORK_THRESHOLD;
+                if cur_parallel {
+                    chunk_buf[..cur_bytes]
+                        .par_chunks(bps)
+                        .zip(stats_out[row_offset..row_offset + cur_rows].par_iter_mut())
+                        .zip(keep_out[row_offset..row_offset + cur_rows].par_iter_mut())
+                        .enumerate()
+                        .for_each(|(i, ((row_packed, stats_dst), keep_dst))| {
+                            let stats =
+                                count_bed_genotype_row(row_packed, n_samples, sample_selection);
+                            *stats_dst = stats;
+                            *keep_dst = keep_variant(source_start + row_offset + i, stats);
+                        });
+                } else {
+                    for i in 0..cur_rows {
+                        let row_packed = &chunk_buf[i * bps..(i + 1) * bps];
+                        let stats = count_bed_genotype_row(row_packed, n_samples, sample_selection);
+                        stats_out[row_offset + i] = stats;
+                        keep_out[row_offset + i] =
+                            keep_variant(source_start + row_offset + i, stats);
+                    }
+                }
+                row_offset += cur_rows;
             }
         }
         Ok(rows)
@@ -1545,10 +1614,15 @@ impl PgenReader {
         let first_anchor = anchors
             .partition_point(|&anchor| anchor <= local_start)
             .saturating_sub(1);
+        let end_anchor = anchors.partition_point(|&anchor| anchor < local_end);
+        let anchors_per_task = pgen_parallel_anchors_per_task(
+            end_anchor.saturating_sub(first_anchor),
+            self.bytes_per_variant,
+        );
         let mut tasks = Vec::new();
         let mut anchor_idx = first_anchor;
         while anchor_idx < anchors.len() && anchors[anchor_idx] < local_end {
-            let task_anchor_end = (anchor_idx + PGEN_PARALLEL_ANCHORS_PER_TASK).min(anchors.len());
+            let task_anchor_end = (anchor_idx + anchors_per_task).min(anchors.len());
             let variant_start = anchors[anchor_idx];
             let variant_end = if task_anchor_end < anchors.len() {
                 anchors[task_anchor_end]
@@ -1747,10 +1821,15 @@ impl PgenReader {
         let first_anchor = anchors
             .partition_point(|&anchor| anchor <= local_start)
             .saturating_sub(1);
+        let end_anchor = anchors.partition_point(|&anchor| anchor < local_end);
+        let anchors_per_task = pgen_parallel_anchors_per_task(
+            end_anchor.saturating_sub(first_anchor),
+            self.bytes_per_variant,
+        );
         let mut tasks = Vec::new();
         let mut anchor_idx = first_anchor;
         while anchor_idx < anchors.len() && anchors[anchor_idx] < local_end {
-            let task_anchor_end = (anchor_idx + PGEN_PARALLEL_ANCHORS_PER_TASK).min(anchors.len());
+            let task_anchor_end = (anchor_idx + anchors_per_task).min(anchors.len());
             let variant_start = anchors[anchor_idx];
             let variant_end = if task_anchor_end < anchors.len() {
                 anchors[task_anchor_end]
@@ -1870,10 +1949,15 @@ impl PgenReader {
         let first_anchor = anchors
             .partition_point(|&anchor| anchor <= local_start)
             .saturating_sub(1);
+        let end_anchor = anchors.partition_point(|&anchor| anchor < local_end);
+        let anchors_per_task = pgen_parallel_anchors_per_task(
+            end_anchor.saturating_sub(first_anchor),
+            self.bytes_per_variant,
+        );
         let mut tasks = Vec::new();
         let mut anchor_idx = first_anchor;
         while anchor_idx < anchors.len() && anchors[anchor_idx] < local_end {
-            let task_anchor_end = (anchor_idx + PGEN_PARALLEL_ANCHORS_PER_TASK).min(anchors.len());
+            let task_anchor_end = (anchor_idx + anchors_per_task).min(anchors.len());
             let variant_start = anchors[anchor_idx];
             let variant_end = if task_anchor_end < anchors.len() {
                 anchors[task_anchor_end]

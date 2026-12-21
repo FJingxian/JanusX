@@ -10270,6 +10270,7 @@ mod tests {
 
     #[test]
     fn mflmm_pgen_matches_bed_output_verbatim() {
+        pyo3::Python::initialize();
         let n = 48usize;
         let m = 180usize;
         let bytes_per_snp = n.div_ceil(4);

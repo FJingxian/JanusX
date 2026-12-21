@@ -118,6 +118,7 @@ fn max6_gene_stream_sweep_rejects_out_of_order_source_rows() {
 
 #[test]
 fn max6_pgen_row_path_matches_equivalent_bed_input() {
+    Python::initialize();
     let pgen_dir = make_temp_dir("max6_pgen_row_path");
     let bed_dir = make_temp_dir("max6_bed_row_path");
     let pgen_prefix = pgen_dir.join("toy");
@@ -203,6 +204,7 @@ fn max6_pgen_row_path_matches_equivalent_bed_input() {
 
 #[test]
 fn max6_window_range_source_keeps_explicit_pgen_with_same_prefix_bed() {
+    Python::initialize();
     use super::max6_qc::Max6WindowRangeSource;
 
     let dir = make_temp_dir("max6_window_pgen_with_bed");
@@ -1037,6 +1039,7 @@ fn test_max6_prepared_fingerprint(
 
 #[test]
 fn max6_prepared_fingerprint_tracks_pgen_file_trio() {
+    Python::initialize();
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()

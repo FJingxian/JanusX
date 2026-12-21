@@ -1,3 +1,4 @@
+from bisect import bisect_right
 from importlib.metadata import version, PackageNotFoundError
 from typing import Literal, Union
 try:
@@ -95,27 +96,78 @@ class _LoadProgressAdapter:
             print_failure(f"{self.desc} ...Failed [{elapsed_text}]")
 
 class GENOMETOOL:
-    def __init__(self,genomePath:str):
+    def __init__(self, genomePath: str):
         print(f"Adjusting reference/alternate alleles using {genomePath}...")
-        chrom = []
-        seqs = []
-        with open(genomePath,'r') as f:
-            for line in f:
-                line = line.strip()
-                if '>' in line:
-                    if len(chrom) > 0:
+        chrom: list[str] = []
+        seen_chroms: set[str] = set()
+        seqs: list[list[str]] = []
+        seq: list[str] = []
+        with open(genomePath, "r") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith(">"):
+                    header = line[1:].strip().split()
+                    if not header:
+                        raise ValueError(f"Empty FASTA chromosome header in {genomePath}")
+                    chrom_name = header[0]
+                    if chrom_name in seen_chroms:
+                        raise ValueError(
+                            f"Duplicate FASTA chromosome header {chrom_name!r} in {genomePath}"
+                        )
+                    if chrom:
                         seqs.append(seq)
-                    chrom.append(line.split(' ')[0].replace('>',''))
+                    chrom.append(chrom_name)
+                    seen_chroms.add(chrom_name)
                     seq = []
                 else:
+                    if not chrom:
+                        raise ValueError(
+                            f"FASTA sequence data encountered before header in {genomePath}"
+                        )
                     seq.append(line)
-            seqs.append(seq)
-        self.genome = dict(zip(chrom,seqs))
-    def _readLoc(self,chr,loc):
-        strperline = len(self.genome[f'{int(chr)}'][0])
-        line = int(loc)//strperline
-        strnum = int(loc)%strperline-1
-        return self.genome[f'{chr}'][line][strnum]
+        if not chrom:
+            raise ValueError(f"Empty FASTA file: {genomePath}")
+        seqs.append(seq)
+        self.genome = dict(zip(chrom, seqs))
+        self._cum_ends: dict[str, list[int]] = {}
+        for chrom_name, lines in self.genome.items():
+            cum_ends: list[int] = []
+            total = 0
+            for line in lines:
+                total += len(line)
+                cum_ends.append(total)
+            self._cum_ends[chrom_name] = cum_ends
+
+    def _readLoc(self, chr, loc):
+        chrom_key = str(chr).strip()
+        if chrom_key not in self.genome:
+            try:
+                int_key = str(int(chr))
+            except (TypeError, ValueError):
+                int_key = ""
+            if int_key and int_key in self.genome:
+                chrom_key = int_key
+            else:
+                raise KeyError(f"Chromosome {chr!r} not found in reference genome")
+        lines = self.genome[chrom_key]
+        cum_ends = self._cum_ends[chrom_key]
+        total_len = cum_ends[-1] if cum_ends else 0
+        if total_len <= 0:
+            raise ValueError(f"Chromosome {chrom_key!r} has an empty sequence")
+        loc_int = int(loc)
+        if loc_int < 1:
+            raise ValueError(f"1-based coordinate must be >= 1, got {loc!r}")
+        if loc_int > total_len:
+            raise IndexError(
+                f"Coordinate {loc_int} out of bounds for chromosome {chrom_key!r} (len={total_len})"
+            )
+        zero_idx = loc_int - 1
+        line_idx = bisect_right(cum_ends, zero_idx)
+        prev_end = cum_ends[line_idx - 1] if line_idx > 0 else 0
+        col_idx = zero_idx - prev_end
+        return lines[line_idx][col_idx]
     def refalt_adjust(self, ref_alt:pd.Series):
         ref_alt = ref_alt.astype(str)
         ref = pd.Series([self._readLoc(i,j) for i,j in ref_alt.index],index=ref_alt.index,name='REF')

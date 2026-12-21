@@ -357,8 +357,7 @@ extern "C" int jx_ascendc_unpack_bed2bit_f32(
 namespace {
 
 constexpr uint32_t kFwdRowBatch = 32;
-constexpr uint32_t kFwdVecBatch = 2;
-constexpr uint32_t kFwdTileBytes = 256;
+constexpr uint32_t kFwdTileBytes = 512;
 constexpr uint32_t kFwdTileElems = kFwdTileBytes * 4;
 constexpr uint32_t kAdjRowBatch = 64;
 constexpr uint32_t kMaxKBlock = 8;
@@ -408,13 +407,14 @@ public:
         v_cm_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(d_v_cm));
         t_cm_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(d_t_cm));
 
-        // Total UB footprint: ~156 KB (well within 910B3's 192 KB UB; double-buffered V & packed).
+        // Total UB footprint: ~124 KB (well within 910B3's 192 KB UB; double-buffered packed,
+        // 32-row V tile reuse across all kFwdRowBatch=32 rows per sample tile).
         pipe_.InitBuffer(in_queue_, kBufferNum, kFwdTileBytes);
         pipe_.InitBuffer(lut_queue_, 1, kFwdRowBatch * 4u * sizeof(float));
         if (has_row_idx_) {
             pipe_.InitBuffer(ridx_queue_, 1, kFwdRowBatch * sizeof(uint32_t));
         }
-        pipe_.InitBuffer(v_queue_, kBufferNum, kMaxKBlock * kFwdTileElems * sizeof(float));
+        pipe_.InitBuffer(v_queue_, 1, kMaxKBlock * kFwdTileElems * sizeof(float));
         pipe_.InitBuffer(t_out_queue_, 1, kMaxKBlock * kFwdRowBatch * sizeof(float));
 
         pipe_.InitBuffer(expand_off_buf_, kFwdTileElems * sizeof(uint32_t));
@@ -428,8 +428,7 @@ public:
         pipe_.InitBuffer(tmp_f32_buf_, kFwdTileElems * sizeof(float));
         pipe_.InitBuffer(tmp_i32_buf_, kFwdTileElems * sizeof(int32_t));
         pipe_.InitBuffer(z_f32_buf_, kFwdTileElems * sizeof(float));
-        pipe_.InitBuffer(acc_f32_buf_, kFwdVecBatch * kMaxKBlock * kFwdTileElems * sizeof(float));
-        pipe_.InitBuffer(red_f32_buf_, kFwdVecBatch * kMaxKBlock * 8u * sizeof(float));
+        pipe_.InitBuffer(red_f32_buf_, kFwdRowBatch * kMaxKBlock * 8u * sizeof(float));
 
         AscendC::LocalTensor<uint32_t> expand_off = expand_off_buf_.Get<uint32_t>();
         AscendC::LocalTensor<int16_t> scale = scale_buf_.Get<int16_t>();
@@ -479,6 +478,25 @@ public:
         v_queue_.EnQue(v_in);
     }
 
+    __aicore__ inline void EnqueueFwdRow(
+        uint32_t br,
+        uint32_t batch_abs_start,
+        uint32_t col_byte,
+        uint32_t cur_bytes,
+        const AscendC::LocalTensor<uint32_t>& ridx_batch
+    ) {
+        const uint32_t abs_r = batch_abs_start + br;
+        const uint32_t src_r = has_row_idx_ ? ridx_batch.GetValue(br) : abs_r;
+        const uint64_t packed_off =
+            static_cast<uint64_t>(src_r) * static_cast<uint64_t>(bytes_per_snp_) +
+            static_cast<uint64_t>(col_byte);
+        AscendC::LocalTensor<uint8_t> in_local = in_queue_.AllocTensor<uint8_t>();
+        AscendC::DataCopyExtParams copy_params{1, cur_bytes, 0, 0, 0};
+        AscendC::DataCopyPadExtParams<uint8_t> pad_params{false, 0, 0, 0};
+        AscendC::DataCopyPad(in_local, packed_gm_[packed_off], copy_params, pad_params);
+        in_queue_.EnQue(in_local);
+    }
+
     __aicore__ inline void Process() {
         if (row_begin_ >= row_end_) {
             return;
@@ -491,7 +509,6 @@ public:
         AscendC::LocalTensor<int32_t> tmp_i32 = tmp_i32_buf_.Get<int32_t>();
         AscendC::LocalTensor<float> work_f32 = tmp_i32_buf_.Get<float>();
         AscendC::LocalTensor<float> z_f32 = z_f32_buf_.Get<float>();
-        AscendC::LocalTensor<float> acc_f32 = acc_f32_buf_.Get<float>();
         AscendC::LocalTensor<float> red_f32 = red_f32_buf_.Get<float>();
         AscendC::LocalTensor<uint32_t> expand_off = expand_off_buf_.Get<uint32_t>();
         AscendC::LocalTensor<int16_t> scale = scale_buf_.Get<int16_t>();
@@ -553,118 +570,80 @@ public:
                     t_acc[i] = 0.0f;
                 }
 
-                for (uint32_t sub_r = 0u; sub_r < cur_batch; sub_r += kFwdVecBatch) {
-                    uint32_t cur_sub = cur_batch - sub_r;
-                    if (cur_sub > kFwdVecBatch) {
-                        cur_sub = kFwdVecBatch;
+                // Outer loop over sample tiles so each V tile is loaded once and reused
+                // across all cur_batch <= 32 rows (16x less V traffic than 2-row reuse),
+                // with a single batched V_S sync per sample tile.
+                for (uint32_t col_byte = 0u; col_byte < bytes_per_snp_; col_byte += kFwdTileBytes) {
+                    uint32_t cur_bytes = bytes_per_snp_ - col_byte;
+                    if (cur_bytes > kFwdTileBytes) {
+                        cur_bytes = kFwdTileBytes;
                     }
-                    AscendC::Duplicate(
-                        acc_f32,
-                        0.0f,
-                        static_cast<int32_t>(cur_sub * cur_k * kFwdTileElems)
-                    );
-                    AscendC::PipeBarrier<PIPE_V>();
-
-                    if (bytes_per_snp_ > 0u) {
-                        EnqueueVTile(0u, k0, cur_k);
+                    const uint32_t col_start = col_byte * 4u;
+                    uint32_t cur_elems = n_ - col_start;
+                    if (cur_elems > kFwdTileElems) {
+                        cur_elems = kFwdTileElems;
                     }
-                    for (uint32_t col_byte = 0u; col_byte < bytes_per_snp_; col_byte += kFwdTileBytes) {
-                        if (col_byte + kFwdTileBytes < bytes_per_snp_) {
-                            EnqueueVTile(col_byte + kFwdTileBytes, k0, cur_k);
-                        }
-                        uint32_t cur_bytes = bytes_per_snp_ - col_byte;
-                        if (cur_bytes > kFwdTileBytes) {
-                            cur_bytes = kFwdTileBytes;
-                        }
-                        const uint32_t col_start = col_byte * 4u;
-                        uint32_t cur_elems = n_ - col_start;
-                        if (cur_elems > kFwdTileElems) {
-                            cur_elems = kFwdTileElems;
-                        }
-                        const int32_t bytes_pad = static_cast<int32_t>((cur_bytes + 31u) & ~31u);
-                        const int32_t elems_pad = static_cast<int32_t>((cur_elems + 63u) & ~63u);
+                    const int32_t bytes_pad = static_cast<int32_t>((cur_bytes + 31u) & ~31u);
+                    const int32_t elems_pad = static_cast<int32_t>((cur_elems + 63u) & ~63u);
 
-                        // Pre-enqueue packed 2-bit tiles for all cur_sub <= kBufferNum rows so
-                        // MTE2 DMA overlaps with vector unpack and multiply-accumulate.
-                        for (uint32_t sr = 0u; sr < cur_sub; ++sr) {
-                            const uint32_t br = sub_r + sr;
-                            const uint32_t abs_r = batch_abs_start + br;
-                            const uint32_t src_r = has_row_idx_ ? ridx_batch.GetValue(br) : abs_r;
-                            const uint64_t packed_off =
-                                static_cast<uint64_t>(src_r) * static_cast<uint64_t>(bytes_per_snp_) +
-                                static_cast<uint64_t>(col_byte);
-                            AscendC::LocalTensor<uint8_t> in_local = in_queue_.AllocTensor<uint8_t>();
-                            AscendC::DataCopyExtParams copy_params{1, cur_bytes, 0, 0, 0};
-                            AscendC::DataCopyPadExtParams<uint8_t> pad_params{false, 0, 0, 0};
-                            AscendC::DataCopyPad(in_local, packed_gm_[packed_off], copy_params, pad_params);
-                            in_queue_.EnQue(in_local);
-                        }
-
-                        AscendC::LocalTensor<float> v_tiles = v_queue_.DeQue<float>();
-                        if (cur_elems < static_cast<uint32_t>(elems_pad)) {
-                            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
-                            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
-                            for (uint32_t c = 0u; c < cur_k; ++c) {
-                                const uint32_t base = c * kFwdTileElems;
-                                for (uint32_t e = cur_elems; e < static_cast<uint32_t>(elems_pad); ++e) {
-                                    v_tiles.SetValue(base + e, 0.0f);
-                                }
-                            }
-                            AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-                            AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-                        }
-
-                        for (uint32_t sr = 0u; sr < cur_sub; ++sr) {
-                            const uint32_t br = sub_r + sr;
-                            const uint32_t lut_byte_base = br * static_cast<uint32_t>(4u * sizeof(float));
-                            AscendC::LocalTensor<uint8_t> in_local = in_queue_.DeQue<uint8_t>();
-
-                            AscendC::Cast(in_f16, in_local, AscendC::RoundMode::CAST_NONE, bytes_pad);
-                            AscendC::Cast(in_i16, in_f16, AscendC::RoundMode::CAST_RINT, bytes_pad);
-                            AscendC::Gather(tmp_i16_a, in_i16, expand_off, 0u, elems_pad);
-                            AscendC::Mul(tmp_i16_b, tmp_i16_a, scale, elems_pad);
-                            AscendC::ShiftRight(tmp_i16_a, tmp_i16_b, static_cast<int16_t>(4), elems_pad);
-                            AscendC::And(tmp_i16_b, tmp_i16_a, mask12, elems_pad);
-                            AscendC::Cast(tmp_f32, tmp_i16_b, AscendC::RoundMode::CAST_NONE, elems_pad);
-                            AscendC::Cast(tmp_i32, tmp_f32, AscendC::RoundMode::CAST_RINT, elems_pad);
-                            AscendC::Gather(z_f32, lut_batch, tmp_i32.ReinterpretCast<uint32_t>(), lut_byte_base, elems_pad);
-                            AscendC::PipeBarrier<PIPE_V>();
-
-                            in_queue_.FreeTensor(in_local);
-
-                            // Accumulate vector products across all sample tiles; defer ReduceSum
-                            // and V_S scalar sync until after the full row is processed.
-                            for (uint32_t c = 0u; c < cur_k; ++c) {
-                                const uint32_t acc_off = (sr * cur_k + c) * kFwdTileElems;
-                                AscendC::Mul(tmp_f32, z_f32, v_tiles[c * kFwdTileElems], elems_pad);
-                                AscendC::PipeBarrier<PIPE_V>();
-                                AscendC::Add(acc_f32[acc_off], acc_f32[acc_off], tmp_f32, elems_pad);
-                                AscendC::PipeBarrier<PIPE_V>();
-                            }
-                        }
-
-                        v_queue_.FreeTensor(v_tiles);
+                    EnqueueVTile(col_byte, k0, cur_k);
+                    if (cur_batch > 0u) {
+                        EnqueueFwdRow(0u, batch_abs_start, col_byte, cur_bytes, ridx_batch);
                     }
-
-                    // Single ReduceSum + V_S sync per (sr, c) after scanning all sample tiles.
-                    for (uint32_t sr = 0u; sr < cur_sub; ++sr) {
+                    AscendC::LocalTensor<float> v_tiles = v_queue_.DeQue<float>();
+                    if (cur_elems < static_cast<uint32_t>(elems_pad)) {
+                        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+                        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
                         for (uint32_t c = 0u; c < cur_k; ++c) {
-                            const uint32_t slot = sr * cur_k + c;
+                            const uint32_t base = c * kFwdTileElems;
+                            for (uint32_t e = cur_elems; e < static_cast<uint32_t>(elems_pad); ++e) {
+                                v_tiles.SetValue(base + e, 0.0f);
+                            }
+                        }
+                        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                    }
+
+                    for (uint32_t br = 0u; br < cur_batch; ++br) {
+                        if (br + 1u < cur_batch) {
+                            EnqueueFwdRow(br + 1u, batch_abs_start, col_byte, cur_bytes, ridx_batch);
+                        }
+                        const uint32_t lut_byte_base = br * static_cast<uint32_t>(4u * sizeof(float));
+                        AscendC::LocalTensor<uint8_t> in_local = in_queue_.DeQue<uint8_t>();
+
+                        AscendC::Cast(in_f16, in_local, AscendC::RoundMode::CAST_NONE, bytes_pad);
+                        AscendC::Cast(in_i16, in_f16, AscendC::RoundMode::CAST_RINT, bytes_pad);
+                        AscendC::Gather(tmp_i16_a, in_i16, expand_off, 0u, elems_pad);
+                        AscendC::Mul(tmp_i16_b, tmp_i16_a, scale, elems_pad);
+                        AscendC::ShiftRight(tmp_i16_a, tmp_i16_b, static_cast<int16_t>(4), elems_pad);
+                        AscendC::And(tmp_i16_b, tmp_i16_a, mask12, elems_pad);
+                        AscendC::Cast(tmp_f32, tmp_i16_b, AscendC::RoundMode::CAST_NONE, elems_pad);
+                        AscendC::Cast(tmp_i32, tmp_f32, AscendC::RoundMode::CAST_RINT, elems_pad);
+                        AscendC::Gather(z_f32, lut_batch, tmp_i32.ReinterpretCast<uint32_t>(), lut_byte_base, elems_pad);
+                        AscendC::PipeBarrier<PIPE_V>();
+
+                        in_queue_.FreeTensor(in_local);
+
+                        for (uint32_t c = 0u; c < cur_k; ++c) {
+                            const uint32_t slot = br * cur_k + c;
+                            AscendC::Mul(tmp_f32, z_f32, v_tiles[c * kFwdTileElems], elems_pad);
+                            AscendC::PipeBarrier<PIPE_V>();
                             AscendC::ReduceSum<float>(
                                 red_f32[slot * 8u],
-                                acc_f32[slot * kFwdTileElems],
+                                tmp_f32,
                                 work_f32,
-                                static_cast<int32_t>(kFwdTileElems)
+                                elems_pad
                             );
                             AscendC::PipeBarrier<PIPE_V>();
                         }
                     }
+
+                    v_queue_.FreeTensor(v_tiles);
                     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
                     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
-                    for (uint32_t sr = 0u; sr < cur_sub; ++sr) {
-                        const uint32_t br = sub_r + sr;
+                    for (uint32_t br = 0u; br < cur_batch; ++br) {
                         for (uint32_t c = 0u; c < cur_k; ++c) {
-                            t_acc[c * kFwdRowBatch + br] = red_f32.GetValue((sr * cur_k + c) * 8u);
+                            t_acc[c * kFwdRowBatch + br] += red_f32.GetValue((br * cur_k + c) * 8u);
                         }
                     }
                 }
@@ -722,7 +701,6 @@ private:
     AscendC::TBuf<AscendC::TPosition::VECCALC> tmp_f32_buf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> tmp_i32_buf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> z_f32_buf_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> acc_f32_buf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> red_f32_buf_;
 
     AscendC::GlobalTensor<uint8_t> packed_gm_;
@@ -1190,8 +1168,8 @@ extern "C" int jx_ascendc_bed2bit_gemm_adj_f32(
 }
 
 extern "C" uint32_t jx_ascendc_ops_abi_version() {
-    // v3: double-buffered MTE2 prefetch in Fwd/Adj + on-device Adj accumulate flag.
-    return 3u;
+    // v4: restore 32-row V tile reuse with 512B tiles & batched V_S sync in Fwd.
+    return 4u;
 }
 #endif // !__CCE_KT_TEST__
 

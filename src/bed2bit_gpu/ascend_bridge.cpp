@@ -797,7 +797,7 @@ void ensure_ascend_ops_loaded(const std::string& detected_soc) {
             auto fn_ver = reinterpret_cast<FnOpsAbiVersion>(
                 dlsym(handle, "jx_ascendc_ops_abi_version")
             );
-            return fn_ver != nullptr && fn_ver() >= 3u;
+            return fn_ver != nullptr && fn_ver() >= 4u;
         };
         AscendOpsCacheSpec cache_spec;
         if (!from_explicit_env && !self_dir.empty() && !has_latest_ops(h_ops)) {
@@ -885,6 +885,26 @@ uint32_t parse_ascend_unpack_blocks_env() {
         return static_cast<uint32_t>(v);
     }
     return 40u;
+}
+
+// Fused AI Vector Core Z^T(Z*V) kernels excel when V fits comfortably in L2
+// cache (small-to-medium N). For very wide sample matrices (N > 65,536, e.g.
+// 500k cohorts), unpacking a slab once into HBM and running Cube aclnnMm for
+// both forward and adjoint avoids repeated Vector unpack & L2 thrashing.
+bool should_use_ascend_fused_ztz(const AscendApi& api, uint32_t n, uint32_t k) {
+    if (!api.has_ztz_fused_kernels || k == 0u || k > 16u) {
+        return false;
+    }
+    if (const char* raw = std::getenv("JX_ASCEND_FUSED_ZTZ")) {
+        if (raw[0] == '0' || raw[0] == 'f' || raw[0] == 'F' || raw[0] == 'n' || raw[0] == 'N') {
+            return false;
+        }
+        if (raw[0] == '1' || raw[0] == 't' || raw[0] == 'T' || raw[0] == 'y' || raw[0] == 'Y') {
+            return true;
+        }
+    }
+    constexpr uint32_t ASCEND_FUSED_ZTZ_MAX_N = 65536u;
+    return n <= ASCEND_FUSED_ZTZ_MAX_N;
 }
 
 void write_err(char* buf, size_t cap, const std::string& msg) {
@@ -2170,21 +2190,20 @@ static int run_ztz_stream_slabs_locked(
         return raw && (raw[0] == '1' || raw[0] == 't' || raw[0] == 'T' || raw[0] == 'y' || raw[0] == 'Y');
     }();
     const auto ztz_wall_t0 = ztz_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool allow_fused_ztz = should_use_ascend_fused_ztz(api, n, k);
     const bool use_resident_fused_ztz = (
         resident_dense_f32 == nullptr &&
         resident_hbm_packed != nullptr &&
         resident_hbm_packed->d_packed != nullptr &&
         resident_hbm_packed->d_luts != nullptr &&
-        api.has_ztz_fused_kernels &&
-        k <= 16u
+        allow_fused_ztz
     );
     const bool use_stream_fused_ztz = (
         resident_dense_f32 == nullptr &&
         resident_hbm_packed == nullptr &&
         packed != nullptr &&
         lut4 != nullptr &&
-        api.has_ztz_fused_kernels &&
-        k <= 16u
+        allow_fused_ztz
     );
     if (use_resident_fused_ztz || use_stream_fused_ztz) {
         const uint32_t blocks = parse_ascend_unpack_blocks_env();
@@ -3624,7 +3643,7 @@ static void ascend_rsvd_peaks_impl(
             ztz_dev = sum_dev();
             if (ztz_rows > 0u) {
                 uint64_t tr2 = 0u;
-                const bool sim_fused_ztz = (!materialize_dense && api.has_ztz_fused_kernels && k <= 16u);
+                const bool sim_fused_ztz = (!materialize_dense && should_use_ascend_fused_ztz(api, n, k));
                 const uint32_t slab2 = std::min(ztz_rows, max_slab_rows);
                 if (!materialize_dense) {
                     if (!sim_fused_ztz) {
@@ -9303,8 +9322,7 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         mat->buf_dense_f32 == nullptr &&
         mat->d_packed != nullptr &&
         mat->d_luts != nullptr &&
-        api.has_ztz_fused_kernels &&
-        k <= 16u
+        should_use_ascend_fused_ztz(api, mat->n, k)
     );
     const bool use_dense = (mat->buf_dense_f32 != nullptr);
     const bool use_hbm_unpack = (

@@ -171,7 +171,7 @@ jobs:
               },
               {
                   "label": "macos-arm64",
-                  "runner": "macos-15",
+                  "runner": "macos-26",
                   "platform": "macos",
                   "python-version": "3.10",
                   "target": "aarch64-apple-darwin",
@@ -323,12 +323,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/janusx-openblas-macos-cache
-          key: openblas-${{ matrix.label }}-0.3.33-pthreads-${{ hashFiles('.ci-helpers/scripts/ci/build_macos_openblas.sh') }}
+          key: openblas-${{ matrix.label }}-${{ matrix.runner }}-macos11-0.3.33-pthreads-${{ hashFiles('.ci-helpers/scripts/ci/build_macos_openblas.sh') }}
 
       - name: Install OpenBLAS (macOS, pthreads)
         if: ${{ matrix.platform == 'macos' }}
         shell: bash
         run: |
+          export MACOSX_DEPLOYMENT_TARGET=11.0
           command -v gfortran >/dev/null 2>&1 || brew install gcc
           command -v pkg-config >/dev/null 2>&1 || brew install pkgconf
           OPENBLAS_CACHE_PREFIX="${RUNNER_TEMP}/janusx-openblas-macos-cache/prefix"
@@ -341,6 +342,7 @@ jobs:
             rm -rf "${RUNNER_TEMP}/janusx-openblas-macos-cache/build"
           fi
           {
+            echo "MACOSX_DEPLOYMENT_TARGET=11.0"
             echo "OPENBLAS_LIB_DIR=${OPENBLAS_CACHE_PREFIX}/lib"
             echo "OPENBLAS_INCLUDE_DIR=${OPENBLAS_CACHE_PREFIX}/include"
             echo "PKG_CONFIG_PATH=${OPENBLAS_CACHE_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
@@ -523,6 +525,7 @@ jobs:
         shell: bash
         run: |
           if [[ "${{ matrix.platform }}" == "macos" ]]; then
+            export MACOSX_DEPLOYMENT_TARGET=11.0
             export JANUSX_STRICT_KMC_BIND=1
             export JANUSX_BUNDLE_OPENBLAS_DYLIB=1
             export JANUSX_STRICT_OPENBLAS_BUNDLE=1
@@ -569,6 +572,17 @@ jobs:
         shell: bash
         run: |
           python .ci-helpers/scripts/ci/check_macos_linkedit.py dist/*.whl
+
+      - name: Check macOS wheel platform tag and Mach-O minos compatibility
+        if: ${{ matrix.platform == 'macos' }}
+        shell: bash
+        run: |
+          python .ci-helpers/scripts/ci/check_macos_wheel_compat.py \
+            --exactly-one \
+            --expected-tag macosx_11_0_arm64 \
+            --required-arch arm64 \
+            --max-minos 11.0 \
+            dist/*.whl
 
       - name: Clear build-only Windows OpenBLAS hints
         if: ${{ matrix.label == 'windows-x86_64' }}

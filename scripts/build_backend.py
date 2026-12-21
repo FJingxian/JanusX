@@ -1962,6 +1962,16 @@ def build_sdist(
     return _MATURIN.build_sdist(sdist_directory, config_settings)
 
 
+def _default_macos_deployment_target() -> str | None:
+    if sys.platform != "darwin":
+        return None
+    if str(os.environ.get("MACOSX_DEPLOYMENT_TARGET", "")).strip():
+        return None
+    if platform.machine().strip().lower() in {"arm64", "aarch64"}:
+        return "11.0"
+    return None
+
+
 def build_editable(
     wheel_directory: str,
     config_settings: dict[str, Any] | None = None,
@@ -1973,9 +1983,13 @@ def build_editable(
     linux_ascend_ops_sources = _collect_linux_ascend_ops_sources()
     prev_cuda_path = os.environ.get("CUDA_PATH")
     auto_cuda_root = _maybe_prepare_cuda_toolchain()
+    prev_macos_target = os.environ.get("MACOSX_DEPLOYMENT_TARGET")
+    auto_macos_target = _default_macos_deployment_target()
     try:
         if auto_cuda_root is not None:
             os.environ["CUDA_PATH"] = str(auto_cuda_root)
+        if auto_macos_target is not None:
+            os.environ["MACOSX_DEPLOYMENT_TARGET"] = auto_macos_target
         if sys.platform.startswith("win") and _env_flag("JANUSX_REQUIRE_OPENBLAS"):
             has_openblas_dll = any("openblas" in p.name.lower() for p in win_dlls)
             if not has_openblas_dll:
@@ -1999,6 +2013,11 @@ def build_editable(
         )
         return wheel_name
     finally:
+        if auto_macos_target is not None:
+            if prev_macos_target is None:
+                os.environ.pop("MACOSX_DEPLOYMENT_TARGET", None)
+            else:
+                os.environ["MACOSX_DEPLOYMENT_TARGET"] = prev_macos_target
         if auto_cuda_root is not None:
             if prev_cuda_path is None:
                 os.environ.pop("CUDA_PATH", None)
@@ -2019,9 +2038,13 @@ def build_wheel(
     linux_ascend_ops_sources = _collect_linux_ascend_ops_sources()
     prev_cuda_path = os.environ.get("CUDA_PATH")
     auto_cuda_root = _maybe_prepare_cuda_toolchain()
+    prev_macos_target = os.environ.get("MACOSX_DEPLOYMENT_TARGET")
+    auto_macos_target = _default_macos_deployment_target()
     try:
         if auto_cuda_root is not None:
             os.environ["CUDA_PATH"] = str(auto_cuda_root)
+        if auto_macos_target is not None:
+            os.environ["MACOSX_DEPLOYMENT_TARGET"] = auto_macos_target
         if sys.platform.startswith("win") and _env_flag("JANUSX_REQUIRE_OPENBLAS"):
             has_openblas_dll = any("openblas" in p.name.lower() for p in win_dlls)
             if not has_openblas_dll:
@@ -2061,6 +2084,11 @@ def build_wheel(
         )
         return wheel_name
     finally:
+        if auto_macos_target is not None:
+            if prev_macos_target is None:
+                os.environ.pop("MACOSX_DEPLOYMENT_TARGET", None)
+            else:
+                os.environ["MACOSX_DEPLOYMENT_TARGET"] = prev_macos_target
         if auto_cuda_root is not None:
             if prev_cuda_path is None:
                 os.environ.pop("CUDA_PATH", None)

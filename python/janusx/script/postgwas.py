@@ -15804,9 +15804,19 @@ def _run_postgwas_merge_manhattan(args, logger: logging.Logger) -> None:
 class _PostGWASWorkerStage:
     def __init__(self, collector: "_PostGWASWorkerCollector", name: str, metric_key: Optional[str] = None) -> None:
         self._collector = collector
-        self._name = str(name)
+        self.name = str(name)
+        self._name = self.name
         self._metric_key = metric_key
+        self._metrics: dict[str, object] = {}
         self._t0 = 0.0
+        self.elapsed_s = 0.0
+
+    def metric(self, **kwargs: object) -> None:
+        for k, v in kwargs.items():
+            self._metrics[str(k)] = v
+
+    def progress(self, done: int, total: Optional[int] = None, *, kind: str = "determinate") -> None:
+        return
 
     def __enter__(self) -> "_PostGWASWorkerStage":
         self._t0 = time.monotonic()
@@ -15814,8 +15824,14 @@ class _PostGWASWorkerStage:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         el = float(max(0.0, time.monotonic() - self._t0))
-        st = "FAILED" if exc_type is not None else "SUCCESS"
-        self._collector._record.stages.append(StageRecord(name=self._name, elapsed_s=el, status=st))
+        self.elapsed_s = el
+        if exc_type is not None:
+            st = "CANCELLED" if issubclass(exc_type, KeyboardInterrupt) else "FAILED"
+        else:
+            st = "SUCCESS"
+        self._collector._record.stages.append(
+            StageRecord(name=self.name, elapsed_s=el, metrics=dict(self._metrics), status=st)
+        )
         if self._metric_key:
             self._collector.metrics[self._metric_key] = el
         return False
@@ -15833,9 +15849,26 @@ class _PostGWASWorkerCollector:
     def stage(self, name: str, *, metric_key: Optional[str] = None) -> _PostGWASWorkerStage:
         return _PostGWASWorkerStage(self, name, metric_key=metric_key)
 
+    def metric(self, **metrics: object) -> None:
+        for k, v in metrics.items():
+            self.metrics[str(k)] = v
+
     def result(self, **metrics: object) -> None:
         for k, v in metrics.items():
             self.metrics[str(k)] = v
+
+    def progress(
+        self,
+        done: int,
+        total: Optional[int] = None,
+        *,
+        stage: Optional[str] = None,
+        kind: str = "determinate",
+    ) -> None:
+        return
+
+    def begin_stage(self, name: str) -> None:
+        return
 
     def artifact(self, path: object, kind: str) -> None:
         if path is None or str(os.fspath(path)).strip() == "":

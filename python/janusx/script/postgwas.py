@@ -605,6 +605,11 @@ def _allow_windows_postgwas_process_pool() -> bool:
     return _env_truthy("JANUSX_POSTGWAS_WINDOWS_PROCESS_POOL", False)
 
 
+def _require_postgwas_parallel() -> bool:
+    """When enabled, forbid silent fallback from parallel PostGWAS execution to serial mode."""
+    return _env_truthy("JX_POSTGWAS_REQUIRE_PARALLEL", False)
+
+
 def _select_postgwas_mp_context():
     """
     Choose a multiprocessing start method for postgwas workers.
@@ -16383,8 +16388,14 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> bool:
         )
     )
     serial_reason = str(getattr(args, "_postgwas_serial_reason", "") or "").strip()
+    require_parallel = _require_postgwas_parallel()
 
     if (len(files) > 1) and (os.name == "nt") and (not _allow_windows_postgwas_process_pool()):
+        if require_parallel:
+            raise RuntimeError(
+                "JX_POSTGWAS_REQUIRE_PARALLEL=1 forbids Windows serial PostGWAS fallback. "
+                "Set JANUSX_POSTGWAS_WINDOWS_PROCESS_POOL=1 to enable Windows process-pool mode."
+            )
         logger.warning(
             "Warning: Windows multi-process postgwas plotting is unstable in this "
             "environment; falling back to serial execution. "
@@ -16402,6 +16413,13 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> bool:
         return True
 
     if logical_workers <= 1:
+        if require_parallel:
+            detail = f" ({serial_reason})" if serial_reason else ""
+            raise RuntimeError(
+                "JX_POSTGWAS_REQUIRE_PARALLEL=1 requires parallel PostGWAS execution "
+                f"(logical_workers={logical_workers}, req_threads={req_threads}, "
+                f"files={len(files)}){detail}."
+            )
         _run_postgwas_tasks_serial(
             files,
             args,
@@ -16530,7 +16548,7 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> bool:
                 if done_count < n_total:
                     report.live_stage_progress(done_count, n_total, stage=stage_label)
     except BrokenProcessPool:
-        if str(os.environ.get("JX_POSTGWAS_REQUIRE_PARALLEL", "0")).strip().lower() in {"1", "true", "yes", "on"}:
+        if require_parallel:
             raise
         _log_postgwas_broken_pool_hint(
             logger,
@@ -16544,7 +16562,7 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> bool:
         )
         _run_remaining_serially_into_report()
     except PermissionError as exc:
-        if str(os.environ.get("JX_POSTGWAS_REQUIRE_PARALLEL", "0")).strip().lower() in {"1", "true", "yes", "on"}:
+        if require_parallel:
             raise
         report.warn(
             "PostGWAS worker pool is unavailable in this environment; "

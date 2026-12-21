@@ -633,3 +633,66 @@ def test_main_rejects_mutually_exclusive_cli_modes(
 
     with pytest.raises(SystemExit):
         ggval.main()
+
+
+def test_postgwas_require_parallel_blocks_windows_serial_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import logging
+    import os as _os
+    from types import SimpleNamespace
+    from janusx.script import postgwas
+
+    monkeypatch.setenv("JX_POSTGWAS_REQUIRE_PARALLEL", "1")
+    monkeypatch.delenv("JANUSX_POSTGWAS_WINDOWS_PROCESS_POOL", raising=False)
+    monkeypatch.setattr(
+        postgwas,
+        "os",
+        SimpleNamespace(name="nt", environ=_os.environ),
+    )
+
+    args = SimpleNamespace(
+        gwasfile=["a.gwas.tsv", "b.gwas.tsv"],
+        thread=2,
+        _postgwas_outer_workers=2,
+        _postgwas_serial_reason="",
+    )
+    logger = logging.getLogger("test_postgwas_require_parallel_win")
+
+    with pytest.raises(RuntimeError, match="JX_POSTGWAS_REQUIRE_PARALLEL=1 forbids Windows serial"):
+        postgwas._run_postgwas_tasks(args, logger)
+
+
+def test_postgwas_require_parallel_blocks_single_worker_serial_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import logging
+    from types import SimpleNamespace
+    from janusx.script import postgwas
+
+    monkeypatch.setenv("JX_POSTGWAS_REQUIRE_PARALLEL", "1")
+    monkeypatch.setattr(postgwas, "_allow_windows_postgwas_process_pool", lambda: True)
+
+    args = SimpleNamespace(
+        gwasfile=["a.gwas.tsv", "b.gwas.tsv"],
+        thread=1,
+        _postgwas_outer_workers=1,
+        _postgwas_serial_reason="single worker test",
+    )
+    logger = logging.getLogger("test_postgwas_require_parallel_workers")
+
+    with pytest.raises(RuntimeError, match="requires parallel PostGWAS execution.*single worker test"):
+        postgwas._run_postgwas_tasks(args, logger)
+
+
+def test_build_wheel_workflow_enables_strict_parallel_postgwas_smoke() -> None:
+    wf_path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "build-wheel.yml"
+    text = wf_path.read_text(encoding="utf-8")
+    marker = "- name: Wheel runtime smoke test"
+    assert marker in text
+    block = text.split(marker, 1)[1].split("\n      - name:", 1)[0]
+    assert 'JX_POSTGWAS_REQUIRE_PARALLEL: "1"' in block
+    assert "JANUSX_POSTGWAS_WINDOWS_PROCESS_POOL:" in block
+    assert "matrix.platform == 'windows'" in block
+    assert "'1'" in block
+

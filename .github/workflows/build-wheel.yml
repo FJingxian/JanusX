@@ -680,6 +680,9 @@ jobs:
       - name: Wheel runtime smoke test
         if: ${{ matrix.run_smoke_test == 'true' }}
         shell: bash
+        env:
+          JX_POSTGWAS_REQUIRE_PARALLEL: "1"
+          JANUSX_POSTGWAS_WINDOWS_PROCESS_POOL: ${{ matrix.platform == 'windows' && '1' || '0' }}
         run: |
           # The build steps export OpenBLAS hints for compilation. Clear them
           # before installing the wheel so the smoke test exercises the

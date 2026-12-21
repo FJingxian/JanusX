@@ -572,7 +572,7 @@ def _run(
     from contextlib import nullcontext
 
     prep_ctx = (
-        reporter.prep_stage("Loading genotype source and phenotype tables")
+        reporter.prep_stage("Loading genotype & phenotype")
         if reporter is not None
         else nullcontext()
     )
@@ -616,7 +616,7 @@ def _run(
         def _execute_trait(task=None) -> None:
             t0 = time.monotonic()
             if task is not None:
-                task.begin_stage(f"Running CT ({args.model})")
+                task.begin_stage(f"CT ({args.model})")
             sample_ids, y, cov = select_complete_samples(
                 source_ids,
                 phenotype.index.astype(str).tolist(),

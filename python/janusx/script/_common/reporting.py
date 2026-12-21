@@ -852,7 +852,8 @@ class ProgressManager:
                 last_activity_ts=now,
             )
             self._ensure_monitor_started()
-        self._emit_line(f"  START  {tid} {tname}")
+        prefix = f"{tid} " if (tid and tid != "[1/1]") else ""
+        self._emit_line(f"  START  {prefix}{tname}")
 
     def start_stage(self, task_id: str, stage_name: str) -> None:
         if self.mode not in ("plain", "off"):
@@ -886,7 +887,8 @@ class ProgressManager:
             emit_stage = (self.mode == "plain")
         if emit_stage:
             label_part = f"{tname} / {sname}" if tname else sname
-            self._emit_line(f"  STAGE  {tid} {label_part}")
+            prefix = f"{tid} " if (tid and tid != "[1/1]") else ""
+            self._emit_line(f"  STAGE  {prefix}{label_part}")
 
     def end_stage(
         self,
@@ -922,7 +924,8 @@ class ProgressManager:
                 status_tok = "DONE" if norm_status == "SUCCESS" else norm_status
                 detail_part = f" ({detail_str})" if detail_str else ""
                 label_part = f"{task.name} / {sname}" if task.name else sname
-                line = f"  STAGE  {tid} {label_part} {status_tok}{detail_part} [{el}]"
+                prefix = f"{tid} " if (tid and tid != "[1/1]") else ""
+                line = f"  STAGE  {prefix}{label_part} {status_tok}{detail_part} [{el}]"
                 task.last_activity_ts = time.monotonic()
         if line is not None:
             self._emit_line(line)
@@ -986,8 +989,9 @@ class ProgressManager:
                 st.last_emit_ts = now
                 st.last_emit_done = cur_done
                 task.last_activity_ts = now
+                prefix = f"{tid} " if (tid and tid != "[1/1]") else ""
                 line = (
-                    f"  PROG   {tid} {task.name}{stage_part}  "
+                    f"  PROG   {prefix}{task.name}{stage_part}  "
                     f"iter={cur_done}/{tot_val} [{format_elapsed(elapsed_s)}]"
                 )
             else:
@@ -1014,8 +1018,9 @@ class ProgressManager:
                         eta_s = float(tot_val - cur_clamped) / rate
                         eta_part = f", ETA {format_elapsed(eta_s)}"
                 label_part = f"{task.name}{stage_part}" if task.name else (sname or "")
+                prefix = f"{tid} " if (tid and tid != "[1/1]") else ""
                 line = (
-                    f"  PROG   {tid} {label_part}  "
+                    f"  PROG   {prefix}{label_part}  "
                     f"{pct:.1f}%{count_part} [{format_elapsed(elapsed_s)}{eta_part}]"
                 )
         if line is not None:
@@ -1058,8 +1063,9 @@ class ProgressManager:
                 thread_to_join = self._monitor_thread
                 self._monitor_thread = None
         err_part = f" error={error}" if error else ""
+        prefix = f"{tid} " if (tid and tid != "[1/1]") else ""
         self._emit_line(
-            f"  {tag:<6s} {tid} {tname} [{format_elapsed(max(0.0, float(elapsed_s)))}]{err_part}"
+            f"  {tag:<6s} {prefix}{tname} [{format_elapsed(max(0.0, float(elapsed_s)))}]{err_part}"
         )
         if thread_to_join is not None and thread_to_join.is_alive() and thread_to_join is not threading.current_thread():
             thread_to_join.join(timeout=max(0.2, self._poll_interval_s * 2.0))
@@ -1139,15 +1145,14 @@ class _InlineSpinner:
         new_done = max(0, int(done))
         new_total = max(0, int(total or 0))
         with self._lock:
-            stage_changed = False
             if text is not None:
-                new_text = str(text)
-                if new_text != self._text:
-                    self._text = new_text
-                    stage_changed = True
-            if (self._prog_total == 0 and new_total > 0) or (new_done < self._prog_done):
-                stage_changed = True
-            if stage_changed:
+                self._text = str(text)
+            progress_reset = (
+                (self._prog_total == 0 and new_total > 0)
+                or (self._prog_total > 0 and new_total != self._prog_total)
+                or (new_done < self._prog_done)
+            )
+            if progress_reset:
                 self._stage_start_ts = time.monotonic()
             self._prog_done = new_done
             self._prog_total = new_total
@@ -1415,8 +1420,9 @@ class _PrepStageHost:
 
     def _on_stage_start(self, stage_name: str) -> None:
         self._run._ensure_prep_header()
+        clean_name = self._run._clean_stage_name(stage_name)
         if self._run.interactive and self._run._spinner._enabled:
-            self._run._spinner.start(stage_name)
+            self._run._spinner.start(clean_name)
             if self._total is not None:
                 self._run._spinner.set_progress(0, int(self._total), kind=self._kind)
         elif not self._run.interactive:
@@ -1553,8 +1559,13 @@ class TaskReporter:
         self._run._emit_subrow(self, row)
 
     def _tag(self) -> str:
-        width = max(2, len(str(max(1, self.total))))
-        return f"[{self.index:0{width}d}/{self.total:0{width}d}]"
+        return f"[{int(self.index)}/{max(1, int(self.total))}]"
+
+    def _display_tag(self) -> str:
+        tot = max(1, int(self.total))
+        if tot <= 1:
+            return ""
+        return f"[{int(self.index)}/{tot}]"
 
     def _on_stage_start(self, stage_name: str) -> None:
         if self._closed:
@@ -2219,11 +2230,10 @@ class RunReporter:
         else:
             ctx = trait_str or self._live_task_context
         parts: list[str] = []
-        if self.total_tasks > 0:
+        if self.total_tasks > 1:
             next_idx = min(len(self.tasks) + 1, self.total_tasks)
             tot = max(self.total_tasks, next_idx)
-            width = max(2, len(str(max(1, tot))))
-            parts.append(f"[{next_idx:0{width}d}/{tot:0{width}d}]")
+            parts.append(f"[{next_idx}/{tot}]")
         body_parts: list[str] = []
         if ctx and (not stage_clean or not stage_clean.startswith(ctx)):
             body_parts.append(ctx)
@@ -2247,8 +2257,7 @@ class RunReporter:
         if self.total_tasks > 0:
             next_idx = min(len(self.tasks) + 1, self.total_tasks)
             tot = max(self.total_tasks, next_idx)
-            width = max(2, len(str(max(1, tot))))
-            return f"[{next_idx:0{width}d}/{tot:0{width}d}]"
+            return f"[{next_idx}/{tot}]"
         ctx = str(trait or "").strip() or self._live_task_context
         return f"[{ctx}]" if ctx else "[task]"
 
@@ -2501,17 +2510,18 @@ class RunReporter:
     def _on_task_start(self, task: TaskReporter) -> None:
         self._ensure_table_header()
         tag = task._tag()
+        disp_tag = task._display_tag()
         with self._tasks_lock:
             if not self._log_exec_header_written:
                 self._log_exec_header_written = True
                 self._write_log("\n[ Task Execution ]")
-            width = max(2, len(str(max(1, self.total_tasks, task.total))))
             tot_disp = max(1, self.total_tasks, task.total)
+            log_prefix = f"[{task.index}/{tot_disp}] " if tot_disp > 1 else ""
             self._write_log(
                 "\n".join(
                     [
                         "-" * 80,
-                        f"[{task.index:0{width}d}/{tot_disp:0{width}d}] {task.name}",
+                        f"{log_prefix}{task.name}",
                         "-" * 80,
                     ]
                 )
@@ -2522,15 +2532,20 @@ class RunReporter:
             self._pending_diagnostic_sections.clear()
             self._attach_console_guard()
         if self.interactive:
-            self._spinner.start(f"{tag} {task.name}")
+            start_label = f"{disp_tag} {task.name}" if disp_tag else task.name
+            self._spinner.start(start_label)
         else:
             self._progress_mgr.start_task(tag, task.name)
 
     def _on_stage_start(self, task: TaskReporter, stage_name: str) -> None:
+        clean_stage = self._clean_stage_name(stage_name)
         if self.interactive:
-            self._update_spinner(f"{task._tag()} {task.name} / {stage_name}")
+            disp_tag = task._display_tag()
+            show_stage = bool(clean_stage and not _is_redundant_stage_name(task.name, clean_stage))
+            body = f"{task.name} / {clean_stage}" if show_stage else task.name
+            self._update_spinner(f"{disp_tag} {body}" if disp_tag else body)
         else:
-            self._progress_mgr.start_stage(task._tag(), stage_name)
+            self._progress_mgr.start_stage(task._tag(), clean_stage)
 
     def _on_stage_end(self, task: TaskReporter, rec: StageRecord) -> None:
         if not self.interactive:
@@ -2551,11 +2566,11 @@ class RunReporter:
         kind: str = "determinate",
     ) -> None:
         if self.interactive:
-            label = (
-                f"{task._tag()} {task.name} / {stage}"
-                if stage
-                else f"{task._tag()} {task.name}"
-            )
+            disp_tag = task._display_tag()
+            clean_stage = self._clean_stage_name(stage) if stage else ""
+            show_stage = bool(clean_stage and not _is_redundant_stage_name(task.name, clean_stage))
+            body = f"{task.name} / {clean_stage}" if show_stage else task.name
+            label = f"{disp_tag} {body}" if disp_tag else body
             self._spinner.set_progress(max(0, int(done)), max(0, int(total or 0)), text=label, kind=kind)
         else:
             self._progress_mgr.update_progress(
@@ -2661,9 +2676,8 @@ class RunReporter:
             rec.task_result = result
 
             self.tasks.append(rec)
-            width = max(2, len(str(max(1, self.total_tasks, rec.index))))
             tot_disp = max(1, self.total_tasks, rec.index)
-            eff_tag = task_id or f"[{rec.index:0{width}d}/{tot_disp:0{width}d}]"
+            eff_tag = task_id or f"[{rec.index}/{tot_disp}]"
             if self._current_task_id == eff_tag:
                 self._current_task_id = None
                 self._current_task_name = ""
@@ -2780,13 +2794,14 @@ class RunReporter:
             if not self._log_exec_header_written:
                 self._log_exec_header_written = True
                 self._write_log("\n[ Task Execution ]")
-            width = max(2, len(str(max(1, tot))))
-            tag = f"[{next_idx:0{width}d}/{max(1, tot):0{width}d}]"
+            tot_disp = max(1, tot)
+            tag = f"[{next_idx}/{tot_disp}]"
+            log_prefix = f"{tag} " if tot_disp > 1 else ""
             self._write_log(
                 "\n".join(
                     [
                         "-" * 80,
-                        f"{tag} {name}",
+                        f"{log_prefix}{name}",
                         "-" * 80,
                     ]
                 )
@@ -2823,8 +2838,7 @@ class RunReporter:
             tot = max(self.total_tasks, next_idx) if total is None else int(total)
             if tot > self.total_tasks:
                 self.total_tasks = tot
-            width = max(2, len(str(max(1, tot))))
-            tag = f"[{next_idx:0{width}d}/{max(1, tot):0{width}d}]"
+            tag = f"[{next_idx}/{max(1, tot)}]"
             had_pending = self._pending_task_log_header
             if had_pending:
                 self._pending_task_log_header = False

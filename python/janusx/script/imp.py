@@ -1098,25 +1098,132 @@ class _ImpPrepProgressBridge:
             self._stage.progress(done_val, self._total)
 
 
+def _resolve_task_progress_plan(
+    mode: str,
+    inspection: _WindowInspection | None,
+    reference_inspection: _WindowInspection | None,
+) -> tuple[int | None, str, int | None]:
+    """Choose (total, unit, total_windows) for the live IMP task progress bar."""
+    total_windows = (
+        int(inspection.windows)
+        if (inspection is not None and int(inspection.windows) > 0)
+        else None
+    )
+    target_markers = (
+        int(inspection.markers)
+        if (inspection is not None and int(inspection.markers) > 0)
+        else 0
+    )
+    ref_markers = (
+        int(reference_inspection.markers)
+        if (reference_inspection is not None and int(reference_inspection.markers) > 0)
+        else 0
+    )
+    if mode == "reference-imputation":
+        if ref_markers > 0:
+            return max(target_markers, ref_markers), "variants", total_windows
+        if total_windows is not None:
+            return total_windows * 4, "windows", total_windows
+        if target_markers > 0:
+            return target_markers, "variants", total_windows
+        return None, "none", None
+    if target_markers > 0:
+        return target_markers, "variants", total_windows
+    if total_windows is not None:
+        return total_windows * 4, "windows", total_windows
+    return None, "none", None
+
+
 class _ImpProgressReporter:
     """Bridge Rust IMP progress callbacks into RunReporter/TaskReporter."""
+
+    _WINDOW_SUBSTEPS = {
+        "read": 0,
+        "reference": 1,
+        "direct": 1,
+        "phase": 1,
+        "impute": 2,
+        "write": 3,
+        "window_done": 4,
+    }
+    _STAGE_TOKENS = {
+        "read": "read",
+        "reference": "ref",
+        "direct": "direct",
+        "phase": "phase",
+        "impute": "impute",
+        "write": "write",
+    }
 
     def __init__(
         self,
         task: TaskReporter,
         *,
         total: int | None = None,
+        unit: str = "variants",
+        total_windows: int | None = None,
         task_label: str = "IMP",
         imputation_mode: bool = False,
+        reporter: RunReporter | None = None,
         sample_rss=None,
     ) -> None:
         self._task = task
         self._total = None if total is None or total <= 0 else int(total)
+        self._unit = str(unit or "variants")
+        self._total_windows = (
+            None if total_windows is None or total_windows <= 0 else int(total_windows)
+        )
         self._task_label = str(task_label).strip() or "IMP"
         self._imputation_mode = bool(imputation_mode)
+        self._reporter = reporter
         self._sample_rss = sample_rss
-        self._observed_phasing = False
+        self._interactive = bool(getattr(getattr(task, "_run", None), "interactive", False))
         self._last_stage: str | None = None
+        self._last_done = 0
+        self._last_logged_window: int | None = None
+        if self._total is not None:
+            self._task.progress(
+                0,
+                self._total,
+                stage=("preparing" if self._interactive else None),
+            )
+
+    def _format_stage_label(self, stage: str, chrom: str, window_index: int) -> str:
+        if stage == "prepare":
+            return "preparing"
+        if stage in {"cache", "cache_done"}:
+            return "caching"
+        if stage == "complete":
+            return "done"
+        chrom_disp = (
+            f"chr{chrom}"
+            if chrom and not chrom.lower().startswith("chr")
+            else chrom
+        )
+        if self._total_windows == 1:
+            tok = self._STAGE_TOKENS.get(stage)
+            if chrom_disp and tok:
+                return f"{chrom_disp} {tok}"
+            return chrom_disp or (tok or "")
+        return chrom_disp or (self._STAGE_TOKENS.get(stage) or "")
+
+    def _compute_done(self, stage: str, window_index: int, variants_written: int) -> int:
+        assert self._total is not None
+        if stage == "complete":
+            return self._total
+        if stage in {"prepare", "cache", "cache_done"}:
+            return self._last_done
+        cap = max(0, self._total - 1)
+        if self._unit == "windows":
+            offset = self._WINDOW_SUBSTEPS.get(stage, 0)
+            raw_done = window_index * 4 + offset
+            return min(cap, max(0, raw_done))
+        raw_done = variants_written
+        if raw_done <= 0 and self._total_windows is not None and self._total_windows > 0:
+            completed_wins = window_index + (1 if stage == "window_done" else 0)
+            if completed_wins > 0:
+                raw_done = int(self._total * min(completed_wins, self._total_windows) // self._total_windows)
+        return min(cap, max(0, raw_done))
 
     def __call__(
         self,
@@ -1129,46 +1236,39 @@ class _ImpProgressReporter:
     ) -> None:
         stage = str(stage)
         chrom = str(chrom)
+        window_index = int(max(0, window_index))
+        markers = int(max(0, markers))
         variants_written = int(max(0, variants_written))
-        if stage in {"cache", "cache_done"}:
-            stage_label = "Caching"
-        elif stage == "complete":
-            stage_label = "Finished"
-        elif stage == "phase":
-            self._observed_phasing = True
-            stage_label = (
-                "Phasing&Imputing"
-                if self._imputation_mode
-                else self._task_label
-            )
-        elif self._imputation_mode and stage in {
-            "direct",
-            "impute",
-            "write",
-            "window_done",
-        }:
-            stage_label = (
-                "Phasing&Imputing"
-                if self._observed_phasing
-                else "Imputing"
-            )
-        else:
-            stage_label = self._task_label
-
-        desc = f"{stage_label} {chrom}".strip() if chrom else stage_label
         if self._sample_rss is not None:
             self._sample_rss()
-        if desc != self._last_stage and stage != "complete":
+
+        desc = self._format_stage_label(stage, chrom, window_index)
+        if self._total is not None:
+            done_val = max(self._last_done, self._compute_done(stage, window_index, variants_written))
+            self._last_done = done_val
+            self._task.progress(
+                done_val,
+                self._total,
+                stage=(desc if self._interactive else None),
+            )
+        elif desc != self._last_stage and stage != "complete":
             self._last_stage = desc
             self._task.begin_stage(desc)
-        if self._total is not None:
-            cache_stage = stage in {"prepare", "cache", "cache_done"}
-            done_val = (
-                self._total
-                if stage == "complete"
-                else (0 if cache_stage else min(self._total, variants_written))
-            )
-            self._task.progress(done_val, self._total, stage=desc)
+
+        if self._reporter is not None:
+            if stage == "window_done" and window_index != self._last_logged_window:
+                self._last_logged_window = window_index
+                win_no = window_index + 1
+                win_str = (
+                    f"{win_no}/{self._total_windows}"
+                    if self._total_windows is not None
+                    else str(win_no)
+                )
+                chrom_part = f" ({chrom})" if chrom else ""
+                self._reporter.log_info(
+                    f"Window {win_str}{chrom_part}: {markers:,} target markers, "
+                    f"{variants_written:,} variants written"
+                )
 
 
 def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
@@ -1693,7 +1793,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 prep_notes.append(msg)
 
-        with reporter.prep_stage(f"Inspecting target {progress_target_label}"):
+        prep_target_name = os.path.basename(str(target).rstrip("/\\")) or progress_target_label
+        with reporter.prep_stage(f"Loading {prep_target_name}"):
             try:
                 inspection = _inspect_target_dimensions(
                     target_kind,
@@ -1861,19 +1962,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         reporter.set_column_hints(column_hints)
         reporter.begin_tasks()
 
-        # Reference imputation outputs target + imputed reference variants while
-        # Rust callbacks report cumulative output variants_written; avoid an
-        # inaccurate target-marker denominator by using an indeterminate spinner.
-        task_progress_total = (
-            None if mode == "reference-imputation" else cache_progress_total
+        task_progress_total, task_progress_unit, task_total_windows = (
+            _resolve_task_progress_plan(mode, inspection, reference_inspection)
         )
         with reporter.task(mode_label) as task:
             t0 = time.monotonic()
             progress_cb = _ImpProgressReporter(
                 task,
                 total=task_progress_total,
+                unit=task_progress_unit,
+                total_windows=task_total_windows,
                 task_label=progress_label,
                 imputation_mode=(not bool(args.only_phase)),
+                reporter=reporter,
                 sample_rss=_sample_rss_bytes,
             )
             try:

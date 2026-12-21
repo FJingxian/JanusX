@@ -708,7 +708,7 @@ def _prepare_site_keep(
         buffers=1,
     )
     if task is not None:
-        task.begin_stage("Computing trait-subset row statistics")
+        task.begin_stage("Row stats")
     site_keep_raw, _n_samples, n_total_sites = prepare_bed_logic_keep_mask_pure_line(
         str(genofile),
         sample_indices=sample_indices,
@@ -1736,28 +1736,28 @@ class _GarfieldTaskProgressBridge:
 
     _HIDDEN_STAGES = {"null_prep", "structure_prep", "garfield_null_summary"}
     _STAGE_LABELS = {
-        "garfield_marker_qc": "Reading genotype metadata / applying QC",
-        "garfield_auto_grm": "Building additive GRM",
-        "garfield_residual_fit": "Fitting observed-y LMM null",
-        "garfield_projection": "Building exact GRM projection",
-        "garfield_logic_bits": "Preparing scan genotype bitsets",
+        "garfield_marker_qc": "Marker QC",
+        "garfield_auto_grm": "Building GRM",
+        "garfield_residual_fit": "LMM null fit",
+        "garfield_projection": "GRM projection",
+        "garfield_logic_bits": "Packing genotypes",
         "garfield_window_fused_scan": "Wscan",
         "garfield_gene_fused_scan": "Gscan",
-        "max6_setup_margins": "Preparing Max6 marker margins",
-        "max6_setup_ld_tags": "Preparing Max6 LD-tag universe",
-        "max6_pair_count": "Counting Bonferroni pair universe",
-        "max6_grmmax6_scan_pairs": "Screening Max6 pair chunks",
-        "max6_screen_calibration": "Max6 screen null calibration",
-        "max6_screen_validation": "Independent Max6 screen validation",
-        "max6_screen_sample_selection": "Selecting sampled Max6 null universe",
-        "max6_screen_sample_scoring": "Scoring sampled Max6 null maxima",
-        "max6_exceedance_pair_census": "Census unique pairs by support stratum",
-        "max6_exceedance_pair_preflight": "Preflighting exceedance sample memory",
-        "max6_exceedance_pair_sample_selection": "Selecting deterministic nested pair samples",
-        "max6_screen_exceedance_full_scan": "Exact full-universe exceedance audit",
-        "null_prep": "Preparing Null Penalty",
-        "null_penalty": "Estimating Null Penalty",
-        "max6_grmmax6_permutation": "Calibrating Max6 Null Threshold",
+        "max6_setup_margins": "Max6 margins",
+        "max6_setup_ld_tags": "Max6 LD tags",
+        "max6_pair_count": "Counting pairs",
+        "max6_grmmax6_scan_pairs": "Screening pairs",
+        "max6_screen_calibration": "Null calibration",
+        "max6_screen_validation": "Null validation",
+        "max6_screen_sample_selection": "Null sampling",
+        "max6_screen_sample_scoring": "Null scoring",
+        "max6_exceedance_pair_census": "Pair census",
+        "max6_exceedance_pair_preflight": "Audit preflight",
+        "max6_exceedance_pair_sample_selection": "Audit sampling",
+        "max6_screen_exceedance_full_scan": "Exceedance audit",
+        "null_prep": "Null prep",
+        "null_penalty": "Null penalty",
+        "max6_grmmax6_permutation": "Null calibration",
     }
 
     def __init__(
@@ -1786,13 +1786,14 @@ class _GarfieldTaskProgressBridge:
         if self._sample_rss is not None:
             self._sample_rss()
         label = self._STAGE_LABELS.get(stage_key, self._scan_desc)
-        if label != self._last_stage:
-            self._last_stage = label
-            self._task.begin_stage(label)
         total_i = int(total)
         done_i = max(0, int(done))
         if total_i > 0:
+            self._last_stage = label
             self._task.progress(min(done_i, total_i), total_i, stage=label)
+        elif label != self._last_stage:
+            self._last_stage = label
+            self._task.begin_stage(label)
 
 
 def _estimate_garfield_preload_bytes(
@@ -4129,7 +4130,7 @@ def _main_impl(preload_token_box: list[Optional[int]]) -> None:
                             use_spinner=False,
                             bonferroni_n_tests=bonferroni_n_tests,
                         )
-                    task.begin_stage(f"Running pseudo FvLMM follow-up for '{trait_name}'")
+                    task.begin_stage("Pseudo FvLMM follow-up")
                     followup_sampler = (
                         _GarfieldRssSampler() if _garfield_rss_debug_enabled() else None
                     )

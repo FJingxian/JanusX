@@ -1144,14 +1144,14 @@ class _IbdProgressReporter:
         "load": "Loading",
         "encode": "Encoding",
         "phase": "Phasing",
-        "ibd": "IBD scan",
-        "ancestry": "Ancestry",
-        "oop_discover": "OOP discovery",
-        "oop_pass2": "OOP Pass-2",
-        "chrom_done": "Finished chrom",
-        "kinship": "Kinship CSR",
+        "ibd": "Scanning",
+        "ancestry": "Painting",
+        "oop_discover": "OOP",
+        "oop_pass2": "OOP",
+        "chrom_done": "Scanning",
+        "kinship": "Kinship",
         "write": "Writing",
-        "complete": "Finished",
+        "complete": "",
     }
 
     def __init__(
@@ -1159,12 +1159,43 @@ class _IbdProgressReporter:
         task: TaskReporter,
         *,
         total: int | None = None,
+        total_chroms: int | None = None,
         sample_rss=None,
     ) -> None:
         self._task = task
         self._total = None if total is None or total <= 0 else int(total)
+        self._total_chroms = (
+            None if total_chroms is None or total_chroms <= 0 else int(total_chroms)
+        )
         self._sample_rss = sample_rss
         self._last_stage: str | None = None
+        self._done: int = 0
+        if self._total is not None:
+            self._task.progress(0, self._total)
+
+    def _format_stage(self, stage: str, chrom: str, chrom_index: int) -> str | None:
+        if stage == "complete":
+            return None
+        if stage == "kinship":
+            return "Kinship"
+        if stage == "write":
+            return "Writing"
+        chrom_clean = chrom.strip()
+        if chrom_clean:
+            chr_label = (
+                chrom_clean
+                if chrom_clean.lower().startswith("chr")
+                else f"chr{chrom_clean}"
+            )
+            if stage == "phase":
+                return f"{chr_label} phase"
+            if stage in ("oop_discover", "oop_pass2"):
+                return f"{chr_label} OOP"
+            if chrom_index > 0 and self._total_chroms:
+                return f"{chr_label} {chrom_index}/{self._total_chroms}"
+            return chr_label
+        label = self._STAGE_LABELS.get(stage, stage)
+        return label or None
 
     def __call__(
         self,
@@ -1178,21 +1209,24 @@ class _IbdProgressReporter:
     ) -> None:
         stage = str(stage)
         chrom = str(chrom)
+        chrom_index = int(max(0, chrom_index))
         raw_markers_done = int(max(0, raw_markers_done))
-        stage_label = self._STAGE_LABELS.get(stage, stage)
-        desc = f"{stage_label} {chrom}".strip() if chrom else stage_label
         if self._sample_rss is not None:
             self._sample_rss()
-        if desc != self._last_stage and stage != "complete":
+        desc = self._format_stage(stage, chrom, chrom_index)
+        interactive = bool(getattr(getattr(self._task, "_run", None), "interactive", True))
+        if self._total is not None:
+            if stage == "complete":
+                done_val = self._total
+            else:
+                cap = max(0, self._total - 1) if self._total > 1 else self._total
+                done_val = min(cap, max(self._done, raw_markers_done))
+            self._done = done_val
+            self._last_stage = desc
+            self._task.progress(done_val, self._total, stage=(desc if interactive else None))
+        elif desc and desc != self._last_stage and stage != "complete":
             self._last_stage = desc
             self._task.begin_stage(desc)
-        if self._total is not None:
-            done_val = (
-                self._total
-                if stage == "complete"
-                else min(self._total, raw_markers_done)
-            )
-            self._task.progress(done_val, self._total, stage=desc)
 
 
 def _build_advanced_parameter_rows(
@@ -1534,7 +1568,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         inspected_chroms: int | None = None
         max_chrom_markers: int | None = None
         estimated_peak_rss_bytes: int = 0
-        with reporter.prep_stage(f"Inspecting target {progress_target_label}"):
+        with reporter.prep_stage(f"Loading {os.path.basename(str(target).rstrip('/\\'))}"):
             (
                 inspected_samples,
                 progress_total,
@@ -1589,6 +1623,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             progress_cb = _IbdProgressReporter(
                 task,
                 total=progress_total,
+                total_chroms=inspected_chroms,
                 sample_rss=_sample_rss_bytes,
             )
             summary = json.loads(jxrs.haploid_ibd_run(json.dumps(options), progress_cb))

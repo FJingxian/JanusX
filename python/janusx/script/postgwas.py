@@ -15843,11 +15843,29 @@ class _PostGWASWorkerCollector:
     def __init__(self) -> None:
         self.metrics: dict[str, object] = {}
         self.artifacts: list[tuple[str, str]] = []
+        self.diagnostics: list[tuple[str, object]] = []
         self.diagnostic_sections: list[tuple[str, list[tuple[str, object]]]] = []
+        self.subrows: list[dict[str, object]] = []
         self._record = type("_Rec", (), {"stages": []})()
 
     def stage(self, name: str, *, metric_key: Optional[str] = None) -> _PostGWASWorkerStage:
         return _PostGWASWorkerStage(self, name, metric_key=metric_key)
+
+    def record_stage(
+        self,
+        name: str,
+        elapsed_s: float,
+        *,
+        status: str = "SUCCESS",
+        metrics: Optional[dict[str, object]] = None,
+        metric_key: Optional[str] = None,
+    ) -> None:
+        el = float(max(0.0, float(elapsed_s)))
+        self._record.stages.append(
+            StageRecord(name=str(name), elapsed_s=el, metrics=dict(metrics or {}), status=str(status))
+        )
+        if metric_key:
+            self.metrics[str(metric_key)] = el
 
     def metric(self, **metrics: object) -> None:
         for k, v in metrics.items():
@@ -15856,6 +15874,9 @@ class _PostGWASWorkerCollector:
     def result(self, **metrics: object) -> None:
         for k, v in metrics.items():
             self.metrics[str(k)] = v
+
+    def emit_subrow(self, **metrics: object) -> None:
+        self.subrows.append({str(k): v for k, v in metrics.items()})
 
     def progress(
         self,
@@ -15874,6 +15895,11 @@ class _PostGWASWorkerCollector:
         if path is None or str(os.fspath(path)).strip() == "":
             return
         self.artifacts.append((str(kind), str(os.fspath(path))))
+
+    def diagnostic(self, key: str, value: object) -> None:
+        if value is None or str(value).strip() == "":
+            return
+        self.diagnostics.append((str(key).strip(), value))
 
     def diagnostic_section(self, title: str, fields) -> None:
         clean = [(str(k).strip(), v) for k, v in (fields or []) if v is not None and str(v).strip() != ""]
@@ -15917,7 +15943,18 @@ def _run_one_postgwas_task(file: str, args, logger: logging.Logger) -> dict[str,
         "elapsed_s": elapsed_s,
         "metrics": dict(collector.metrics),
         "artifacts": list(collector.artifacts),
+        "stages": [
+            {
+                "name": str(st.name),
+                "elapsed_s": float(st.elapsed_s),
+                "metrics": dict(st.metrics or {}),
+                "status": str(st.status),
+            }
+            for st in (collector._record.stages or [])
+        ],
+        "diagnostics": list(collector.diagnostics),
         "diagnostic_sections": list(collector.diagnostic_sections),
+        "subrows": list(collector.subrows),
     }
 
 
@@ -16461,6 +16498,16 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> bool:
                 metrics = dict(payload.get("metrics") or {}) if isinstance(payload, dict) else {}
                 metrics.setdefault("dataset", tname)
                 t_elapsed = float(payload.get("elapsed_s", 0.0) or 0.0) if isinstance(payload, dict) else 0.0
+                stage_recs = [
+                    StageRecord(
+                        name=str(st.get("name", "")),
+                        elapsed_s=float(st.get("elapsed_s", 0.0) or 0.0),
+                        metrics=dict(st.get("metrics") or {}),
+                        status=str(st.get("status", "SUCCESS")),
+                    )
+                    for st in (payload.get("stages") or [])
+                    if isinstance(st, dict)
+                ] if isinstance(payload, dict) else []
                 diag_secs = [
                     DiagnosticSection(title=str(t), fields=tuple(fs))
                     for t, fs in (payload.get("diagnostic_sections") or [])
@@ -16472,14 +16519,19 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> bool:
                     index=idx,
                     total=n_total,
                     metrics=metrics,
+                    stages=stage_recs or None,
                     artifacts=(payload.get("artifacts") or None) if isinstance(payload, dict) else None,
+                    diagnostics=(payload.get("diagnostics") or None) if isinstance(payload, dict) else None,
                     diagnostic_sections=diag_secs or None,
+                    subrows=(payload.get("subrows") or None) if isinstance(payload, dict) else None,
                 )
                 completed_files.add(file_path)
                 done_count += 1
                 if done_count < n_total:
                     report.live_stage_progress(done_count, n_total, stage=stage_label)
     except BrokenProcessPool:
+        if str(os.environ.get("JX_POSTGWAS_REQUIRE_PARALLEL", "0")).strip().lower() in {"1", "true", "yes", "on"}:
+            raise
         _log_postgwas_broken_pool_hint(
             logger,
             n_workers=logical_workers,
@@ -16492,6 +16544,8 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> bool:
         )
         _run_remaining_serially_into_report()
     except PermissionError as exc:
+        if str(os.environ.get("JX_POSTGWAS_REQUIRE_PARALLEL", "0")).strip().lower() in {"1", "true", "yes", "on"}:
+            raise
         report.warn(
             "PostGWAS worker pool is unavailable in this environment; "
             f"retrying serially ({exc})."

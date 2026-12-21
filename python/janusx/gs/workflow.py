@@ -22034,7 +22034,7 @@ def _precompute_rrblup_multi_trait_batch(
     # Keep the live label short enough for the spinner and elapsed clock.
     wave_label = f"Wave {wave_index}/{wave_total}" if wave_total > 1 else f"Wave {wave_index}"
     live_label = f"BLUP {wave_index}/{wave_total}" if wave_total > 1 else "BLUP"
-    he_stage_label = f"{live_label} / Variance estimation ({len(eligible_traits)} traits)"
+    he_stage_label = f"{live_label} / Variance"
     he_status_ctx: CliStatus | None = None
     if len(he_groups) > 0:
         if reporter is not None:
@@ -22044,7 +22044,7 @@ def _precompute_rrblup_multi_trait_batch(
                 reporter._write_console(f"  STAGE  [wave] {he_stage_label}")
         else:
             he_status_ctx = CliStatus(
-                f"{live_label} / Variance estimation...",
+                f"{live_label} / Variance...",
                 enabled=bool(stdout_is_tty()),
                 show_elapsed=True,
                 force_animate=True,
@@ -22373,8 +22373,7 @@ def _precompute_rrblup_multi_trait_batch(
         try:
             t_pcg_group = time.monotonic()
             tty_pcg_live = bool(stdout_is_tty())
-            n_tasks_live = int(len(task_meta))
-            pcg_stage_base = f"{live_label} / Joint PCG ({n_tasks_live} systems)"
+            pcg_stage_base = f"{live_label} / PCG"
             pcg_status_ctx: CliStatus | None = None
             if reporter is not None:
                 if getattr(reporter, "interactive", False):
@@ -22383,7 +22382,7 @@ def _precompute_rrblup_multi_trait_batch(
                     reporter._write_console(f"  STAGE  [wave] {pcg_stage_base}")
             else:
                 pcg_status_ctx = CliStatus(
-                    f"{live_label} / PCG ({n_tasks_live}t)...",
+                    f"{pcg_stage_base}...",
                     enabled=tty_pcg_live,
                     show_elapsed=True,
                     force_animate=True,
@@ -22412,7 +22411,7 @@ def _precompute_rrblup_multi_trait_batch(
                             res_f = float(rel_res_now)
                             if _rep_interactive:
                                 st_txt = (
-                                    f"{pcg_stage_base} / res {res_f:.1e}"
+                                    f"{pcg_stage_base} (res {res_f:.1e})"
                                     if np.isfinite(res_f)
                                     else pcg_stage_base
                                 )
@@ -22425,11 +22424,11 @@ def _precompute_rrblup_multi_trait_batch(
                             elif pcg_status_ctx is not None:
                                 if np.isfinite(res_f):
                                     pcg_status_ctx.set_desc(
-                                        f"{live_label} / PCG ({n_tasks_live}t) / it {it_now} / {res_f:.1e}"
+                                        f"{pcg_stage_base} / it {it_now} / {res_f:.1e}"
                                     )
                                 else:
                                     pcg_status_ctx.set_desc(
-                                        f"{live_label} / PCG ({n_tasks_live}t) / it {it_now}"
+                                        f"{pcg_stage_base} / it {it_now}"
                                     )
                         except Exception:
                             return

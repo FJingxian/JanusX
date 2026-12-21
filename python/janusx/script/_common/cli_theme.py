@@ -114,7 +114,7 @@ _DARK_THEME = CliTheme(
     warning="bold orange3",
     ansi_accent="\033[1;38;5;172m",
     ansi_brand="\033[1;38;5;29m",
-    ansi_key="\033[1;38;5;30m",
+    ansi_key="\033[1;38;5;36m",
     ansi_error="\033[1;38;5;160m",
     ansi_warning="\033[1;38;5;172m",
 )

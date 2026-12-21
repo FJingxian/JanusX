@@ -1765,7 +1765,6 @@ def build_parser() -> CliArgumentParser:
     io_group.add_argument(
         "-i",
         "--input",
-        "-ibd",
         dest="input",
         required=True,
         help="Input .jhibd sparse archive (or prefix without .jhibd).",
@@ -1842,7 +1841,6 @@ def build_parser() -> CliArgumentParser:
     opt_group.add_argument(
         "-group",
         "--group",
-        "--parent-group",
         dest="group",
         default=None,
         help="Optional 2-column whitespace/tab file mapping reference parent IDs to ancestry group names (e.g. A, B) for grouped coloring and contributions.",

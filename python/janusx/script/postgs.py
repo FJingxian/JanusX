@@ -1139,8 +1139,6 @@ def build_parser() -> CliArgumentParser:
     opt.add_argument(
         "-palette",
         "--palette",
-        "-pallete",
-        "--pallete",
         dest="palette",
         type=str,
         default="tab10",
@@ -1203,8 +1201,6 @@ def build_parser() -> CliArgumentParser:
     opt.add_argument(
         "-full",
         "--full",
-        "-fullscatter",
-        "--fullscatter",
         dest="fullscatter",
         action="store_true",
         default=False,

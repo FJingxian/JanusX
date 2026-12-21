@@ -999,12 +999,12 @@ def main(argv: Optional[list[str]] = None) -> None:
         help="Unified plot font size, compatible with postgwas --fontsize.",
     )
     optional_group.add_argument(
-        "-fontstyle", "--fontstyle", "-fontstype", "--fontstype",
+        "-fontstyle", "--fontstyle",
         dest="fontstyle", type=str, default=None,
         help="Unified plot font family or font file path, compatible with postgwas.",
     )
     optional_group.add_argument(
-        "-full", "--full", "-fullscatter", "--fullscatter",
+        "-full", "--full",
         dest="fullscatter", action="store_true", default=False,
         help="Disable scatter compression for the circle background.",
     )

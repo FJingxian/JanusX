@@ -7771,7 +7771,6 @@ def parse_args(argv: Optional[list[str]] = None):
     )
     optional_group.add_argument(
         "-strict-train", "--strict-train",
-        "-strict-trait", "--strict-trait",
         dest="strict_train",
         action="store_true",
         default=False,
@@ -7784,7 +7783,7 @@ def parse_args(argv: Optional[list[str]] = None):
         help=argparse.SUPPRESS,
     )
     optional_group.add_argument(
-        "-noplot", "--noplot", "--no-plot",
+        "-noplot", "--noplot",
         dest="noplot",
         action="store_true",
         default=False,

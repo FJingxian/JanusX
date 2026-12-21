@@ -14,10 +14,13 @@ import textwrap
 from pathlib import Path
 from typing import Any, Sequence
 
-from .cli_theme import style_ansi
+from .cli_theme import colors_enabled, style_ansi
 
 _CITATION_URL = "https://github.com/FJingxian/JanusX/"
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_USAGE_FLAG_RE = re.compile(r"(?<=[\[\s|(])(?:--[A-Za-z0-9][A-Za-z0-9_-]*|-[A-Za-z][A-Za-z0-9_-]*)(?=$|[\]\s|)=,])")
+_EXAMPLE_CMD_RE = re.compile(r"^(\s*)(jx(?:\s+[A-Za-z0-9_-]+)?)(?=$|\s)")
+_EXAMPLE_FLAG_RE = re.compile(r"(?<=\s)(?:--[A-Za-z0-9][A-Za-z0-9_-]*|-[A-Za-z][A-Za-z0-9_-]*)(?=$|\s|=)")
 
 __all__ = [
     "CliArgumentParser",
@@ -96,6 +99,32 @@ def _format_help_group_name(text: str) -> str:
     return " ".join(_format_token(part) for part in str(text).split(" "))
 
 
+def _colorize_action_header(action: argparse.Action, plain_header: str) -> str:
+    if not plain_header or not colors_enabled():
+        return plain_header
+    option_strings = getattr(action, "option_strings", None)
+    if not option_strings:
+        return style_ansi("key", plain_header)
+    ordered = sorted((str(opt) for opt in option_strings if opt), key=len, reverse=True)
+    if not ordered:
+        return plain_header
+    pattern = re.compile(
+        r"(?:(?<=^)|(?<=[\s,]))(?:" + "|".join(re.escape(opt) for opt in ordered) + r")(?:(?=$)|(?=[\s,=]))"
+    )
+    return pattern.sub(lambda m: style_ansi("key", m.group(0)), plain_header)
+
+
+def _colorize_example_line(line: str) -> str:
+    if not line.strip() or "\x1b[" in line or not colors_enabled():
+        return line
+    m = _EXAMPLE_CMD_RE.match(line)
+    if m:
+        lead, cmd = m.group(1), m.group(2)
+        rest = _EXAMPLE_FLAG_RE.sub(lambda fm: style_ansi("key", fm.group(0)), line[m.end():])
+        return f"{lead}{style_ansi('brand', cmd)}{rest}"
+    return _EXAMPLE_FLAG_RE.sub(lambda fm: style_ansi("key", fm.group(0)), line)
+
+
 def cli_help_formatter() -> type[argparse.HelpFormatter]:
     term_width = max(40, int(shutil.get_terminal_size((100, 20)).columns))
     help_pos = min(32, max(20, term_width // 3))
@@ -109,16 +138,62 @@ def cli_help_formatter() -> type[argparse.HelpFormatter]:
                 heading = _heading_orange(_format_help_group_name(heading))
             super().start_section(heading)
 
+        def _format_usage(
+            self,
+            usage: str | None,
+            actions: Sequence[argparse.Action],
+            groups: Sequence[argparse._MutuallyExclusiveGroup],
+            prefix: str | None,
+        ) -> str:
+            formatted = super()._format_usage(usage, actions, groups, prefix)
+            if not colors_enabled() or "\x1b[" in formatted:
+                return formatted
+            usage_prefix = "usage: " if prefix is None else str(prefix)
+            if not formatted.startswith(usage_prefix):
+                return formatted
+            body = formatted[len(usage_prefix):]
+            label = usage_prefix.rstrip()
+            trail = usage_prefix[len(label):]
+            styled_prefix = f"{style_ansi('accent', label)}{trail}" if label else usage_prefix
+            prog = str(self._prog)
+            if prog and body.startswith(prog):
+                rest = _USAGE_FLAG_RE.sub(lambda m: style_ansi("key", m.group(0)), body[len(prog):])
+                return f"{styled_prefix}{style_ansi('brand', prog)}{rest}"
+            rest = _USAGE_FLAG_RE.sub(lambda m: style_ansi("key", m.group(0)), body)
+            return f"{styled_prefix}{rest}"
+
+        def _format_action(self, action: argparse.Action) -> str:
+            formatted = super()._format_action(action)
+            if not colors_enabled():
+                return formatted
+            plain_header = self._format_action_invocation(action)
+            if not plain_header or "\x1b[" in plain_header:
+                return formatted
+            colored_header = _colorize_action_header(action, plain_header)
+            if colored_header != plain_header:
+                formatted = formatted.replace(plain_header, colored_header, 1)
+            return formatted
+
         def _fill_text(self, text: str, width: int, indent: str) -> str:
             max_w = max(20, int(width))
             out_lines: list[str] = []
+            in_examples = False
             for raw_line in text.splitlines():
-                if not raw_line.strip():
+                plain_stripped = _ANSI_RE.sub("", raw_line).strip()
+                if not plain_stripped:
+                    in_examples = False
                     out_lines.append("")
                     continue
+                if plain_stripped == "Examples:":
+                    in_examples = True
+                    out_lines.append(f"{indent}{raw_line}")
+                    continue
+                if plain_stripped.endswith(":") and not raw_line.startswith(" "):
+                    in_examples = False
                 plain = _ANSI_RE.sub("", raw_line)
                 if len(indent) + len(plain) <= max_w or "\x1b[" in raw_line:
-                    out_lines.append(f"{indent}{raw_line}")
+                    line = f"{indent}{raw_line}"
+                    out_lines.append(_colorize_example_line(line) if in_examples else line)
                     continue
                 lead_len = len(raw_line) - len(raw_line.lstrip(" "))
                 lead_ws = raw_line[:lead_len]
@@ -136,7 +211,10 @@ def cli_help_formatter() -> type[argparse.HelpFormatter]:
                     break_long_words=False,
                     break_on_hyphens=False,
                 )
-                out_lines.extend(wrapped if wrapped else [f"{indent}{raw_line}"])
+                lines_to_add = wrapped if wrapped else [f"{indent}{raw_line}"]
+                if in_examples:
+                    lines_to_add = [_colorize_example_line(item) for item in lines_to_add]
+                out_lines.extend(lines_to_add)
             return "\n".join(out_lines)
 
     return _Formatter
@@ -180,6 +258,7 @@ class CliArgumentParser(argparse.ArgumentParser):
 
     def __init__(self, *args, **kwargs):
         kwargs.setdefault("allow_abbrev", False)
+        kwargs.setdefault("formatter_class", cli_help_formatter())
         if "color" in inspect.signature(argparse.ArgumentParser.__init__).parameters:
             kwargs.setdefault("color", False)
         super().__init__(*args, **kwargs)

@@ -5,13 +5,13 @@ JanusX: Post-GWAS Visualization and Annotation
 Examples
 --------
   # Basic usage with default column names (#CHROM, POS, p)
-  -gwasfile result.assoc.txt
+  -i result.assoc.txt
 
   # Specify alternative column names
-  -gwasfile result.assoc.txt -chr "chr" -pos "pos" -pvalue "P_wald"
+  -i result.assoc.txt -chr "chr" -pos "pos" -pvalue "P_wald"
 
   # Specify output path and format
-  -gwasfile result.assoc.txt -chr "chr" -pos "pos" -pvalue "P_wald" \
+  -i result.assoc.txt -chr "chr" -pos "pos" -pvalue "P_wald" \
     --out test --fmt pdf
   # Results will be saved as:
   #   test/result.assoc.manh.pdf
@@ -788,7 +788,7 @@ def _list_postgwas_font_names() -> tuple[str, ...]:
 def _resolve_postgwas_fontstyle(value: object) -> tuple[str, str, str]:
     text = str(value).strip()
     if text == "":
-        raise ValueError("-fontstyle/--fontstyle/--fontstype cannot be empty.")
+        raise ValueError("-fontstyle/--fontstyle cannot be empty.")
 
     norm = _postgwas_font_key(text)
     if norm == "":
@@ -16497,9 +16497,9 @@ def main(argv: Optional[list[str]] = None):
         prog="jx postgwas",
         formatter_class=cli_help_formatter(),
         epilog=minimal_help_epilog([
-            "jx postgwas -gwasfile result.lmm.tsv -manh -qq",
+            "jx postgwas -i result.lmm.tsv -manh -qq",
             "jx postgwas -i a.tsv b.tsv -manh-merge -qq-merge -marker '1,o,x'",
-            "jx postgwas -gwasfile result.lmm.tsv -a 50 -gff genes.gff3",
+            "jx postgwas -i result.lmm.tsv -a 50 -gff genes.gff3",
             "jx postgwas -bfile test/geno -bimrange 1:1-2 -ldblock-all -bed genes.bed",
             "jx postgwas -i result.fvlmm.tsv -pfile test/pgen -bimrange 1:10-12 -ldblock-all",
             "jx postgwas -i result.lmm.tsv -bfile test/geno -bimrange 1:10-12 -finemap susie -o result -prefix locus",
@@ -16511,7 +16511,7 @@ def main(argv: Optional[list[str]] = None):
     # ------------------------------------------------------------------
     required_group = parser.add_argument_group("Required GWAS Input")
     required_group.add_argument(
-        "-i", "-gwasfile", "--gwasfile", nargs="+", type=str, required=False, default=None,
+        "-i", "--gwasfile", nargs="+", type=str, required=False, default=None,
         help=(
             "One or more GWAS result files (tab-delimited). "
             "Optional only when running LD block only with genotype input."
@@ -16927,7 +16927,7 @@ def main(argv: Optional[list[str]] = None):
         ),
     )
     common_group.add_argument(
-        "-fontstyle", "--fontstyle", "-fontstype", "--fontstype",
+        "-fontstyle", "--fontstyle",
         dest="fontstyle",
         type=str,
         default=None,
@@ -16937,7 +16937,7 @@ def main(argv: Optional[list[str]] = None):
         ),
     )
     common_group.add_argument(
-        "-full", "--full", "-fullscatter", "--fullscatter",
+        "-full", "--full",
         dest="fullscatter",
         action="store_true",
         default=False,

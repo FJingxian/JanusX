@@ -108,7 +108,7 @@ def test_run_uses_single_thread_plotting_defaults_and_propagates_failure(
 
     with pytest.raises(subprocess.CalledProcessError):
         ggval.run(
-            ["jx", "postgwas", "-gwasfile", "result.tsv"],
+            ["jx", "postgwas", "-i", "result.tsv"],
             stdout_path=tmp_path / "postgwas.log",
         )
 
@@ -319,7 +319,7 @@ def test_run_gwas_suite_emits_common_pca_gwas_and_postgwas_commands(
     for absent in ("-farmcpu", "-lmm", "-lmm2", "-lm", "-fvlmm"):
         assert absent not in gwas_commands[1]
     postgwas = commands[-1]
-    assert postgwas[:3] == ["jx", "postgwas", "-gwasfile"]
+    assert postgwas[:3] == ["jx", "postgwas", "-i"]
     assert str(gwas_file) in postgwas
 
 

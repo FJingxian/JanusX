@@ -1376,7 +1376,7 @@ def run_gwas_suite(paths: dict[str, Path], outdir: Path, logdir: Path, *, thread
         [
             "jx",
             "postgwas",
-            "-gwasfile",
+            "-i",
             *[str(path) for path in gwas_files],
             "-bfile",
             str(sim_prefix),

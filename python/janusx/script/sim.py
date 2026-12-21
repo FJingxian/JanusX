@@ -996,7 +996,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "-fmt", "--fmt", "-format", "--format",
+        "-fmt", "--fmt",
         dest="fmt",
         type=str,
         default=None,

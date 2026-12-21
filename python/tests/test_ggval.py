@@ -259,11 +259,20 @@ def test_run_gwas_suite_emits_common_pca_gwas_and_postgwas_commands(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    pheno = _touch(tmp_path / "ggval_sim.pheno.txt")
+    pheno = _touch(tmp_path / "ggval_sim.pheno.txt", "IID\ttest\n")
     sim_prefix = tmp_path / "ggval_sim"
-    _touch(Path(f"{sim_prefix}.cGRM.npy"))
-    _touch(Path(f"{sim_prefix}.eigenvec"))
-    gwas_file = _touch(tmp_path / "ggval_sim.test.lm.tsv")
+    _touch(Path(f"{sim_prefix}.cGRM.npy"), "grm")
+    _touch(Path(f"{sim_prefix}.eigenvec"), "evec")
+    gwas_files = [
+        _touch(
+            tmp_path / f"ggval_sim.test.{model}.tsv",
+            "chrom\tpos\tpwald\n1\t100\t0.5\n",
+        )
+        for model in ggval.EXPECTED_GWAS_MODELS
+    ]
+    for model in ggval.EXPECTED_GWAS_MODELS:
+        _touch(tmp_path / f"ggval_sim.test.{model}.manh.pdf", "%PDF-1.4\n")
+        _touch(tmp_path / f"ggval_sim.test.{model}.qq.pdf", "%PDF-1.4\n")
     commands: list[list[str]] = []
     pca_commands: list[list[str]] = []
 
@@ -273,20 +282,10 @@ def test_run_gwas_suite_emits_common_pca_gwas_and_postgwas_commands(
 
     def record_pca(cmd, **kwargs):
         pca_commands.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0)
+        return "Accelerate LAPACK"
 
     monkeypatch.setattr(ggval, "run", record_run)
     monkeypatch.setattr(ggval, "run_pca_with_backend_report", record_pca)
-    monkeypatch.setattr(
-        ggval,
-        "find_gwas_tsv_files",
-        lambda outdir, prefix_name: [gwas_file],
-    )
-    monkeypatch.setattr(
-        ggval,
-        "require_any_file",
-        lambda message, candidates: next(iter(candidates), tmp_path / "postgwas.pdf"),
-    )
 
     ggval.run_gwas_suite(
         {"sim_prefix": sim_prefix, "pheno_txt": pheno},
@@ -302,25 +301,120 @@ def test_run_gwas_suite_emits_common_pca_gwas_and_postgwas_commands(
         "grm",
         "pca",
         "gwas",
-        "gwas",
         "postgwas",
     ]
     for cmd in commands[:-1]:
         assert cmd[cmd.index("-o") + 1] == str(sim_prefix)
-    gwas_commands = [cmd for cmd in commands if cmd[1] == "gwas"]
-    assert "-farmcpu" in gwas_commands[0]
-    assert "-splmm-exact" in gwas_commands[0]
-    assert "-force-model" not in gwas_commands[0]
-    assert "-force-model" in gwas_commands[1]
-    # Only SPLMM still has a force-model fallback after LMM/LMM2 lost the
-    # null-LRT-to-LM switch; the rerun must not repeat other models.
-    assert "-splmm" in gwas_commands[1]
-    assert "-splmm-exact" in gwas_commands[1]
-    for absent in ("-farmcpu", "-lmm", "-lmm2", "-lm", "-fvlmm"):
-        assert absent not in gwas_commands[1]
+    gwas_cmd = commands[3]
+    for flag in ("-farmcpu", "-lmm", "-lmm2", "-lm", "-fvlmm", "-splmm", "-splmm-exact"):
+        assert flag in gwas_cmd
+    assert "-force-model" not in gwas_cmd
     postgwas = commands[-1]
     assert postgwas[:3] == ["jx", "postgwas", "-i"]
-    assert str(gwas_file) in postgwas
+    for gwas_file in gwas_files:
+        assert str(gwas_file) in postgwas
+
+
+def test_run_gwas_suite_rejects_missing_model_tsv_or_empty_pdf(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    pheno = _touch(tmp_path / "ggval_sim.pheno.txt", "IID\ttest\n")
+    sim_prefix = tmp_path / "ggval_sim"
+    _touch(Path(f"{sim_prefix}.cGRM.npy"), "grm")
+    _touch(Path(f"{sim_prefix}.eigenvec"), "evec")
+    for model in ggval.EXPECTED_GWAS_MODELS:
+        _touch(
+            tmp_path / f"ggval_sim.test.{model}.tsv",
+            "chrom\tpos\tpwald\n1\t100\t0.5\n",
+        )
+        _touch(tmp_path / f"ggval_sim.test.{model}.manh.pdf", "%PDF-1.4\n")
+        _touch(tmp_path / f"ggval_sim.test.{model}.qq.pdf", "%PDF-1.4\n")
+
+    monkeypatch.setattr(ggval, "run", lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0))
+    monkeypatch.setattr(ggval, "run_pca_with_backend_report", lambda cmd, **kwargs: "openblas")
+
+    # Empty QQ PDF for one model must fail
+    (tmp_path / "ggval_sim.test.splmm2.qq.pdf").write_text("", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        ggval.run_gwas_suite(
+            {"sim_prefix": sim_prefix, "pheno_txt": pheno},
+            tmp_path,
+            tmp_path / "logs",
+            threads=2,
+        )
+
+    # Restore PDF, delete one model TSV -> must fail
+    (tmp_path / "ggval_sim.test.splmm2.qq.pdf").write_text("%PDF-1.4\n", encoding="utf-8")
+    (tmp_path / "ggval_sim.test.farmcpu.tsv").unlink()
+    with pytest.raises(SystemExit):
+        ggval.run_gwas_suite(
+            {"sim_prefix": sim_prefix, "pheno_txt": pheno},
+            tmp_path,
+            tmp_path / "logs",
+            threads=2,
+        )
+
+
+def test_run_pca_with_backend_report_reads_pca_log_and_fails_on_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    sim_prefix = tmp_path / "ggval_sim"
+    stdout_log = tmp_path / "stdout.log"
+
+    def fake_run_ok(cmd, **kwargs):
+        _touch(stdout_log, "Done\n")
+        _touch(Path(f"{sim_prefix}.pca.log"), "  EVD Backend      : Accelerate LAPACK\n")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(ggval, "run", fake_run_ok)
+    backend = ggval.run_pca_with_backend_report(
+        ["jx", "pca", "-bfile", str(sim_prefix), "-o", str(sim_prefix)],
+        log_path=stdout_log,
+    )
+    assert backend == "Accelerate LAPACK"
+
+    def fake_run_unknown(cmd, **kwargs):
+        _touch(stdout_log, "Done without backend info\n")
+        _touch(Path(f"{sim_prefix}.pca.log"), "No backend line here\n")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(ggval, "run", fake_run_unknown)
+    with pytest.raises(SystemExit):
+        ggval.run_pca_with_backend_report(
+            ["jx", "pca", "-bfile", str(sim_prefix), "-o", str(sim_prefix)],
+            log_path=stdout_log,
+        )
+
+
+def test_postgwas_worker_collector_matches_task_reporter_interface() -> None:
+    from janusx.script._common.reporting import StageReporter, TaskReporter
+    from janusx.script.postgwas import _PostGWASWorkerCollector, _PostGWASWorkerStage
+
+    task_methods = {m for m in dir(TaskReporter) if not m.startswith("_")}
+    collector_methods = {m for m in dir(_PostGWASWorkerCollector) if not m.startswith("_")}
+    assert task_methods.issubset(collector_methods), (
+        f"Missing TaskReporter methods on _PostGWASWorkerCollector: {sorted(task_methods - collector_methods)}"
+    )
+
+    stage_methods = {m for m in dir(StageReporter) if not m.startswith("_")}
+    worker_stage_methods = {m for m in dir(_PostGWASWorkerStage) if not m.startswith("_")}
+    assert stage_methods.issubset(worker_stage_methods), (
+        f"Missing StageReporter methods on _PostGWASWorkerStage: {sorted(stage_methods - worker_stage_methods)}"
+    )
+
+    collector = _PostGWASWorkerCollector()
+    with collector.stage("Loading", metric_key="load_s") as st:
+        st.metric(nSNP=42)
+        st.progress(1, 1)
+    collector.record_stage("Extra", 0.1, metrics={"k": 1})
+    collector.diagnostic("Backend", "rust")
+    collector.emit_subrow(fold=1, r=0.5)
+    assert len(collector._record.stages) == 2
+    assert collector._record.stages[0].metrics == {"nSNP": 42}
+    assert collector.diagnostics == [("Backend", "rust")]
+    assert collector.subrows == [{"fold": 1, "r": 0.5}]
 
 
 @pytest.mark.parametrize("postgs_enabled", [False, True])

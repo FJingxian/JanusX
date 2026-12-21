@@ -45,6 +45,7 @@ ALL_SUITES = [
 ]
 DEFAULT_FULL_SUITES = ["gwas", "gs-file", "gs-bfile", "gs-vcf", "gs-hmp", "gs-ml", "reml"]
 DEFAULT_SMOKE_SUITES = ["gwas", "gs-file"]
+EXPECTED_GWAS_MODELS = ("farmcpu", "fvlmm", "lm", "lmm", "lmm2", "splmm", "splmm2")
 TEXT_EFFECT_HEADERS = {
     "BLUP": ["chr", "pos", "snp", "beta"],
     "BayesA": ["chr", "pos", "snp", "beta"],
@@ -183,6 +184,13 @@ def run(
 def require_file(path: Path, message: str = "required file not found") -> None:
     if not path.is_file():
         fail(f"{message}: {path}")
+
+
+def require_nonempty_file(path: Path, message: str = "required file missing or empty") -> None:
+    if not path.is_file():
+        fail(f"{message}: {path}")
+    if path.stat().st_size <= 0:
+        fail(f"{message} (empty file): {path}")
 
 
 def require_any_file(message: str, candidates: Iterable[Path]) -> Path:
@@ -1098,17 +1106,23 @@ def run_garfield_avx2_benchmark(outdir: Path, logdir: Path) -> None:
 
 
 def _parse_pca_eigh_backend(log_path: Path) -> str:
-    text = log_path.read_text(encoding="utf-8", errors="replace")
+    if not log_path.is_file():
+        return "unknown"
+    text = _strip_ansi(log_path.read_text(encoding="utf-8", errors="replace"))
     patterns = [
+        r"EVD Backend\s*[:=]\s*([^\n]+)",
         r"EIGH backend:\s*([A-Za-z0-9_:+.-]+)",
         r"Eigen decomposition finished \(backend=([^),\s]+)",
         r"Rust eigh did not use LAPACK backend \(backend=([^)\s]+)\)",
+        r"BLAS Backend\s*[:=]\s*([^\n]+)",
         r"backend=([A-Za-z0-9_:+.-]+)",
     ]
     for pattern in patterns:
         match = re.search(pattern, text, flags=re.IGNORECASE)
         if match:
-            return str(match.group(1)).strip()
+            val = str(match.group(1)).strip()
+            if val:
+                return val
     if re.search(r"\bnalgebra\b", text, flags=re.IGNORECASE):
         return "nalgebra"
     if re.search(r"\blapack_dsyevd\b", text, flags=re.IGNORECASE):
@@ -1116,6 +1130,22 @@ def _parse_pca_eigh_backend(log_path: Path) -> str:
     if re.search(r"\blapack_dsyevr\b", text, flags=re.IGNORECASE):
         return "lapack_dsyevr"
     return "unknown"
+
+
+def _infer_pca_file_log_path(cmd: list[str]) -> Path | None:
+    out_val: str | None = None
+    prefix_val: str | None = None
+    for i, tok in enumerate(cmd):
+        if tok in {"-o", "--out"} and i + 1 < len(cmd):
+            out_val = str(cmd[i + 1])
+        elif tok in {"-prefix", "--prefix"} and i + 1 < len(cmd):
+            prefix_val = str(cmd[i + 1])
+    if not out_val:
+        return None
+    out_path = Path(out_val)
+    if prefix_val:
+        return out_path / f"{prefix_val}.pca.log"
+    return Path(f"{out_path}.pca.log")
 
 
 def run_pca_with_backend_report(
@@ -1130,10 +1160,20 @@ def run_pca_with_backend_report(
         print_log(log_path)
         raise
 
-    backend = _parse_pca_eigh_backend(log_path)
+    pca_file_log = _infer_pca_file_log_path(cmd)
+    backend = "unknown"
+    for candidate in (pca_file_log, log_path):
+        if candidate is None:
+            continue
+        backend = _parse_pca_eigh_backend(candidate)
+        if backend != "unknown":
+            break
     print(f"{label} backend         : {backend}")
     if backend == "unknown":
         print(f"{label} backend log     : {log_path}")
+        if pca_file_log is not None:
+            print(f"{label} file log        : {pca_file_log}")
+        fail(f"Failed to identify {label} backend from PCA logs.")
     return backend
 
 
@@ -1372,12 +1412,21 @@ def run_gwas_suite(paths: dict[str, Path], outdir: Path, logdir: Path, *, thread
         ]
     )
     gwas_files = find_gwas_tsv_files(outdir, SIM_PREFIX_NAME)
+    expected_tsvs = [
+        outdir / f"{SIM_PREFIX_NAME}.{TRAIT_NAME}.{model}.tsv"
+        for model in EXPECTED_GWAS_MODELS
+    ]
+    found_set = {p.resolve() for p in gwas_files}
+    for tsv_path in expected_tsvs:
+        require_nonempty_file(tsv_path, "Expected GWAS model TSV missing")
+        if tsv_path.resolve() not in found_set:
+            fail(f"GWAS TSV failed PostGWAS header validation: {tsv_path}")
     run(
         [
             "jx",
             "postgwas",
             "-i",
-            *[str(path) for path in gwas_files],
+            *[str(path) for path in expected_tsvs],
             "-bfile",
             str(sim_prefix),
             "-manh",
@@ -1394,8 +1443,15 @@ def run_gwas_suite(paths: dict[str, Path], outdir: Path, logdir: Path, *, thread
             str(outdir / SIM_PREFIX_NAME),
         ]
     )
-    require_any_file("postGWAS Manhattan output missing", outdir.glob(f"*{SIM_PREFIX_NAME}.test*.manh.pdf"))
-    require_any_file("postGWAS QQ output missing", outdir.glob(f"*{SIM_PREFIX_NAME}.test*.qq.pdf"))
+    for model in EXPECTED_GWAS_MODELS:
+        require_nonempty_file(
+            outdir / f"{SIM_PREFIX_NAME}.{TRAIT_NAME}.{model}.manh.pdf",
+            f"postGWAS Manhattan PDF missing for model {model}",
+        )
+        require_nonempty_file(
+            outdir / f"{SIM_PREFIX_NAME}.{TRAIT_NAME}.{model}.qq.pdf",
+            f"postGWAS QQ PDF missing for model {model}",
+        )
     sep()
 
 

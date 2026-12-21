@@ -34,7 +34,7 @@ import argparse
 import logging
 import json
 from contextlib import contextmanager
-from typing import Union
+from typing import Optional, Union
 
 import numpy as np
 from janusx._plink import canonical_plink_input_path, detect_existing_plink_kind

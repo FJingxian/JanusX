@@ -25,6 +25,7 @@ Citation
 import logging
 import os
 import gzip
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -12668,23 +12669,89 @@ def _create_stacked_panel_figure(
     return fig, axes, float(plot_w), heights
 
 
+def _create_atomic_temp_file(
+    parent_dir: str,
+    base_name: str,
+    ext: str,
+    *,
+    mode: int = 0o666,
+) -> str:
+    """Create a unique temporary file in ``parent_dir`` with the requested mode.
+
+    Using ``os.open(..., mode)`` delegates umask application atomically to the
+    OS kernel without calling ``os.umask()``, avoiding process-global races and
+    umask corruption if ``SIGINT`` arrives mid-call.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    suffix = ext or ".tmp"
+    pid = os.getpid()
+    for _ in range(1024):
+        candidate = os.path.join(
+            parent_dir,
+            f".{base_name}.{pid}.{os.urandom(8).hex()}{suffix}",
+        )
+        try:
+            fd = os.open(candidate, flags, mode)
+        except FileExistsError:
+            continue
+        try:
+            os.close(fd)
+        except BaseException:
+            try:
+                os.unlink(candidate)
+            except OSError:
+                pass
+            raise
+        return candidate
+    raise FileExistsError(
+        f"Could not create unique temporary file in {parent_dir!r} for {base_name!r}"
+    )
+
+
 def _save_figure(fig: plt.Figure, path: str) -> None:
     fmt = _postgwas_output_format_from_path(path)
     save_kwargs = _postgwas_savefig_kwargs(fmt)
-    if fmt == "pdf":
-        backend_name = _postgwas_resolve_pdf_backend()
-        if backend_name is not None:
-            try:
-                fig.savefig(path, backend=backend_name, **save_kwargs)
-                return
-            except Exception:
-                pass
-    fig.savefig(path, **save_kwargs)
+    dst_path = os.fspath(path)
+    parent_dir = os.path.dirname(os.path.abspath(dst_path)) or "."
+    os.makedirs(parent_dir, exist_ok=True)
+    base_name = os.path.basename(dst_path)
+    _, ext = os.path.splitext(base_name)
+    try:
+        existing_mode: Optional[int] = stat.S_IMODE(os.stat(dst_path).st_mode)
+    except FileNotFoundError:
+        existing_mode = None
+    tmp_mode = 0o600 if existing_mode is not None else 0o666
+    tmp_path = _create_atomic_temp_file(parent_dir, base_name, ext, mode=tmp_mode)
+    try:
+        saved = False
+        if fmt == "pdf":
+            backend_name = _postgwas_resolve_pdf_backend()
+            if backend_name is not None:
+                try:
+                    fig.savefig(tmp_path, backend=backend_name, **save_kwargs)
+                    saved = True
+                except Exception:
+                    saved = False
+        if not saved:
+            fig.savefig(tmp_path, **save_kwargs)
+        if existing_mode is not None:
+            os.chmod(tmp_path, existing_mode)
+        os.replace(tmp_path, dst_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _save_figure_and_close(fig: plt.Figure, path: str) -> None:
-    _save_figure(fig, path)
-    plt.close(fig)
+    try:
+        _save_figure(fig, path)
+    finally:
+        plt.close(fig)
 
 
 def _add_postgwas_annotation_source_args(
@@ -16229,6 +16296,22 @@ def _emit_postgwas_prep_notes(report: RunReporter, args, *, serial_reason: str =
         report.prep_info("Execution: serial shared-GFF mode", detail=serial_reason)
 
 
+def _postgwas_rss_stats(report: RunReporter) -> list[tuple[str, object]]:
+    cur_b, peak_b = get_process_rss_bytes()
+    sampled_peaks = [
+        int(t.metrics["rss_bytes"])
+        for t in getattr(report, "tasks", ())
+        if t.metrics.get("rss_bytes") is not None and int(t.metrics["rss_bytes"]) > 0
+    ]
+    return list(
+        build_rss_stats(
+            task_sampled_peak_bytes=(max(sampled_peaks) if sampled_peaks else None),
+            current_rss_bytes=cur_b,
+            process_peak_rss_bytes=peak_b,
+        )
+    )
+
+
 def _run_postgwas_tasks_serial(
     files: list[str],
     args,
@@ -16284,21 +16367,6 @@ def _run_postgwas_tasks_serial(
     )
     _emit_postgwas_prep_notes(report, args, serial_reason=serial_reason)
 
-    def _postgwas_rss_stats() -> list[tuple[str, object]]:
-        cur_b, peak_b = get_process_rss_bytes()
-        sampled_peaks = [
-            int(t.metrics["rss_bytes"])
-            for t in getattr(report, "tasks", ())
-            if t.metrics.get("rss_bytes") is not None and int(t.metrics["rss_bytes"]) > 0
-        ]
-        return list(
-            build_rss_stats(
-                task_sampled_peak_bytes=(max(sampled_peaks) if sampled_peaks else None),
-                current_rss_bytes=cur_b,
-                process_peak_rss_bytes=peak_b,
-            )
-        )
-
     try:
         for pos_idx, file_path in enumerate(pending_files):
             idx = idx_map.get(file_path, pos_idx + 1)
@@ -16337,7 +16405,7 @@ def _run_postgwas_tasks_serial(
             report.finish(
                 status="CANCELLED",
                 error="Interrupted by user (Ctrl+C)",
-                extra_stats=_postgwas_rss_stats(),
+                extra_stats=_postgwas_rss_stats(report),
             )
         raise SystemExit(130)
     except Exception as exc:
@@ -16346,14 +16414,14 @@ def _run_postgwas_tasks_serial(
             report.finish(
                 status=fail_status,
                 error=str(exc),
-                extra_stats=_postgwas_rss_stats(),
+                extra_stats=_postgwas_rss_stats(report),
             )
         raise
     finally:
         if prefetch_pool is not None:
             prefetch_pool.shutdown(wait=False, cancel_futures=True)
     if emit_final_success:
-        report.finish(extra_stats=_postgwas_rss_stats())
+        report.finish(extra_stats=_postgwas_rss_stats(report))
     return int(done_count)
 
 
@@ -16460,21 +16528,6 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> bool:
     _emit_postgwas_prep_notes(report, args, serial_reason=serial_reason)
     report.begin_tasks()
 
-    def _postgwas_parallel_rss_stats() -> list[tuple[str, object]]:
-        cur_b, peak_b = get_process_rss_bytes()
-        sampled_peaks = [
-            int(t.metrics["rss_bytes"])
-            for t in getattr(report, "tasks", ())
-            if t.metrics.get("rss_bytes") is not None and int(t.metrics["rss_bytes"]) > 0
-        ]
-        return list(
-            build_rss_stats(
-                task_sampled_peak_bytes=(max(sampled_peaks) if sampled_peaks else None),
-                current_rss_bytes=cur_b,
-                process_peak_rss_bytes=peak_b,
-            )
-        )
-
     def _run_remaining_serially_into_report() -> None:
         nonlocal done_count
         setattr(args, "_postgwas_worker_mute_stream", False)
@@ -16547,8 +16600,14 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> bool:
                 done_count += 1
                 if done_count < n_total:
                     report.live_stage_progress(done_count, n_total, stage=stage_label)
-    except BrokenProcessPool:
+    except BrokenProcessPool as exc:
         if require_parallel:
+            fail_status = "PARTIAL_FAILURE" if done_count > 0 else "FAILED"
+            report.finish(
+                status=fail_status,
+                error=str(exc),
+                extra_stats=_postgwas_rss_stats(report),
+            )
             raise
         _log_postgwas_broken_pool_hint(
             logger,
@@ -16563,6 +16622,12 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> bool:
         _run_remaining_serially_into_report()
     except PermissionError as exc:
         if require_parallel:
+            fail_status = "PARTIAL_FAILURE" if done_count > 0 else "FAILED"
+            report.finish(
+                status=fail_status,
+                error=str(exc),
+                extra_stats=_postgwas_rss_stats(report),
+            )
             raise
         report.warn(
             "PostGWAS worker pool is unavailable in this environment; "
@@ -16573,7 +16638,7 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> bool:
         report.finish(
             status="CANCELLED",
             error="Interrupted by user (Ctrl+C)",
-            extra_stats=_postgwas_parallel_rss_stats(),
+            extra_stats=_postgwas_rss_stats(report),
         )
         raise SystemExit(130)
     except Exception as exc:
@@ -16581,11 +16646,11 @@ def _run_postgwas_tasks(args, logger: logging.Logger) -> bool:
         report.finish(
             status=fail_status,
             error=str(exc),
-            extra_stats=_postgwas_parallel_rss_stats(),
+            extra_stats=_postgwas_rss_stats(report),
         )
         raise
 
-    report.finish(extra_stats=_postgwas_parallel_rss_stats())
+    report.finish(extra_stats=_postgwas_rss_stats(report))
     return True
 
 
@@ -18079,28 +18144,40 @@ def main(argv: Optional[list[str]] = None):
         _ld_rep = RunReporter(
             module="PostGWAS",
             logger=logger,
-            out_dir=str(getattr(args, "out", ".") or "."),
-            prefix=str(getattr(args, "prefix", "") or ""),
+            output_dir=str(getattr(args, "out", ".") or "."),
+            output_prefix=str(getattr(args, "prefix", "") or ""),
             log_path=str(get_log_path(logger) or ""),
             columns=_ld_cols,
-            subtitle="LD block",
+            table_subtitle="LD block",
             total_tasks=1,
-            wall_start=t_start,
+            run_start_ts=t_start,
         )
         for _kind, _msg, _detail in prep_notes:
             _ld_rep.prep(_msg, detail=_detail)
-        _ld_rep.begin_tasks(total=1)
+        _ld_rep.begin_tasks()
         _ld_err: Optional[str] = None
+        _ld_label = str(getattr(args, "prefix", "ldblock") or "ldblock")
         try:
-            with _ld_rep.task("ldblock", label=str(getattr(args, "prefix", "ldblock") or "ldblock")) as _t:
-                _t.metric(file=str(getattr(args, "prefix", "ldblock") or "ldblock"))
+            with _ld_rep.task(_ld_label, index=1, total=1) as _t:
+                _t.result(file=_ld_label)
                 _run_postgwas_ldblock_only(args, logger)
-                _t.metric(rss_bytes=_get_live_process_rss_bytes())
+                _t.result(rss_bytes=get_process_rss_bytes()[0])
+        except KeyboardInterrupt:
+            _ld_rep.finish(
+                status="CANCELLED",
+                error="Interrupted by user (Ctrl+C)",
+                extra_stats=_postgwas_rss_stats(_ld_rep),
+            )
+            raise SystemExit(130)
         except Exception as _exc:
             _ld_err = str(_exc)
-            _ld_rep.finish(status="FAILED", error=_ld_err)
+            _ld_rep.finish(
+                status="FAILED",
+                error=_ld_err,
+                extra_stats=_postgwas_rss_stats(_ld_rep),
+            )
             raise
-        _ld_rep.finish(status="SUCCESS")
+        _ld_rep.finish(status="SUCCESS", extra_stats=_postgwas_rss_stats(_ld_rep))
     else:
         if merge_plot_requested and not single_plot_requested:
             _mg_cols = [
@@ -18108,29 +18185,42 @@ def main(argv: Optional[list[str]] = None):
                 Column("time_s", "Time(s)", align="left", fmt=".1f", min_width=7, agg="sum"),
                 Column("rss_bytes", "Mem", unit="GiB", align="left", fmt="gib", min_width=8, optional=False, agg="max"),
             ]
+            _mg_files = getattr(args, "merge_files", None) or getattr(args, "gwasfile", None) or []
             _mg_rep = RunReporter(
                 module="PostGWAS",
                 logger=logger,
-                out_dir=str(getattr(args, "out", ".") or "."),
-                prefix=str(getattr(args, "prefix", "") or ""),
+                output_dir=str(getattr(args, "out", ".") or "."),
+                output_prefix=str(getattr(args, "prefix", "") or ""),
                 log_path=str(get_log_path(logger) or ""),
                 columns=_mg_cols,
-                subtitle=f"merged ({len(getattr(args, 'files', []) or [])} files)",
+                table_subtitle=f"merged ({len(_mg_files)} files)",
                 total_tasks=1,
-                wall_start=t_start,
+                run_start_ts=t_start,
             )
             for _kind, _msg, _detail in prep_notes:
                 _mg_rep.prep(_msg, detail=_detail)
-            _mg_rep.begin_tasks(total=1)
+            _mg_rep.begin_tasks()
+            _mg_label = str(getattr(args, "prefix", "merged") or "merged")
             try:
-                with _mg_rep.task("merged", label=str(getattr(args, "prefix", "merged") or "merged")) as _t:
-                    _t.metric(file=str(getattr(args, "prefix", "merged") or "merged"))
+                with _mg_rep.task(_mg_label, index=1, total=1) as _t:
+                    _t.result(file=_mg_label)
                     _run_postgwas_merge_manhattan(args, logger)
-                    _t.metric(rss_bytes=_get_live_process_rss_bytes())
+                    _t.result(rss_bytes=get_process_rss_bytes()[0])
+            except KeyboardInterrupt:
+                _mg_rep.finish(
+                    status="CANCELLED",
+                    error="Interrupted by user (Ctrl+C)",
+                    extra_stats=_postgwas_rss_stats(_mg_rep),
+                )
+                raise SystemExit(130)
             except Exception as _exc:
-                _mg_rep.finish(status="FAILED", error=str(_exc))
+                _mg_rep.finish(
+                    status="FAILED",
+                    error=str(_exc),
+                    extra_stats=_postgwas_rss_stats(_mg_rep),
+                )
                 raise
-            _mg_rep.finish(status="SUCCESS")
+            _mg_rep.finish(status="SUCCESS", extra_stats=_postgwas_rss_stats(_mg_rep))
         else:
             if merge_plot_requested:
                 _run_postgwas_merge_manhattan(args, logger)

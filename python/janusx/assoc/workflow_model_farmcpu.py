@@ -806,6 +806,7 @@ def run_farmcpu_fullmem(
                         else None
                     ),
                     bimranges=(scan_bimranges if scan_bimranges else None),
+                    logger=logger,
                 )
             )
             _log_file_only(

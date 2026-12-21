@@ -1506,7 +1506,7 @@ class GWASPLOT:
 
         if draw_background and df.shape[0] == 0 and (links_df is None or links_df.shape[0] == 0):
             ax.text(0.0, 0.0, "No SNPs", ha="center", va="center", fontsize=12)
-            lim = outer_r + 0.28
+            lim = plot_outer_r + 0.28
             ax.set_xlim(-lim, lim)
             ax.set_ylim(-lim, lim)
             ax._janusx_circle_dynamic_artists = dynamic_artists

@@ -7,7 +7,7 @@ import sys
 import tempfile
 import shutil
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Sequence
+from typing import Any, BinaryIO, Callable, Iterable, Iterator, Sequence
 
 import numpy as np
 import pandas as pd
@@ -526,7 +526,7 @@ def inspect_plink_bed_payload_layout(
 
 def _pread_exact_into(
     fd: int,
-    fh: typing.BinaryIO,
+    fh: BinaryIO,
     dst_view: memoryview,
     file_offset: int,
     *,

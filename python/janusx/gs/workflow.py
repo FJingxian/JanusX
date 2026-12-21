@@ -16580,6 +16580,14 @@ def _run_methods_parallel(
     if len(methods) == 0:
         return []
 
+    logger = progress_logger or logging.getLogger(__name__)
+
+    def _float_or_nan(val: typing.Any) -> float:
+        try:
+            return float(val)
+        except Exception:
+            return float("nan")
+
     model_n_jobs = max(1, int(n_jobs))
     offset_map = dict(elapsed_offset_by_method or {})
     method_display_map = {
@@ -24862,8 +24870,8 @@ def _run_gs_pipeline_impl_body(
     try:
         if shared_additive_gblup_cache is not None and int(shared_additive_gblup_cache.n_markers) > 0:
             _hint_snps.append(int(shared_additive_gblup_cache.n_markers))
-        elif packed_ctx is not None:
-            _hint_snps.append(int(_packed_ctx_active_rows(packed_ctx)))
+        elif packed_lmm_ctx is not None:
+            _hint_snps.append(int(_packed_ctx_active_rows(packed_lmm_ctx)))
         elif geno is not None:
             _hint_snps.append(int(geno.shape[0]))
     except Exception:

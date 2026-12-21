@@ -1,11 +1,10 @@
-use numpy::ndarray::Array2;
 use numpy::PyArray1;
-use numpy::PyArray2;
 use numpy::PyArrayMethods;
 use numpy::PyReadonlyArray1;
 use numpy::PyReadonlyArray2;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 use pyo3::Bound;
 use pyo3::BoundObject;
 use rayon::prelude::*;
@@ -5223,6 +5222,69 @@ pub fn bed_prune_to_plink_rust(
     Ok((kept, total))
 }
 
+const F32_NATIVE_TYPESTR: &str = if cfg!(target_endian = "big") {
+    ">f4"
+} else {
+    "<f4"
+};
+
+/// Owns a contiguous row-major `m x m` `f32` matrix on the Rust heap and exposes it
+/// zero-copy to NumPy via `__array_interface__` (compatible with `abi3-py310` and
+/// avoiding `rust-numpy`'s lazy `PY_ARRAY_API` capsule initializer).
+///
+/// The raw writable pointer is extracted once from `Vec<f32>::as_mut_ptr()` before
+/// handoff and is never re-borrowed as a Rust slice while owned by this object,
+/// preserving valid mutable provenance for NumPy writes.
+#[pyclass(frozen, module = "janusx")]
+struct OwnedF32Matrix {
+    ptr: *mut f32,
+    len: usize,
+    cap: usize,
+    m: usize,
+}
+
+// SAFETY: `OwnedF32Matrix` exclusively owns the heap allocation from `Vec<f32>`
+// and never dereferences `ptr` from Rust; Python/NumPy reads and writes through
+// `__array_interface__` while keeping this object alive via `ndarray.base`.
+unsafe impl Send for OwnedF32Matrix {}
+unsafe impl Sync for OwnedF32Matrix {}
+
+impl OwnedF32Matrix {
+    fn from_vec(vec: Vec<f32>, m: usize) -> Self {
+        let mut vec = std::mem::ManuallyDrop::new(vec);
+        Self {
+            ptr: vec.as_mut_ptr(),
+            len: vec.len(),
+            cap: vec.capacity(),
+            m,
+        }
+    }
+}
+
+impl Drop for OwnedF32Matrix {
+    fn drop(&mut self) {
+        // SAFETY: `(ptr, len, cap)` originated from a `Vec<f32>` via `ManuallyDrop`
+        // and has never been reallocated or freed; `Drop` runs only after Python's
+        // reference count reaches zero (all NumPy views have been released).
+        unsafe {
+            drop(Vec::from_raw_parts(self.ptr, self.len, self.cap));
+        }
+    }
+}
+
+#[pymethods]
+impl OwnedF32Matrix {
+    #[getter]
+    fn __array_interface__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let iface = PyDict::new(py);
+        iface.set_item("shape", (self.m, self.m))?;
+        iface.set_item("typestr", F32_NATIVE_TYPESTR)?;
+        iface.set_item("data", (self.ptr as usize, false))?;
+        iface.set_item("version", 3)?;
+        Ok(iface)
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (
     bfile,
@@ -5242,7 +5304,12 @@ pub fn bed_ldblock_r2_rust<'py>(
     selected_chrom: Option<Vec<String>>,
     selected_pos: Option<Vec<i64>>,
     threads: usize,
-) -> PyResult<(Bound<'py, PyArray2<f32>>, Vec<String>, Vec<i64>)> {
+) -> PyResult<(Bound<'py, PyAny>, Vec<String>, Vec<i64>)> {
+    py.check_signals()?;
+    // Construct NumPy arrays via pure PyO3 calls instead of rust-numpy's
+    // lazy PY_ARRAY_API capsule initializer so SIGINT always propagates as
+    // KeyboardInterrupt instead of panicking inside rust-numpy.
+    let np = py.import("numpy")?;
     let prefix = normalize_plink_prefix(&bfile);
     if prefix.is_empty() {
         return Err(PyRuntimeError::new_err("bfile must not be empty"));
@@ -5278,7 +5345,8 @@ pub fn bed_ldblock_r2_rust<'py>(
             .map_err(map_err_string_to_py)?;
 
     if selected_idx.is_empty() {
-        let out = PyArray2::<f32>::zeros(py, [0, 0], false).into_bound();
+        py.check_signals()?;
+        let out = np.call_method1("zeros", ((0usize, 0usize), "float32"))?;
         return Ok((out, Vec::new(), Vec::new()));
     }
 
@@ -5308,12 +5376,21 @@ pub fn bed_ldblock_r2_rust<'py>(
         })
         .map_err(map_err_string_to_py)?;
 
-    let out = PyArray2::from_owned_array(
-        py,
-        Array2::from_shape_vec((selected_idx.len(), selected_idx.len()), r2_vec)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
-    )
-    .into_bound();
+    py.check_signals()?;
+    let m = selected_idx.len();
+    let expected = m
+        .checked_mul(m)
+        .ok_or_else(|| PyRuntimeError::new_err("LD matrix size overflow"))?;
+    if r2_vec.len() != expected {
+        return Err(PyRuntimeError::new_err(format!(
+            "LD matrix size mismatch: got {}, expected {}x{}",
+            r2_vec.len(),
+            m,
+            m
+        )));
+    }
+    let owner = Bound::new(py, OwnedF32Matrix::from_vec(r2_vec, m))?;
+    let out = np.call_method1("asarray", (owner,))?;
     Ok((out, selected_chr, selected_pos))
 }
 

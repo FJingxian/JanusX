@@ -3841,7 +3841,7 @@ def load_or_build_grm_with_cache(
                     snps_only=bool(snps_only),
                     delimiter=delim,
                     prefer_plink_for_txt=True,
-                    threads=int(args.thread),
+                    threads=int(threads),
                 )
             )
         except Exception as ex:
@@ -4219,7 +4219,7 @@ def build_pcs_from_genotype_rsvd(
                 snps_only=bool(snps_only),
                 delimiter=delim,
                 prefer_plink_for_txt=True,
-                threads=int(args.thread),
+                threads=int(threads),
             )
         )
     sample_ids, algo_snp = inspect_genotype_file(
@@ -4749,6 +4749,7 @@ def prepare_streaming_context(
                 use_spinner=bool(use_spinner),
                 preloaded_packed=None,
                 load_site_meta=False,
+                logger=logger,
             )
             preloaded_packed = {
                 "prefix": str(prefix0),
@@ -4919,6 +4920,7 @@ def prepare_streaming_context(
                 use_spinner=bool(use_spinner),
                 preloaded_packed=None,
                 load_site_meta=False,
+                logger=logger,
             )
             preloaded_packed = {
                 "prefix": str(prefix1),
@@ -7298,13 +7300,13 @@ def _run_file_dense_fast_once(
 
             viz_secs = 0.0
 
-            def _write_dense_result() -> None:
+            def _write_dense_result(df: pd.DataFrame = res_df) -> None:
                 cast_map: dict[str, object] = {"pos": int, "pwald": "object"}
-                if "ml" in res_df.columns:
+                if "ml" in df.columns:
                     cast_map["ml"] = "object"
-                if "plrt" in res_df.columns:
+                if "plrt" in df.columns:
                     cast_map["plrt"] = "object"
-                out_df = res_df.astype(cast_map)
+                out_df = df.astype(cast_map)
                 out_df.loc[:, "pwald"] = out_df["pwald"].map(lambda x: f"{x:.4e}")
                 if "ml" in out_df.columns:
                     out_df.loc[:, "ml"] = out_df["ml"].map(lambda x: f"{x:.6e}")
@@ -8001,6 +8003,7 @@ def _prepare_qtn_packed_preload(
                 status_label="Loading QTN genotype (Full packed)",
                 trait_prepared_meta=scan_meta,
                 emit_status=False,
+                logger=logger,
             )
         except Exception:
             task.fail("Loading QTN genotype (Full packed) ...Failed")
@@ -9462,6 +9465,7 @@ def _run_gwas_pipeline_impl(
                             use_spinner=bool(use_spinner),
                             preloaded_packed=None,
                             load_site_meta=False,
+                            logger=logger,
                         )
                         preloaded_packed = {
                             "prefix": str(prefix0),

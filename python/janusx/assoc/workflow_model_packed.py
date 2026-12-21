@@ -1869,6 +1869,7 @@ def _prepare_packed_bed_once_for_gwas(
     fused_qc_load: bool = False,
     stats_sample_indices: Union[np.ndarray, None] = None,
     bimranges: Optional[list[tuple[str, int, int]]] = None,
+    logger: Optional[logging.Logger] = None,
 ) -> tuple[str, np.ndarray, dict[str, object], Union[_BimSiteColumns, None]]:
     """
     Resolve packed BED context for GWAS full-rust routes.
@@ -4137,6 +4138,7 @@ def run_algwas_packed_fullrank(
                 fused_qc_load=bool(fused_qc_load),
                 stats_sample_indices=fused_qc_sample_indices,
                 bimranges=bimranges,
+                logger=logger,
             )
     id_to_idx = {sid: i for i, sid in enumerate(full_ids)}
     try:
@@ -4722,6 +4724,7 @@ def run_splmm_windowed_fullrank(
             use_spinner=bool(use_spinner),
             preloaded_packed=preloaded_packed,
             load_site_meta=False,
+            logger=logger,
         )
         packed_preload_ready = _packed_preload_ready_state(
             prefix=prefix_packed,

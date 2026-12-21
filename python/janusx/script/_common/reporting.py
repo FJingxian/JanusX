@@ -981,6 +981,7 @@ class ProgressManager:
                 return
 
             stage_part = f" / {stage_key}" if stage_key else ""
+            label_part = f"{task.name}{stage_part}" if task.name else (stage_key or raw_stage or "")
 
             if norm_kind == "bounded":
                 if cur_done <= 0 or cur_done <= st.last_emit_done:
@@ -991,7 +992,7 @@ class ProgressManager:
                 task.last_activity_ts = now
                 prefix = f"{tid} " if (tid and tid != "[1/1]") else ""
                 line = (
-                    f"  PROG   {prefix}{task.name}{stage_part}  "
+                    f"  PROG   {prefix}{label_part}  "
                     f"iter={cur_done}/{tot_val} [{format_elapsed(elapsed_s)}]"
                 )
             else:
@@ -1017,7 +1018,6 @@ class ProgressManager:
                     if rate > 0.0:
                         eta_s = float(tot_val - cur_clamped) / rate
                         eta_part = f", ETA {format_elapsed(eta_s)}"
-                label_part = f"{task.name}{stage_part}" if task.name else (sname or "")
                 prefix = f"{tid} " if (tid and tid != "[1/1]") else ""
                 line = (
                     f"  PROG   {prefix}{label_part}  "

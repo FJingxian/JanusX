@@ -318,28 +318,29 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install maturin==1.9.4 build "numpy>=1.23" "pybind11>=2.13" zstandard
 
-      - name: Restore macOS OpenBLAS build cache
+      - name: Restore macOS OpenBLAS cache
         if: ${{ matrix.platform == 'macos' }}
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/janusx-openblas-macos-cache
-          key: openblas-${{ matrix.label }}-${{ matrix.runner }}-macos11-0.3.33-pthreads-${{ hashFiles('.ci-helpers/scripts/ci/build_macos_openblas.sh') }}
+          key: openblas-condaforge-${{ matrix.label }}-${{ matrix.runner }}-macos11-pthreads-${{ hashFiles('.ci-helpers/scripts/ci/install_macos_condaforge_openblas.py') }}
 
-      - name: Install OpenBLAS (macOS, pthreads)
+      - name: Install OpenBLAS (macOS, conda-forge pthreads)
         if: ${{ matrix.platform == 'macos' }}
         shell: bash
         run: |
           export MACOSX_DEPLOYMENT_TARGET=11.0
-          command -v gfortran >/dev/null 2>&1 || brew install gcc
-          command -v pkg-config >/dev/null 2>&1 || brew install pkgconf
           OPENBLAS_CACHE_PREFIX="${RUNNER_TEMP}/janusx-openblas-macos-cache/prefix"
           if [[ -s "${OPENBLAS_CACHE_PREFIX}/lib/libopenblas.dylib" ]]; then
-            echo "[wheel-macos] reusing cached pthreads OpenBLAS from ${OPENBLAS_CACHE_PREFIX}"
+            echo "[wheel-macos] reusing cached conda-forge pthreads OpenBLAS from ${OPENBLAS_CACHE_PREFIX}"
           else
-            OPENBLAS_BUILD_ROOT="${RUNNER_TEMP}/janusx-openblas-macos-cache/build" \
-            OPENBLAS_PREFIX="${OPENBLAS_CACHE_PREFIX}" \
-              bash .ci-helpers/scripts/ci/build_macos_openblas.sh
-            rm -rf "${RUNNER_TEMP}/janusx-openblas-macos-cache/build"
+            python .ci-helpers/scripts/ci/install_macos_condaforge_openblas.py \
+              --subdir osx-arm64 \
+              --flavor pthreads \
+              --required-arch arm64 \
+              --max-minos 11.0 \
+              --dest "${OPENBLAS_CACHE_PREFIX}" \
+              --verbose
           fi
           {
             echo "MACOSX_DEPLOYMENT_TARGET=11.0"

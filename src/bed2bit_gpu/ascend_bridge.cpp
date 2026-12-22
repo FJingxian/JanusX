@@ -1448,7 +1448,9 @@ uint32_t choose_adaptive_panel_slab_rows(
     }
     const size_t copies = std::max<size_t>(1u, static_cast<size_t>(panel_copies));
     const size_t row_bytes = std::max<size_t>(static_cast<size_t>(n) * elem_bytes * copies, 4u);
-    const size_t rows = std::max<size_t>(64u, target_bytes / row_bytes);
+    // Honor the actual byte budget without forcing a 64-row floor (which would overshoot
+    // 96 MiB on N=500k or 128 MiB on N=1M).
+    const size_t rows = std::max<size_t>(1u, target_bytes / row_bytes);
     return static_cast<uint32_t>(std::min<size_t>(rows, 262144u));
 }
 
@@ -2555,8 +2557,10 @@ static int run_ztz_stream_slabs_locked(
     const uint32_t unpack_blocks = (use_hbm_unpack || use_stream_unpack) ? parse_ascend_unpack_blocks_env() : 0u;
     // Keep choose_panel_slab_rows when staging_budget_cap_bytes > 0 (e.g. rSVD / jx pca)
     // so slab allocation stays strictly aligned with ascend_rsvd_peaks_impl.
+    // Cap default use_hbm_unpack panel to L2-friendly 128 MiB (overridable via JX_ASCEND_PANEL_MIB)
+    // so unpacked Z stays hot in Ascend L2 cache across Z*V and Z^T*T.
     const uint32_t slab_cap = (use_hbm_unpack && staging_budget_cap_bytes == 0u)
-        ? std::min(m_rows, choose_adaptive_panel_slab_rows(api, ctx->cap_panel, n, sizeof(float), 1u, 2u * 1024u * 1024u * 1024u))
+        ? std::min(m_rows, choose_adaptive_panel_slab_rows(api, ctx->cap_panel, n, sizeof(float), 1u, 128u * 1024u * 1024u))
         : std::min(m_rows, choose_panel_slab_rows(n, sizeof(float)));
     const size_t panel_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(n) * sizeof(float);
     const size_t packed_slab_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(bytes_per_snp);
@@ -2655,11 +2659,43 @@ static int run_ztz_stream_slabs_locked(
         return -6;
     }
 
+    aclrtEvent ev0 = nullptr;
+    aclrtEvent ev1 = nullptr;
+    aclrtEvent ev2 = nullptr;
+    aclrtEvent ev3 = nullptr;
+    const bool profile_stages = ztz_timing
+        && api.rtCreateEvent && api.rtDestroyEvent && api.rtRecordEvent
+        && api.rtSynchronizeEvent && api.rtEventElapsedTime;
+    bool has_stage_events = false;
+    if (profile_stages) {
+        if (api.rtCreateEvent(&ev0) == ACL_SUCCESS &&
+            api.rtCreateEvent(&ev1) == ACL_SUCCESS &&
+            api.rtCreateEvent(&ev2) == ACL_SUCCESS &&
+            api.rtCreateEvent(&ev3) == ACL_SUCCESS) {
+            has_stage_events = true;
+        } else {
+            if (ev0) { api.rtDestroyEvent(ev0); ev0 = nullptr; }
+            if (ev1) { api.rtDestroyEvent(ev1); ev1 = nullptr; }
+            if (ev2) { api.rtDestroyEvent(ev2); ev2 = nullptr; }
+            if (ev3) { api.rtDestroyEvent(ev3); ev3 = nullptr; }
+        }
+    }
+    auto destroy_stage_events = [&]() {
+        if (ev0) { api.rtDestroyEvent(ev0); ev0 = nullptr; }
+        if (ev1) { api.rtDestroyEvent(ev1); ev1 = nullptr; }
+        if (ev2) { api.rtDestroyEvent(ev2); ev2 = nullptr; }
+        if (ev3) { api.rtDestroyEvent(ev3); ev3 = nullptr; }
+    };
+    double stage_unpack_ms = 0.0;
+    double stage_mm1_ms = 0.0;
+    double stage_mm2_ms = 0.0;
+
     int rc = 0;
     bool stream_has_pending = false;
     for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_cap) {
         const uint32_t cur_m = std::min(slab_cap, m_rows - slab_start);
         const size_t cur_panel_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(n) * sizeof(float);
+        bool ev_ok = has_stage_events && (api.rtRecordEvent(ev0, ctx->stream) == ACL_SUCCESS);
 
         aclTensor* ten_z = nullptr;
         aclTensor* ten_zt = nullptr;
@@ -2715,6 +2751,9 @@ static int run_ztz_stream_slabs_locked(
             ten_z = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, false, cur_m, n, 0);
             ten_zt = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, true, cur_m, n, 0);
         }
+        if (ev_ok) {
+            ev_ok = (api.rtRecordEvent(ev1, ctx->stream) == ACL_SUCCESS);
+        }
         aclTensor* ten_t = make_2d_tensor(api, ctx->buf_t, cur_m, k, ACL_FLOAT, false, cur_m, k, 0);
         if (!ten_z || !ten_zt || !ten_t) {
             if (ten_z) api.destroyTensor(ten_z);
@@ -2749,13 +2788,25 @@ static int run_ztz_stream_slabs_locked(
         );
         if (ok1) {
             stream_has_pending = true;
+            if (ev_ok) {
+                ev_ok = (api.rtRecordEvent(ev2, ctx->stream) == ACL_SUCCESS);
+            }
         }
         const bool ok2 = ok1 && compute_ws_limit_locked(ws_limit) && run_mm_op(
             api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
             ten_zt, ten_t, ten_y, slab_start > 0u, ctx->cube_math_type, err_buf, err_cap, ws_limit
         );
+        if (ok2 && ev_ok) {
+            if (api.rtRecordEvent(ev3, ctx->stream) == ACL_SUCCESS &&
+                api.rtSynchronizeEvent(ev3) == ACL_SUCCESS) {
+                float ms0 = 0.0f, ms1 = 0.0f, ms2 = 0.0f;
+                if (api.rtEventElapsedTime(&ms0, ev0, ev1) == ACL_SUCCESS) stage_unpack_ms += static_cast<double>(ms0);
+                if (api.rtEventElapsedTime(&ms1, ev1, ev2) == ACL_SUCCESS) stage_mm1_ms += static_cast<double>(ms1);
+                if (api.rtEventElapsedTime(&ms2, ev2, ev3) == ACL_SUCCESS) stage_mm2_ms += static_cast<double>(ms2);
+            }
+        }
 
-        // Sync before next slab overwrites ctx->host_panel (not needed when Z is HBM-resident).
+        // Sync before next slab overwrites ctx->host_panel (always independent of profiling).
         bool ok3 = ok2;
         if (ok2 && resident_dense_f32 == nullptr && !use_hbm_unpack) {
             ok3 = sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync slab in ztz", err_buf, err_cap);
@@ -2772,6 +2823,7 @@ static int run_ztz_stream_slabs_locked(
             break;
         }
     }
+    destroy_stage_events();
 
     api.destroyTensor(ten_v);
     api.destroyTensor(ten_y);
@@ -2808,12 +2860,21 @@ static int run_ztz_stream_slabs_locked(
     if (ztz_timing) {
         const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ztz_wall_t0).count();
         const uint32_t n_slabs = (m_rows + slab_cap - 1u) / slab_cap;
+        const double panel_mib = static_cast<double>(panel_bytes) / (1024.0 * 1024.0);
         const char* mode_str = resident_dense_f32 ? "dense" : (use_hbm_unpack ? "hbm_unpack" : (use_stream_unpack ? "stream_unpack" : "host_unpack"));
-        emit_ascend_notice(
-            0,
-            "[ascend_ztz] mode=%s M=%u N=%u k=%u slabs=%u wall=%.2fms (has_fused=%d)",
-            mode_str, m_rows, n, k, n_slabs, wall_ms, api.has_ztz_fused_kernels ? 1 : 0
-        );
+        if (has_stage_events) {
+            emit_ascend_notice(
+                0,
+                "[ascend_ztz] mode=%s M=%u N=%u k=%u slab_cap=%u panel=%.1fMiB slabs=%u wall=%.2fms (unpack=%.2fms mm1=%.2fms mm2=%.2fms has_fused=%d)",
+                mode_str, m_rows, n, k, slab_cap, panel_mib, n_slabs, wall_ms, stage_unpack_ms, stage_mm1_ms, stage_mm2_ms, api.has_ztz_fused_kernels ? 1 : 0
+            );
+        } else {
+            emit_ascend_notice(
+                0,
+                "[ascend_ztz] mode=%s M=%u N=%u k=%u slab_cap=%u panel=%.1fMiB slabs=%u wall=%.2fms (has_fused=%d)",
+                mode_str, m_rows, n, k, slab_cap, panel_mib, n_slabs, wall_ms, api.has_ztz_fused_kernels ? 1 : 0
+            );
+        }
     }
     return 0;
 }
@@ -5084,13 +5145,16 @@ static int ascend_resident_ss_batch_npu_locked(
         return true;
     };
 
+    // Bound queued async slabs so CANN never accumulates tens of thousands of
+    // unflushed ops when slab_cap is small (e.g. under JX_ASCEND_PANEL_MIB=128).
+    constexpr size_t MAX_PENDING_SS_SLABS = 64u;
     for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_cap) {
         const uint32_t cur_m = std::min(slab_cap, m_rows - slab_start);
         const size_t cur_panel_floats = static_cast<size_t>(cur_m) * static_cast<size_t>(n);
         const size_t cur_panel_bytes = cur_panel_floats * sizeof(float);
         const size_t cur_out_floats = static_cast<size_t>(cur_m) * static_cast<size_t>(k) * static_cast<size_t>(out_row_planes);
         const size_t cur_out_stride_floats = align_up_ss_out(cur_out_floats);
-        if (out_float_offset + cur_out_stride_floats > out_window_floats) {
+        if (pending_slabs.size() >= MAX_PENDING_SS_SLABS || out_float_offset + cur_out_stride_floats > out_window_floats) {
             if (!flush_pending_slabs()) break;
         }
 
@@ -9553,11 +9617,13 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     const uint32_t fused_blocks = parse_ascend_unpack_blocks_env();
     constexpr size_t MAX_FUSED_T_BYTES = 128u * 1024u * 1024u;
     // Account for 7 local PCG vector buffers (d_mask..d_tmp2) + buf_v + buf_y when sizing panel.
+    // Cap default use_hbm_unpack panel to L2-friendly 128 MiB (overridable via JX_ASCEND_PANEL_MIB)
+    // so unpacked Z stays hot in Ascend L2 cache across Z*V and Z^T*T.
     const size_t pcg_vec_reserve_bytes = 9u * vec_bytes;
     const uint32_t slab_cap = use_fused
         ? std::min<uint32_t>(m_rows, static_cast<uint32_t>(std::max<size_t>(1024u, MAX_FUSED_T_BYTES / std::max<size_t>(static_cast<size_t>(k) * sizeof(float), 4u))))
         : (use_hbm_unpack
-            ? std::min<uint32_t>(m_rows, choose_adaptive_panel_slab_rows(api, ctx->cap_panel, n, sizeof(float), 1u, 2u * 1024u * 1024u * 1024u, pcg_vec_reserve_bytes))
+            ? std::min<uint32_t>(m_rows, choose_adaptive_panel_slab_rows(api, ctx->cap_panel, n, sizeof(float), 1u, 128u * 1024u * 1024u, pcg_vec_reserve_bytes))
             : std::min<uint32_t>(m_rows, choose_panel_slab_rows(n, sizeof(float))));
     const size_t t_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * sizeof(float);
     const size_t panel_bytes = use_hbm_unpack
@@ -9747,13 +9813,49 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         if (!check_acl(api.rtMemcpyAsync(out_k.data(), raw_k_bytes, d_k_out, raw_k_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream), "D2H pcg reduce_sum", err_buf, err_cap)) return false;
         return sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync pcg reduce_sum", err_buf, err_cap);
     };
-    auto run_ztz_device = [&]() -> bool {
+    static const bool pcg_ztz_timing = []() {
+        const char* raw = std::getenv("JX_ASCEND_ZTZ_TIMING");
+        return raw != nullptr && raw[0] != '\0' && raw[0] != '0';
+    }();
+    auto run_ztz_device = [&](uint32_t cur_iter) -> bool {
+        const auto wall_t0 = pcg_ztz_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const bool profile_stages = pcg_ztz_timing && cur_iter == 1u
+            && api.rtCreateEvent && api.rtDestroyEvent && api.rtRecordEvent
+            && api.rtSynchronizeEvent && api.rtEventElapsedTime;
+        aclrtEvent ev0 = nullptr, ev1 = nullptr, ev2 = nullptr, ev3 = nullptr;
+        bool has_stage_events = false;
+        if (profile_stages) {
+            if (api.rtCreateEvent(&ev0) == ACL_SUCCESS &&
+                api.rtCreateEvent(&ev1) == ACL_SUCCESS &&
+                api.rtCreateEvent(&ev2) == ACL_SUCCESS &&
+                api.rtCreateEvent(&ev3) == ACL_SUCCESS) {
+                has_stage_events = true;
+            } else {
+                if (ev0) { api.rtDestroyEvent(ev0); ev0 = nullptr; }
+                if (ev1) { api.rtDestroyEvent(ev1); ev1 = nullptr; }
+                if (ev2) { api.rtDestroyEvent(ev2); ev2 = nullptr; }
+                if (ev3) { api.rtDestroyEvent(ev3); ev3 = nullptr; }
+            }
+        }
+        auto destroy_stage_events = [&]() {
+            if (ev0) { api.rtDestroyEvent(ev0); ev0 = nullptr; }
+            if (ev1) { api.rtDestroyEvent(ev1); ev1 = nullptr; }
+            if (ev2) { api.rtDestroyEvent(ev2); ev2 = nullptr; }
+            if (ev3) { api.rtDestroyEvent(ev3); ev3 = nullptr; }
+        };
+        double stage_unpack_ms = 0.0;
+        double stage_mm1_ms = 0.0;
+        double stage_mm2_ms = 0.0;
+        uint32_t timed_slabs = 0u;
+        const uint32_t n_slabs = (m_rows + slab_cap - 1u) / slab_cap;
+
         if (use_fused) {
             const uint8_t* d_packed = static_cast<const uint8_t*>(mat->d_packed);
             const float* d_luts = static_cast<const float*>(mat->d_luts);
             const uint32_t* d_ridx = static_cast<const uint32_t*>(mat->d_row_idx);
             for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_cap) {
                 const uint32_t cur_m = std::min(slab_cap, m_rows - slab_start);
+                bool ev_ok = has_stage_events && (api.rtRecordEvent(ev0, ctx->stream) == ACL_SUCCESS);
                 const int frc = api.bed2bitGemmFwdF32(
                     ctx->stream, d_packed, d_luts, d_ridx,
                     static_cast<const float*>(ctx->buf_v),
@@ -9761,9 +9863,11 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                     slab_start, cur_m, n, k, bytes_per_snp, fused_blocks
                 );
                 if (frc != 0) {
+                    destroy_stage_events();
                     write_err(err_buf, err_cap, "Ascend C fused ztz fwd kernel failed in pcg (rc=" + std::to_string(frc) + ")");
                     return false;
                 }
+                if (ev_ok) ev_ok = (api.rtRecordEvent(ev1, ctx->stream) == ACL_SUCCESS);
                 const uint32_t adj_acc = (slab_start > 0u) ? 1u : 0u;
                 const int arc = api.bed2bitGemmAdjF32(
                     ctx->stream, d_packed, d_luts, d_ridx,
@@ -9772,14 +9876,54 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                     slab_start, cur_m, n, k, bytes_per_snp, fused_blocks, adj_acc
                 );
                 if (arc != 0) {
+                    destroy_stage_events();
                     write_err(err_buf, err_cap, "Ascend C fused ztz adj kernel failed in pcg (rc=" + std::to_string(arc) + ")");
                     return false;
+                }
+                if (ev_ok &&
+                    api.rtRecordEvent(ev2, ctx->stream) == ACL_SUCCESS &&
+                    api.rtSynchronizeEvent(ev2) == ACL_SUCCESS) {
+                    float ms1 = 0.0f, ms2 = 0.0f;
+                    if (api.rtEventElapsedTime(&ms1, ev0, ev1) == ACL_SUCCESS &&
+                        api.rtEventElapsedTime(&ms2, ev1, ev2) == ACL_SUCCESS) {
+                        stage_mm1_ms += static_cast<double>(ms1);
+                        stage_mm2_ms += static_cast<double>(ms2);
+                        ++timed_slabs;
+                    }
+                }
+            }
+            destroy_stage_events();
+            if (pcg_ztz_timing) {
+                const bool stage_complete = has_stage_events && (timed_slabs == n_slabs);
+                if (!stage_complete) {
+                    (void)api.rtSynchronizeStream(ctx->stream);
+                }
+                const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
+                if (stage_complete) {
+                    emit_ascend_notice(
+                        0,
+                        "[ascend_pcg] iter=%u mode=fused M=%u N=%u k=%u slab_cap=%u slabs=%u ztz_wall=%.2fms (fwd=%.2fms adj=%.2fms)",
+                        cur_iter, m_rows, n, k, slab_cap, n_slabs, wall_ms, stage_mm1_ms, stage_mm2_ms
+                    );
+                } else if (has_stage_events) {
+                    emit_ascend_notice(
+                        0,
+                        "[ascend_pcg] iter=%u mode=fused M=%u N=%u k=%u slab_cap=%u slabs=%u ztz_wall=%.2fms (fwd=%.2fms adj=%.2fms incomplete=%u/%u)",
+                        cur_iter, m_rows, n, k, slab_cap, n_slabs, wall_ms, stage_mm1_ms, stage_mm2_ms, timed_slabs, n_slabs
+                    );
+                } else {
+                    emit_ascend_notice(
+                        0,
+                        "[ascend_pcg] iter=%u mode=fused M=%u N=%u k=%u slab_cap=%u slabs=%u ztz_wall=%.2fms",
+                        cur_iter, m_rows, n, k, slab_cap, n_slabs, wall_ms
+                    );
                 }
             }
             return true;
         }
         for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_cap) {
             const uint32_t cur_m = std::min(slab_cap, m_rows - slab_start);
+            bool ev_ok = has_stage_events && (api.rtRecordEvent(ev0, ctx->stream) == ACL_SUCCESS);
             aclTensor* ten_z = nullptr;
             aclTensor* ten_zt = nullptr;
             aclTensor* ten_t = nullptr;
@@ -9799,6 +9943,7 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                     slab_start, cur_m, n, bytes_per_snp, fused_blocks
                 );
                 if (urc != 0) {
+                    destroy_stage_events();
                     write_err(err_buf, err_cap, "Ascend C unpack kernel failed in pcg (rc=" + std::to_string(urc) + ")");
                     return false;
                 }
@@ -9813,12 +9958,14 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                     ten_t = make_2d_tensor(api, ctx->buf_t, cur_m, k, ACL_FLOAT, false, cur_m, k, 0);
                 }
             }
+            if (ev_ok) ev_ok = (api.rtRecordEvent(ev1, ctx->stream) == ACL_SUCCESS);
             if (!ten_z || !ten_zt || !ten_t) {
                 if (own_tensors) {
                     if (ten_z) api.destroyTensor(ten_z);
                     if (ten_zt) api.destroyTensor(ten_zt);
                     if (ten_t) api.destroyTensor(ten_t);
                 }
+                destroy_stage_events();
                 write_err(err_buf, err_cap, "Ascend aclCreateTensor failed for slab in pcg");
                 return false;
             }
@@ -9826,16 +9973,62 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                 api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
                 ten_z, ten_v, ten_t, false, ctx->cube_math_type, err_buf, err_cap, 0u
             );
+            if (ok1 && ev_ok) ev_ok = (api.rtRecordEvent(ev2, ctx->stream) == ACL_SUCCESS);
             const bool ok2 = ok1 && run_mm_op(
                 api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
                 ten_zt, ten_t, ten_y, slab_start > 0u, ctx->cube_math_type, err_buf, err_cap, 0u
             );
+            if (ok2 && ev_ok &&
+                api.rtRecordEvent(ev3, ctx->stream) == ACL_SUCCESS &&
+                api.rtSynchronizeEvent(ev3) == ACL_SUCCESS) {
+                float ms0 = 0.0f, ms1 = 0.0f, ms2 = 0.0f;
+                if (api.rtEventElapsedTime(&ms0, ev0, ev1) == ACL_SUCCESS &&
+                    api.rtEventElapsedTime(&ms1, ev1, ev2) == ACL_SUCCESS &&
+                    api.rtEventElapsedTime(&ms2, ev2, ev3) == ACL_SUCCESS) {
+                    stage_unpack_ms += static_cast<double>(ms0);
+                    stage_mm1_ms += static_cast<double>(ms1);
+                    stage_mm2_ms += static_cast<double>(ms2);
+                    ++timed_slabs;
+                }
+            }
             if (own_tensors) {
                 api.destroyTensor(ten_z);
                 api.destroyTensor(ten_zt);
                 api.destroyTensor(ten_t);
             }
-            if (!ok2) return false;
+            if (!ok2) {
+                destroy_stage_events();
+                return false;
+            }
+        }
+        destroy_stage_events();
+        if (pcg_ztz_timing) {
+            const bool stage_complete = has_stage_events && (timed_slabs == n_slabs);
+            if (!stage_complete) {
+                (void)api.rtSynchronizeStream(ctx->stream);
+            }
+            const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
+            const double panel_mib = static_cast<double>(panel_bytes) / (1024.0 * 1024.0);
+            const char* mode_str = use_dense ? "dense" : "hbm_unpack";
+            if (stage_complete) {
+                emit_ascend_notice(
+                    0,
+                    "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u slab_cap=%u panel=%.1fMiB slabs=%u ztz_wall=%.2fms (unpack=%.2fms mm1=%.2fms mm2=%.2fms)",
+                    cur_iter, mode_str, m_rows, n, k, slab_cap, panel_mib, n_slabs, wall_ms, stage_unpack_ms, stage_mm1_ms, stage_mm2_ms
+                );
+            } else if (has_stage_events) {
+                emit_ascend_notice(
+                    0,
+                    "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u slab_cap=%u panel=%.1fMiB slabs=%u ztz_wall=%.2fms (unpack=%.2fms mm1=%.2fms mm2=%.2fms incomplete=%u/%u)",
+                    cur_iter, mode_str, m_rows, n, k, slab_cap, panel_mib, n_slabs, wall_ms, stage_unpack_ms, stage_mm1_ms, stage_mm2_ms, timed_slabs, n_slabs
+                );
+            } else {
+                emit_ascend_notice(
+                    0,
+                    "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u slab_cap=%u panel=%.1fMiB slabs=%u ztz_wall=%.2fms",
+                    cur_iter, mode_str, m_rows, n, k, slab_cap, panel_mib, n_slabs, wall_ms
+                );
+            }
         }
         return true;
     };
@@ -9866,7 +10059,7 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         }
 
         // 2. y = Z^T (Z * q) completely on NPU HBM
-        if (!run_ztz_device()) return fail_drain(-7);
+        if (!run_ztz_device(cur_iter)) return fail_drain(-7);
 
         // 3. u = y * mask, sum_u = sum(u)
         if (!run_mul(ten_y, ten_mask, ten_tmp1) ||

@@ -3550,6 +3550,10 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                                     let mut compact_buf: Vec<u8> = Vec::new();
                                     let mut st = 0usize;
                                     let mut load_ok = true;
+                                    let n_train_f64 = n_train as f64;
+                                    let precompute_upload_ss =
+                                        ctx.backend_tag() == "ascend" && n_train_f64 > 0.0;
+                                    let mut upload_ss_acc = 0.0_f64;
                                     while st < target_rows {
                                         let ed = fused_2bit_bounded_chunk_end(
                                             st,
@@ -3596,6 +3600,52 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                                             };
                                         match chunk_res {
                                             Ok(chunk_bytes) => {
+                                                if precompute_upload_ss {
+                                                    let compute_chunk_ss = || -> f64 {
+                                                        (0..cur_rows)
+                                                            .into_par_iter()
+                                                            .map(|local_r| {
+                                                                let global_r = st + local_r;
+                                                                let inv_sd = row_inv_sd[global_r];
+                                                                if inv_sd == 0.0_f32 {
+                                                                    return 0.0_f64;
+                                                                }
+                                                                let row = &chunk_bytes[local_r
+                                                                    * bytes_per_snp
+                                                                    ..(local_r + 1)
+                                                                        * bytes_per_snp];
+                                                                let v_lut = row_2bit_value_lut(
+                                                                    row_flip[global_r],
+                                                                    row_mean[global_r],
+                                                                    inv_sd,
+                                                                );
+                                                                let cnt = if let Some(ref plan) =
+                                                                    ss_plan
+                                                                {
+                                                                    let (c0, c2, c3) =
+                                                                        plan.count_c023(row);
+                                                                    [c0, 0, c2, c3]
+                                                                } else {
+                                                                    row_2bit_train_counts(
+                                                                        row,
+                                                                        &train_mult,
+                                                                    )
+                                                                };
+                                                                row_2bit_centered_ss(
+                                                                    &cnt,
+                                                                    &v_lut,
+                                                                    n_train_f64,
+                                                                )
+                                                                .1
+                                                            })
+                                                            .sum()
+                                                    };
+                                                    upload_ss_acc += if let Some(tp) = pool {
+                                                        tp.install(compute_chunk_ss)
+                                                    } else {
+                                                        compute_chunk_ss()
+                                                    };
+                                                }
                                                 if mat
                                                     .write_rows(st, cur_rows, chunk_bytes)
                                                     .is_err()
@@ -3616,6 +3666,9 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                                             if let Ok(mut acc) = stage_accum.lock() {
                                                 acc.decode_secs += t_load.elapsed().as_secs_f64();
                                             }
+                                        }
+                                        if precompute_upload_ss {
+                                            gpu_resident_ss = Some(upload_ss_acc);
                                         }
                                         fresh_resident = Some(mat);
                                     }
@@ -3640,6 +3693,12 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                                 }
                                 gpu_resident = Some(mat_arc);
                                 gpu_resident_rows = target_rows;
+                                if target_rows == m {
+                                    if let Some(ss_val) = gpu_resident_ss {
+                                        *sum_ss_global = ss_val;
+                                        *sum_ss_captured = true;
+                                    }
+                                }
                             }
                         }
                         if let Some(ts) = t_gpu_upload {
@@ -12483,6 +12542,7 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
         return Ok((results, meta));
     }
 
+    let mut precomputed_resident_ss: Option<Vec<f64>> = None;
     if resident_arc.is_none() && target_rows > 0 {
         let prefix_luts = &gpu_luts[..target_rows.saturating_mul(4)];
         let cache_key =
@@ -12505,6 +12565,60 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
         if let Ok(mut mat) =
             ctx.create_packed_matrix_streaming(bytes_per_snp, prefix_luts, target_rows, padded_n)
         {
+            // On Ascend (where GPU resident_ss_batch unpacks to FP32), piggyback exact f64
+            // 2-bit popcount sum-of-squares onto the streaming upload while each chunk is hot
+            // in CPU cache. CUDA/Metal keep their native 2-bit GPU popcount kernels.
+            // Only materialize Vec<u32> multiplicity when Bit2SubsetCountPlan returns None,
+            // and enforce a strict 64 MiB total host memory cap across masks + multiplicities.
+            const MAX_UPLOAD_SS_HOST_BYTES: usize = 64 * 1024 * 1024;
+            let mut precompute_ss = ctx.backend_tag() == "ascend"
+                && !tasks.is_empty()
+                && tasks.len() <= 64;
+            let mut upload_train_mults: Vec<Vec<u32>> = Vec::new();
+            let mut upload_ss_plans: Vec<Option<crate::bed2bit_gpu::Bit2SubsetCountPlan>> =
+                Vec::new();
+            let mut upload_n_train_f64s: Vec<f64> = Vec::new();
+            if precompute_ss {
+                let mut used_host_bytes = 0usize;
+                upload_train_mults.reserve(tasks.len());
+                upload_ss_plans.reserve(tasks.len());
+                upload_n_train_f64s.reserve(tasks.len());
+                let plan_bytes = bytes_per_snp.saturating_mul(2);
+                let mult_bytes = padded_n.saturating_mul(std::mem::size_of::<u32>());
+                for task in tasks {
+                    let can_try_plan = bytes_per_snp > 0
+                        && task.train_idx.len() < (1usize << 20)
+                        && used_host_bytes.saturating_add(plan_bytes) <= MAX_UPLOAD_SS_HOST_BYTES;
+                    let plan = if can_try_plan {
+                        crate::bed2bit_gpu::Bit2SubsetCountPlan::new(bytes_per_snp, &task.train_idx)
+                    } else {
+                        None
+                    };
+                    if plan.is_some() {
+                        used_host_bytes = used_host_bytes.saturating_add(plan_bytes);
+                        upload_train_mults.push(Vec::new());
+                    } else {
+                        if used_host_bytes.saturating_add(mult_bytes) > MAX_UPLOAD_SS_HOST_BYTES {
+                            precompute_ss = false;
+                            upload_train_mults.clear();
+                            upload_ss_plans.clear();
+                            upload_n_train_f64s.clear();
+                            break;
+                        }
+                        used_host_bytes = used_host_bytes.saturating_add(mult_bytes);
+                        upload_train_mults
+                            .push(build_train_sample_multiplicity(&task.train_idx, padded_n));
+                    }
+                    upload_ss_plans.push(plan);
+                    upload_n_train_f64s.push(task.train_idx.len() as f64);
+                }
+            }
+            let mut upload_sum_ss = if precompute_ss {
+                vec![0.0_f64; tasks.len()]
+            } else {
+                Vec::new()
+            };
+
             let mut rel_buf: Vec<usize> = Vec::with_capacity(dual_row_step);
             let mut compact_buf: Vec<u8> = Vec::new();
             let mut st = 0usize;
@@ -12543,6 +12657,22 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
                 };
                 match chunk_res {
                     Ok(chunk_bytes) => {
+                        if precompute_ss {
+                            accumulate_batch_tail_ss_chunk(
+                                chunk_bytes,
+                                bytes_per_snp,
+                                st,
+                                cur_rows,
+                                row_flip,
+                                row_mean,
+                                row_inv_sd,
+                                &upload_train_mults,
+                                &upload_ss_plans,
+                                &upload_n_train_f64s,
+                                pool_ref,
+                                &mut upload_sum_ss,
+                            );
+                        }
                         if mat.write_rows(st, cur_rows, chunk_bytes).is_err() {
                             load_ok = false;
                             break;
@@ -12566,6 +12696,9 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
                     }
                     resident_arc = Some(arc);
                     resident_rows = target_rows;
+                    if precompute_ss {
+                        precomputed_resident_ss = Some(upload_sum_ss);
+                    }
                     upload_secs = t_upload.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
                 }
             }
@@ -12592,8 +12725,9 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
     let mut stream_rel_buf = Vec::<usize>::new();
     let mut stream_compact_buf = Vec::<u8>::new();
 
-    for chunk_tasks in tasks.chunks(planned_k) {
+    for (chunk_idx, chunk_tasks) in tasks.chunks(planned_k).enumerate() {
         let k = chunk_tasks.len();
+        let task_offset = chunk_idx.saturating_mul(planned_k);
         let t_ss = stage_timing.then(Instant::now);
         let mut train_mults: Vec<Vec<u32>> = Vec::with_capacity(k);
         let mut ss_plans: Vec<Option<crate::bed2bit_gpu::Bit2SubsetCountPlan>> =
@@ -12613,16 +12747,20 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
         let mut sum_ss_list: Vec<f64> = vec![0.0_f64; k];
         let mut ss_ok = true;
         if let Some(ref resident) = resident_arc {
-            let mut flat_mults = Vec::with_capacity(k.saturating_mul(padded_n));
-            for mult in &train_mults {
-                flat_mults.extend_from_slice(mult);
-            }
-            match ctx.resident_ss_batch_f64(resident, &flat_mults, k, true) {
-                Ok(ss_vals) => {
-                    sum_ss_list = ss_vals;
+            if let Some(ref pre_ss) = precomputed_resident_ss {
+                sum_ss_list.copy_from_slice(&pre_ss[task_offset..task_offset + k]);
+            } else {
+                let mut flat_mults = Vec::with_capacity(k.saturating_mul(padded_n));
+                for mult in &train_mults {
+                    flat_mults.extend_from_slice(mult);
                 }
-                Err(_) => {
-                    ss_ok = false;
+                match ctx.resident_ss_batch_f64(resident, &flat_mults, k, true) {
+                    Ok(ss_vals) => {
+                        sum_ss_list = ss_vals;
+                    }
+                    Err(_) => {
+                        ss_ok = false;
+                    }
                 }
             }
         }
@@ -12632,6 +12770,7 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
         if !ss_ok {
             resident_arc = None;
             resident_rows = 0;
+            precomputed_resident_ss = None;
             need_stream_tail = true;
             clear_rrblup_gpu_resident_cache();
             fallback_count += 1;

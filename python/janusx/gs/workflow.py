@@ -385,6 +385,8 @@ _RRBLUP_PCG_THREAD_POLICY_DEFAULT = _default_rrblup_pcg_thread_policy()
 
 
 def _rrblup_vc_method_display(name: object) -> str:
+    if name is None:
+        return ""
     txt = str(name).strip()
     if txt == "":
         return ""
@@ -17517,6 +17519,8 @@ def _run_methods_parallel(
                             stage_starts[stage_key] = time.perf_counter()
                             if stage_key == "cv" and cv_total > 0:
                                 task_rep.progress(cv_done_folds, cv_total, stage=sname)
+                            elif stage_key == "joint_pcg":
+                                task_rep.begin_stage("PCG (staging)")
                             else:
                                 task_rep.begin_stage(sname)
                         elif action == "end":
@@ -17579,13 +17583,25 @@ def _run_methods_parallel(
                                 task_rep.progress(min(it, tot), tot, stage=st_txt, kind="bounded")
                             else:
                                 task_rep.begin_stage(st_txt)
+                        elif ev == "pcg_lambda_vc_start":
+                            vc_lbl = _rrblup_vc_method_display(payload.get("vc_method")) or "REML"
+                            task_rep.begin_stage(vc_lbl)
+                        elif ev in {"pcg_lambda_subsample_start", "pcg_lambda_subsample_iter"}:
+                            vc_lbl = _rrblup_vc_method_display(payload.get("vc_method")) or "Sub/REML"
+                            it = int(payload.get("iter", 0) or 0)
+                            tot = int(payload.get("total", payload.get("repeats", 0)) or 0)
+                            if tot > 0:
+                                task_rep.progress(min(it, tot), tot, stage=vc_lbl, kind="bounded")
+                            else:
+                                task_rep.begin_stage(vc_lbl)
                         elif ev in {"lambda_start", "lambda_iter"}:
+                            vc_lbl = _rrblup_vc_method_display(payload.get("vc_method")) or "REML"
                             it = int(payload.get("iter", 0) or 0)
                             tot = int(payload.get("total", 0) or 0)
                             if tot > 0:
-                                task_rep.progress(min(it, tot), tot, stage="Lambda", kind="bounded")
+                                task_rep.progress(min(it, tot), tot, stage=vc_lbl, kind="bounded")
                             else:
-                                task_rep.begin_stage("Lambda")
+                                task_rep.begin_stage(vc_lbl)
 
                     (
                         method_call,

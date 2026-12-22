@@ -5713,33 +5713,28 @@ impl MflmmPreparedState {
         .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(f64::INFINITY);
-    // Default: exact denominator verification is disabled (zero refinement by default).
-    // Optional opt-in via JANUSX_MFLMM_EXACT_DENOM_THRESH:
+    // Default: automatic exact denominator refinement (0.0 if m_total <= 2048 else 6.63).
+    // Override via JANUSX_MFLMM_EXACT_DENOM_THRESH:
     //   "0" | "false" | "no" | "off" => disabled (f64::INFINITY)
     //   "all" => 0.0 (refine all variants)
-    //   "1" | "true" | "yes" | "auto" => 0.0 if m_total <= 2048 else 6.63
+    //   "" | "1" | "true" | "yes" | "auto" => 0.0 if m_total <= 2048 else 6.63
     //   positive finite float => explicit chi2 threshold
+    let auto_exact_denom_thresh: f64 = if m_total <= 2048 { 0.0 } else { 6.63 };
     let exact_denom_thresh_opt: f64 = match std::env::var("JANUSX_MFLMM_EXACT_DENOM_THRESH") {
         Ok(raw) => {
             let trimmed = raw.trim();
             let low = trimmed.to_ascii_lowercase();
             match low.as_str() {
-                "" | "0" | "false" | "no" | "off" => f64::INFINITY,
+                "0" | "false" | "no" | "off" => f64::INFINITY,
                 "all" => 0.0,
-                "1" | "true" | "yes" | "auto" => {
-                    if m_total <= 2048 {
-                        0.0
-                    } else {
-                        6.63
-                    }
-                }
+                "" | "1" | "true" | "yes" | "auto" => auto_exact_denom_thresh,
                 _ => match trimmed.parse::<f64>() {
                     Ok(v) if v.is_finite() && v > 0.0 => v,
-                    _ => f64::INFINITY,
+                    _ => auto_exact_denom_thresh,
                 },
             }
         }
-        Err(_) => f64::INFINITY,
+        Err(_) => auto_exact_denom_thresh,
     };
     let mut gpu_scan_used = false;
     let mut gpu_async_used = false;
@@ -9664,7 +9659,7 @@ mod tests {
             rows
         };
 
-        // Run DEFAULT approximate spectral denominator path (NO refinement).
+        // Compare explicit opt-out (NO refinement) against DEFAULT auto exact-denominator refinement.
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let prev_ref = std::env::var("JANUSX_MFLMM_REFINE_THRESH").ok();
         let prev_gpu = std::env::var("JANUSX_DISABLE_GPU").ok();
@@ -9672,7 +9667,7 @@ mod tests {
         std::env::set_var("JANUSX_DISABLE_GPU", "1");
 
         let prev_exact = std::env::var("JANUSX_MFLMM_EXACT_DENOM_THRESH").ok();
-        std::env::remove_var("JANUSX_MFLMM_EXACT_DENOM_THRESH");
+        std::env::set_var("JANUSX_MFLMM_EXACT_DENOM_THRESH", "0");
 
         let out_loco = tmp_dir.join("loco_approx.tsv");
         let sum_loco = run_mflmm_bed_to_tsv(
@@ -9691,9 +9686,9 @@ mod tests {
             200,
             1,
         )
-        .expect("default approx LOCO MFLMM failed");
+        .expect("opt-out approx LOCO MFLMM failed");
 
-        std::env::set_var("JANUSX_MFLMM_EXACT_DENOM_THRESH", "auto");
+        std::env::remove_var("JANUSX_MFLMM_EXACT_DENOM_THRESH");
         let out_loco_exact = tmp_dir.join("loco_exact_denom.tsv");
         let sum_loco_exact = run_mflmm_bed_to_tsv(
             prefix.to_str().unwrap(),
@@ -9711,7 +9706,7 @@ mod tests {
             200,
             1,
         )
-        .expect("auto exact_denom LOCO MFLMM failed");
+        .expect("default auto exact_denom LOCO MFLMM failed");
 
         match prev_exact {
             Some(v) => std::env::set_var("JANUSX_MFLMM_EXACT_DENOM_THRESH", v),
@@ -9729,11 +9724,11 @@ mod tests {
 
         assert_eq!(
             sum_loco.refine_requested, 0,
-            "default MFLMM LOCO should perform 0 refinements"
+            "JANUSX_MFLMM_EXACT_DENOM_THRESH=0 should perform 0 refinements"
         );
         assert!(
             sum_loco_exact.refine_requested > 0,
-            "JANUSX_MFLMM_EXACT_DENOM_THRESH=auto should request exact denom refinements"
+            "default MFLMM LOCO should automatically request exact denom refinements"
         );
 
         let ref_chr1 = dense_gls_for_chr(sum_loco.delta, Some(1));

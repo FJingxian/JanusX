@@ -3847,10 +3847,15 @@ pub fn grm_stream_bed_f32<'py>(
             let total_t0 = Instant::now();
             let mut decode_secs = 0.0_f64;
             let mut gemm_secs = 0.0_f64;
+            let pipeline_overlap = overlap_enabled && (total_threads > 1) && (n_total > row_step);
             let mut grm = Vec::<f64>::with_capacity(n_samples * n_samples);
             let grm_ptr = grm.as_mut_ptr();
             let mut block_a = vec![0.0_f32; row_step * n_samples];
-            let mut block_b = vec![0.0_f32; row_step * n_samples];
+            let mut block_b = if pipeline_overlap {
+                vec![0.0_f32; row_step * n_samples]
+            } else {
+                Vec::new()
+            };
             let mut grm_tmp = vec![0.0_f32; n_samples * n_samples];
             let mut eff_m = 0usize;
             let mut scanned = 0usize;
@@ -3863,7 +3868,6 @@ pub fn grm_stream_bed_f32<'py>(
             };
             let progress_phase2_cap = progress_pre_final_cap;
             let eps = 1e-12_f32;
-            let pipeline_overlap = overlap_enabled && (total_threads > 1) && (n_total > row_step);
             let mut use_a = true;
             let mut is_first_block = true;
             let mut accum_mode_runtime = accum_mode;
@@ -4235,57 +4239,27 @@ pub fn grm_stream_bed_f32<'py>(
                     gemm_secs += gemm_t0.elapsed().as_secs_f64();
                     if !cur_eof {
                         let decode_t0 = Instant::now();
+                        // Reachable only when `!pipeline_overlap`; reuse `block_a` directly
+                        // so non-pipelined runs keep the single-buffer memory savings.
                         next_meta = if stream_prestat_core {
                             let ps = prestats
                                 .as_ref()
                                 .ok_or_else(|| "missing pre-stat cache".to_string())?;
-                            if use_a {
-                                let (rows, scanned_now, eof_now) =
-                                    decode_grm_stream_block_prepared_into_f32(
-                                        &it,
-                                        &mut block_b,
-                                        row_step,
-                                        n_samples,
-                                        &ps.keep_indices,
-                                        &ps.prepared_rows,
-                                        &mut prepared_cursor,
-                                        &mut prepared_raw_scanned,
-                                        n_total,
-                                        parallel_decode,
-                                        decode_pool.as_ref(),
-                                    );
-                                (rows, scanned_now, 0.0_f64, eof_now)
-                            } else {
-                                let (rows, scanned_now, eof_now) =
-                                    decode_grm_stream_block_prepared_into_f32(
-                                        &it,
-                                        &mut block_a,
-                                        row_step,
-                                        n_samples,
-                                        &ps.keep_indices,
-                                        &ps.prepared_rows,
-                                        &mut prepared_cursor,
-                                        &mut prepared_raw_scanned,
-                                        n_total,
-                                        parallel_decode,
-                                        decode_pool.as_ref(),
-                                    );
-                                (rows, scanned_now, 0.0_f64, eof_now)
-                            }
-                        } else if use_a {
-                            decode_grm_stream_block_dispatch_f32(
-                                &mut it,
-                                &mut block_b,
-                                row_step,
-                                n_samples,
-                                method,
-                                maf_thr,
-                                miss_thr,
-                                eps,
-                                parallel_decode,
-                                decode_batch_rows,
-                                decode_pool.as_ref(),
-                            )
+                            let (rows, scanned_now, eof_now) =
+                                decode_grm_stream_block_prepared_into_f32(
+                                    &it,
+                                    &mut block_a,
+                                    row_step,
+                                    n_samples,
+                                    &ps.keep_indices,
+                                    &ps.prepared_rows,
+                                    &mut prepared_cursor,
+                                    &mut prepared_raw_scanned,
+                                    n_total,
+                                    parallel_decode,
+                                    decode_pool.as_ref(),
+                                );
+                            (rows, scanned_now, 0.0_f64, eof_now)
                         } else {
                             decode_grm_stream_block_dispatch_f32(
                                 &mut it,
@@ -4340,7 +4314,9 @@ pub fn grm_stream_bed_f32<'py>(
                     break;
                 }
                 (cur_rows, cur_scanned, cur_varsum, cur_eof) = next_meta;
-                use_a = !use_a;
+                if pipeline_overlap {
+                    use_a = !use_a;
+                }
             }
 
             if eff_m == 0 {
@@ -4407,6 +4383,7 @@ threads_total={}, decode_threads={}, blas_threads={}, overlap={}, par_decode={},
                 &mut last_notified,
                 true,
             )?;
+            drop(it);
             drop(grm_tmp);
             drop(block_a);
             drop(block_b);

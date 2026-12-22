@@ -3984,13 +3984,17 @@ def load_or_build_grm_with_cache(
                     preloaded_packed=preloaded_packed,
                     cache_write_path=tmp_grm,
                 )
+                grm_chunk_size = max(
+                    1,
+                    min(int(chunk_size), int(_GWAS_AUTO_MEM_GRM_BLOCK_ROWS)),
+                )
                 grm, eff_m = build_grm_streaming(
                     genofile=genofile_for_grm,
                     n_samples=n_samples,
                     n_snps=n_snps,
                     maf_threshold=maf_threshold,
                     max_missing_rate=max_missing_rate,
-                    chunk_size=chunk_size,
+                    chunk_size=grm_chunk_size,
                     method=method_int,
                     mmap_window_mb=_common_resolve_decode_mmap_window_mb(
                         genofile_for_grm,
@@ -4033,6 +4037,8 @@ def load_or_build_grm_with_cache(
                 pd.Series(ids).to_csv(tmp_id, sep="\t", index=False, header=False)
                 _replace_file_with_retry(tmp_id, id_path)
                 grm_ids = ids
+                grm = None
+                _common_reclaim_process_memory()
                 grm = np.load(grm_path, mmap_mode='r')
                 if grm.ndim != 2 or grm.shape[0] != grm.shape[1]:
                     raise ValueError(f"GRM must be square; got shape={grm.shape}")

@@ -2311,19 +2311,19 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
             gpu_ok_chunks,
             gpu_fallback_chunks,
         );
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "LM BED timing (windowed): decode={decode_s:.3}s ({:.1}%), projection={proj_s:.3}s ({:.1}%), association={assoc_s:.3}s ({:.1}%), tsv={tsv_s:.3}s ({:.1}%), total={total_s:.3}s, rows_scanned={n_snps}, rows_written={written_total}, n={n}, rhs_cols={rhs_cols}, chunk_size={scan_chunk_snps}, bed2bit_gpu={gpu_tag}, threads={threads}",
             decode_s * 100.0 / total_s,
             proj_s * 100.0 / total_s,
             assoc_s * 100.0 / total_s,
             tsv_s * 100.0 / total_s,
-        );
-        eprintln!(
+        ));
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "LM BED producer: bed_io={bed_io_s:.3}s, qc={qc_s:.3}s, bim_io={bim_io_s:.3}s, bim_parse={bim_parse_s:.3}s, pack={pack_s:.3}s, total={decode_s:.3}s, chunks={chunks}, gpu_packed={use_gpu_packed}",
-        );
-        eprintln!(
+        ));
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "LM BED projection: lut={lut_s:.3}s, gpu={gpu_s:.3}s, cpu={cpu_s:.3}s, total={proj_s:.3}s",
-        );
+        ));
     }
     Ok((kept_total, n_snps))
 }
@@ -3191,7 +3191,7 @@ pub(crate) fn lm_stream_bed_additive_prepared_unified(
             gpu_ok_chunks,
             gpu_fallback_chunks,
         );
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "LM BED timing (prepared): bim={bim_s:.3}s ({:.1}%), bed={bed_s:.3}s ({:.1}%), lut={lut_s:.3}s ({:.1}%), gpu={gpu_s:.3}s ({:.1}%), cpu={cpu_s:.3}s ({:.1}%), assoc={assoc_s:.3}s ({:.1}%), tsv={tsv_s:.3}s ({:.1}%), total={total_s:.3}s, rows={total_scan_units}, written={written_total}, n={n}, rhs_cols={rhs_add_cols}, chunk_size={scan_block_rows}, chunks={prep_chunks}, bed2bit_gpu={gpu_tag}, threads={threads}",
             bim_s * 100.0 / total_s,
             bed_s * 100.0 / total_s,
@@ -3200,7 +3200,7 @@ pub(crate) fn lm_stream_bed_additive_prepared_unified(
             cpu_s * 100.0 / total_s,
             assoc_s * 100.0 / total_s,
             tsv_s * 100.0 / total_s,
-        );
+        ));
     }
     Ok((kept_total, total_scan_units))
 }

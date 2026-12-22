@@ -791,7 +791,7 @@ impl GrmIntDenseContext {
                     Ok(ctx_opt) => ctx_opt,
                     Err(err) => {
                         if super::garfield_stage_profile_enabled() {
-                            eprintln!("[GRM-INT-CUDA] init fallback to CPU: {err}");
+                            crate::bed2bit_gpu::emit_native_notice("info", &format!("[GRM-INT-CUDA] init fallback to CPU: {err}"));
                         }
                         None
                     }
@@ -1106,7 +1106,7 @@ pub(crate) fn grm_int_interaction_scores_packed_with_context(
                     }
                     Err(err) => {
                         if super::garfield_stage_profile_enabled() {
-                            eprintln!("[GRM-INT-CUDA] batch fallback to CPU: {err}");
+                            crate::bed2bit_gpu::emit_native_notice("info", &format!("[GRM-INT-CUDA] batch fallback to CPU: {err}"));
                         }
                     }
                 }
@@ -3079,10 +3079,10 @@ fn candidate_au_microbench_if_requested(
         .map(|sample| sample.workspace_bytes)
         .max()
         .unwrap_or(0);
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "CANDIDATE_AU_MICROBENCH kernel={kernel:?} n={n_samples} m_u={n_unique} candidates={} warmup=1 repeats={repeats} median_seconds={median_seconds:.9} mad_seconds={mad_seconds:.9} samples_seconds={:?} median_validation={validation_median:.9} median_allocation={allocation_median:.9} median_xz={materialization_median:.9} median_AH_gemm={gemm_median:.9} median_candidate_lookup={lookup_median:.9} median_copy={copy_median:.9} max_workspace_bytes={workspace_bytes} max_repeat_bitwise_diffs={max_bitwise_diffs} max_repeat_abs_error={max_abs_error:.17e}",
         pair_i.len(), measured,
-    );
+    ));
     Ok(())
 }
 
@@ -3647,10 +3647,10 @@ fn candidate_rerank_from_encoded_unique(
                 }
             }
         }
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "CANDIDATE_AU_AUDIT kernel={au_kernel:?} n={n_samples} m_u={n_unique} K={} topK={compared_top_k} bitwise_diff_a12={audit_bitwise_a12} bitwise_diff_u0={audit_bitwise_u0} bitwise_diff_u1={audit_bitwise_u1} max_abs_a12={audit_max_a12:.17e} max_abs_u0={audit_max_u0:.17e} max_abs_u1={audit_max_u1:.17e} max_abs_q={audit_max_q:.17e} max_abs_score={audit_max_score:.17e} finite_channel_diff={audit_finite_channel_diff} best_channel_diff={audit_best_channel_diff} topK_overlap={overlap} max_rank_shift={max_rank_shift} cutoff_membership_changes={changed_membership} substantive_cutoff_changes={substantive_cutoff_changes} top_union_inversions={top_union_inversions} substantive_top_union_inversions={substantive_top_union_inversions}",
             order.len(),
-        );
+        ));
     }
     let topk_seconds = topk_started.elapsed().as_secs_f64();
 
@@ -4418,12 +4418,12 @@ fn candidate_rerank_exact_packed_with_py_trusted_kernel(
         } else {
             pair_set.input_duplicate_count as f64 / k_raw as f64
         };
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "CANDIDATE_AU_PROFILE n={n_samples} m_u={m_u} K_raw={k_raw} K_unique={k_unique} duplicate={} duplicate_fraction={duplicate_fraction:.8} self_pairs={} density={density:.8} W_A={w_a} support_q0_q50_q90_q99_max={support_quantiles:?} intersection_sum={intersection_sum} intersection_q0_q50_q90_q99_max={intersection_quantiles:?} W_B={blas_work} B_extra_workspace_bytes={blas_workspace} marker_first={} marker_last={}",
             pair_set.input_duplicate_count,
             pair_set.input_self_count, unique_markers.first().copied().unwrap_or(0),
             unique_markers.last().copied().unwrap_or(0),
-        );
+        ));
     }
     let endpoint_prepare_seconds = endpoint_prepare_started.elapsed().as_secs_f64();
     let mincell = mincell_q_kernel_for_packed_pairs(

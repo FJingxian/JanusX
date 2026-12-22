@@ -194,10 +194,10 @@ impl CovarianceMetric {
         let cholesky_profile = std::env::var_os("JX_CT_PROFILE").map(|_| Instant::now());
         let cholesky = cholesky_relative(&mut lower, n);
         if let Some(started) = cholesky_profile {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "CT_PROFILE covariance_cholesky_seconds={:.6}",
                 started.elapsed().as_secs_f64()
-            );
+            ));
         }
         cholesky.ok_or_else(|| {
             "covariance matrix is not positive definite at its numerical scale".to_string()

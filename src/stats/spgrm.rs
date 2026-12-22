@@ -984,13 +984,13 @@ fn spgrm_emit_timing_summary(
     row_step: usize,
     timing: &SpgrmStageTiming,
 ) {
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "spgrm timing [{mode}] n_use={n_use} m={m} sample_step={sample_step} row_step={row_step} decode_sum={:.3}s gemm_sum={:.3}s threshold_sum={:.3}s spill={:.3}s",
         spgrm_stage_secs(timing.decode_ns()),
         spgrm_stage_secs(timing.gemm_ns()),
         spgrm_stage_secs(timing.threshold_ns()),
         spgrm_stage_secs(timing.spill_ns()),
-    );
+    ));
 }
 
 #[inline]
@@ -4144,12 +4144,12 @@ fn spgrm_try_gpu_stream_gram_f64(
         prep_secs += prep_dt;
         if let Err(err) = gpu_res {
             if stage_timing || crate::stats_common::env_truthy("JX_GWAS_TIMING") {
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "[spgrm] mode={} bed2bit_gpu=cpu({}_fallback=1) reason={}",
                     tag,
                     gpu_ctx.backend_tag(),
                     err
-                );
+                ));
             }
             return Ok(None);
         }
@@ -4172,12 +4172,12 @@ fn spgrm_try_gpu_stream_gram_f64(
     let fin_t0 = Instant::now();
     if let Err(err) = accum.finish(&mut grm) {
         if stage_timing || crate::stats_common::env_truthy("JX_GWAS_TIMING") {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "[spgrm] mode={} bed2bit_gpu=cpu({}_fallback=1) reason={}",
                 tag,
                 gpu_ctx.backend_tag(),
                 err
-            );
+            ));
         }
         return Ok(None);
     }
@@ -4186,7 +4186,7 @@ fn spgrm_try_gpu_stream_gram_f64(
     if stage_timing || crate::stats_common::env_truthy("JX_GWAS_TIMING") {
         let gpu_tag =
             crate::bed2bit_gpu::format_gpu_exec_tag(Some(gpu_ctx.backend_tag()), gpu_chunks, 0);
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "[spgrm] mode={} bed2bit_gpu={} prec={} flush={} prep={:.3}s gpu={:.3}s total={:.3}s n={} m={} chunk_rows={}",
             tag,
             gpu_tag,
@@ -4198,7 +4198,7 @@ fn spgrm_try_gpu_stream_gram_f64(
             n_use,
             m,
             chunk_rows,
-        );
+        ));
     }
     Ok(Some(grm))
 }

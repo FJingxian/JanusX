@@ -148,9 +148,9 @@ fn emit_sparse_factor_timing(
     parallelism: &str,
 ) {
     let other_secs = (total_secs - prep_secs - numeric_secs - logdet_secs - cleanup_secs).max(0.0);
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "Sparse factor timing: stage={stage}, prep={prep_secs:.3}s, numeric={numeric_secs:.3}s, logdet={logdet_secs:.3}s, cleanup={cleanup_secs:.3}s, other={other_secs:.3}s, total={total_secs:.3}s, n={n}, a_nnz={a_nnz}, factor_nnz={factor_nnz}, diag_n={diag_n}, parallelism={parallelism}",
-    );
+    ));
 }
 
 pub(crate) trait SparseGrmCscView {

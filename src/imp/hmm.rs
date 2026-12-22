@@ -1169,12 +1169,12 @@ pub(crate) fn forward_backward_for_em_pair_with_workspace(
     )?;
     if let Some(started) = hmm_started {
         let hmm_elapsed = started.elapsed();
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_EM_PAIR_PROFILE cache_s={:.6} hmm_s={:.6} total_s={:.6}",
             cache_elapsed.as_secs_f64(),
             hmm_elapsed.as_secs_f64(),
             cache_elapsed.as_secs_f64() + hmm_elapsed.as_secs_f64(),
-        );
+        ));
     }
     Ok(stats)
 }
@@ -1743,7 +1743,7 @@ fn beagle_em_parameter_stats_pair_from_cache(
     }
     if let Some(started) = reduce_started {
         let reduce_elapsed = started.elapsed();
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_EM_HMM_PROFILE forward_s={:.6} backward_s={:.6} stats_s={:.6} moments_s={:.6} reduce_s={:.6} total_s={:.6}",
             forward_elapsed.as_secs_f64(),
             backward_elapsed.as_secs_f64(),
@@ -1753,7 +1753,7 @@ fn beagle_em_parameter_stats_pair_from_cache(
             forward_elapsed.as_secs_f64()
                 + moments_elapsed.as_secs_f64()
                 + reduce_elapsed.as_secs_f64(),
-        );
+        ));
     }
     Ok((stats[0], stats[1]))
 }
@@ -2666,7 +2666,7 @@ where
     debug_assert!(selected_backward_index.is_none());
     let backward_elapsed = backward_started.elapsed();
     if profile_hmm {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_HMM_PROFILE selected=2 markers={n_markers} states={} anchors={} forward_s={:.6} callback_s={:.6} backward_s={:.6} total_s={:.6}",
             states_count0 + states_count1,
             selected_markers.len(),
@@ -2674,7 +2674,7 @@ where
             callback_elapsed.as_secs_f64(),
             backward_elapsed.as_secs_f64(),
             profile_started.elapsed().as_secs_f64(),
-        );
+        ));
     }
     Ok(PosteriorWindow {
         allele_probabilities: Vec::new(),
@@ -3770,13 +3770,13 @@ where
     }
     let backward_elapsed = backward_started.elapsed();
     if profile_hmm {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_HMM_PROFILE dense=1 markers={n_markers} states={n_states} forward_s={:.6} callback_s={:.6} backward_s={:.6} total_s={:.6}",
             forward_elapsed.as_secs_f64(),
             callback_elapsed.as_secs_f64(),
             backward_elapsed.as_secs_f64(),
             profile_started.elapsed().as_secs_f64(),
-        );
+        ));
     }
     Ok(PosteriorWindow {
         allele_probabilities: Vec::new(),
@@ -4385,13 +4385,13 @@ where
     }
     let backward_elapsed = backward_started.elapsed();
     if profile_hmm {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_HMM_PROFILE markers={n_markers} states={n_states} stride={checkpoint_stride} checkpoints={checkpoint_count} forward_s={:.6} callback_s={:.6} backward_s={:.6} total_s={:.6}",
             forward_elapsed.as_secs_f64(),
             callback_elapsed.as_secs_f64(),
             backward_elapsed.as_secs_f64(),
             profile_started.elapsed().as_secs_f64(),
-        );
+        ));
     }
     Ok(PosteriorWindow {
         allele_probabilities,

@@ -306,7 +306,7 @@ impl ImpReader {
         if let Ok(indexed) = IndexedBgzfReader::open(path, chunks) {
             *reader = Box::new(BufReader::with_capacity(128 * 1024, indexed));
             if std::env::var_os("JANUSX_IMP_HMM_PROFILE").is_some() {
-                eprintln!("JANUSX_IMP_TARGET_VCF_READER mode=indexed_bgzf");
+                crate::bed2bit_gpu::emit_native_notice("info", &format!("JANUSX_IMP_TARGET_VCF_READER mode=indexed_bgzf"));
             }
         }
     }

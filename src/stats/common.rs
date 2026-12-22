@@ -722,7 +722,7 @@ pub(crate) fn emit_gwas_stage_timing(r: &GwasStageTimingReport<'_>) {
         Some(pm) => format!("panel_mode={} scan_mode={}", pm, r.gpu_mode),
         None => format!("mode={}", r.gpu_mode),
     };
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "[GWAS-TIMING] engine={} path={} gpu={} {} io_async={} gpu_async={} n={} m={} written={} ok_chunks={} fb_chunks={} decode={} gpu_submit={} gpu_wait={} proj={} assoc={} tsv={} total={:.3}s",
         r.engine,
         r.path,
@@ -742,7 +742,7 @@ pub(crate) fn emit_gwas_stage_timing(r: &GwasStageTimingReport<'_>) {
         format_opt_secs(r.assoc_secs),
         format_opt_secs(r.tsv_secs),
         r.total_secs,
-    );
+    ));
 }
 
 #[cfg(test)]

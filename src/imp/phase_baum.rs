@@ -1571,7 +1571,7 @@ fn update_sample_pair_impl_with_budget(
         detail_forward,
     );
     if let Some(started) = profile_started {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_PHASE_DETAIL window={}:{} sample={} clusters0={} clusters1={} states0={} states1={} clusters_s={:.6} prepare_s={:.6} backward_s={:.6} forward_s={:.6} total_s={:.6}",
             input.chrom,
             input.index,
@@ -1585,7 +1585,7 @@ fn update_sample_pair_impl_with_budget(
             (backward_elapsed - prepare_elapsed).as_secs_f64(),
             (forward_elapsed - backward_elapsed).as_secs_f64(),
             started.elapsed().as_secs_f64(),
-        );
+        ));
     }
     recycle_event_workspace(workspace0, &mut run0);
     recycle_event_workspace(workspace1, &mut run1);
@@ -1894,7 +1894,7 @@ fn prepare_event_sample_from_clusters_with_budget(
     let workspace_elapsed =
         profile_started.map_or(std::time::Duration::ZERO, |start| start.elapsed());
     if let Some(started) = profile_started {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_PHASE_PREPARE_DETAIL sample={} markers={} clusters={} states={} emission_s={:.6} workspace_s={:.6} total_s={:.6}",
             sample,
             input.rows.len(),
@@ -1903,7 +1903,7 @@ fn prepare_event_sample_from_clusters_with_budget(
             emission_elapsed.as_secs_f64(),
             (workspace_elapsed - emission_elapsed).as_secs_f64(),
             started.elapsed().as_secs_f64(),
-        );
+        ));
     }
     Ok(PreparedEventSample {
         sample,
@@ -2549,7 +2549,7 @@ fn forward_begin_cluster(run: &mut PreparedEventSample) -> Result<Option<(bool, 
                 hash.wrapping_mul(31).wrapping_add(value.to_bits() as i32)
             })
         };
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_PAIRED_HMM_EVENT\tSAMPLE={}\tMARKER={}\tSTATES={state_count}\tFORWARD1_HASH={}\tFORWARD2_HASH={}\tBACKWARD1_HASH={}\tBACKWARD2_HASH={}\tNO_SWAP={no_swap:e}\tSWAP={swapped:e}\tSELECTED_SWAP={swap}\tLOG_ODDS={log_odds:.17e}",
             run.sample,
             cluster.start,
@@ -2557,7 +2557,7 @@ fn forward_begin_cluster(run: &mut PreparedEventSample) -> Result<Option<(bool, 
             java_float_hash(&run.alpha[2 * state_count..3 * state_count]),
             java_float_hash(beta0),
             java_float_hash(beta1),
-        );
+        ));
     }
     if run.swap_haps != swap {
         run.phase_swap_count += 1;
@@ -2693,7 +2693,7 @@ fn forward_finish_cluster(
                 hash.wrapping_mul(31)
                     .wrapping_add(panel.haplotypes.allele(marker, state).map_or(-1, i32::from))
             });
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "JANUSX_PAIRED_HMM_MISSING\tWINDOW={}\tSAMPLE={}\tMARKER={marker}\tSTATES={state_count}\tTRANSITION={}\tPANEL_COMPLETE={}\tSTATE_HASH={java_state_hash}\tFORWARD1_HASH={}\tFORWARD2_HASH={}\tBACKWARD1_HASH={}\tBACKWARD2_HASH={}\tPROBABILITIES0={probabilities0:?}\tPROBABILITIES1={probabilities1:?}",
                 input.index,
                 run.sample,
@@ -2711,7 +2711,7 @@ fn forward_finish_cluster(
                 } else {
                     beta1_track
                 }),
-            );
+            ));
         }
         let input_call = input.rows[marker].calls.get(run.sample).unwrap();
         let allele0 = modal_allele(&probabilities0, input, marker);

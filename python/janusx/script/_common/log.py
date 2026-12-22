@@ -834,6 +834,24 @@ def _install_exception_hooks() -> None:
     _EXCEPTION_HOOKS_INSTALLED = True
 
 
+def _emit_log_stderr_warning(message: str) -> None:
+    text = str(message or "").strip()
+    if not text:
+        return
+    try:
+        from .reporting import emit_warning_or_stderr
+
+        emit_warning_or_stderr(text, stderr_prefix="Warning: ")
+        return
+    except Exception:
+        pass
+    try:
+        sys.stderr.write(f"Warning: {text}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
 class NfsSafeFileHandler(logging.FileHandler):
     """Write to local storage and atomically publish snapshots to the target."""
 
@@ -927,11 +945,7 @@ class NfsSafeFileHandler(logging.FileHandler):
         if self._warned_failure:
             return
         self._warned_failure = True
-        try:
-            sys.stderr.write(f"Warning: {message}\n")
-            sys.stderr.flush()
-        except Exception:
-            pass
+        _emit_log_stderr_warning(message)
 
     def _publish_if_due(self) -> None:
         if self.janusx_publish_failed or not self.snapshot_enabled:
@@ -1190,13 +1204,10 @@ def local_log_capture(
         try:
             shutil.copyfile(target, spool)
         except OSError as exc:
-            try:
-                sys.stderr.write(
-                    f"Warning: could not copy the prior log before append; "
-                    f"a fresh capture will be used ({exc}).\n"
-                )
-            except Exception:
-                pass
+            _emit_log_stderr_warning(
+                f"could not copy the prior log before append; "
+                f"a fresh capture will be used ({exc})."
+            )
     stop_snapshot = threading.Event()
     snapshot_failure: list[str] = []
     # The canonical file is also used for optional live snapshots. Advance
@@ -1214,14 +1225,10 @@ def local_log_capture(
                 snapshot_baseline[0] = log_file_fingerprint(spool)
             except Exception as exc:
                 snapshot_failure.append(str(exc))
-                try:
-                    sys.stderr.write(
-                        f"Warning: live log snapshots stopped; local copy is preserved "
-                        f"at {spool} ({exc}).\n"
-                    )
-                    sys.stderr.flush()
-                except Exception:
-                    pass
+                _emit_log_stderr_warning(
+                    f"live log snapshots stopped; local copy is preserved "
+                    f"at {spool} ({exc})."
+                )
                 return
 
     snapshot_thread: threading.Thread | None = None
@@ -1252,38 +1259,27 @@ def local_log_capture(
             elif not snapshots_stopped:
                 raise OSError("live log snapshot is still blocked on the destination")
         except OSError as exc:
-            try:
-                sys.stderr.write(
-                    f"Warning: subprocess log is preserved at {spool} ({exc}).\n"
-                )
-            except Exception:
-                pass
+            _emit_log_stderr_warning(
+                f"subprocess log is preserved at {spool} ({exc})."
+            )
         raise
     else:
         snapshots_stopped = stop_live_snapshots()
         if not snapshots_stopped:
-            try:
-                sys.stderr.write(
-                    f"Warning: log snapshot did not stop cleanly; local copy is preserved "
-                    f"at {spool}.\n"
-                )
-                sys.stderr.flush()
-            except Exception:
-                pass
+            _emit_log_stderr_warning(
+                f"log snapshot did not stop cleanly; local copy is preserved "
+                f"at {spool}."
+            )
             return
         if snapshot_failure:
             return
         try:
             publish_log_spool_stacked(spool, target, snapshot_baseline[0])
         except Exception as exc:
-            try:
-                sys.stderr.write(
-                    f"Warning: could not publish captured log; local copy is preserved "
-                    f"at {spool} ({exc}).\n"
-                )
-                sys.stderr.flush()
-            except Exception:
-                pass
+            _emit_log_stderr_warning(
+                f"could not publish captured log; local copy is preserved "
+                f"at {spool} ({exc})."
+            )
             return
         try:
             os.remove(spool)

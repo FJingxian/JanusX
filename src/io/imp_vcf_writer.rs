@@ -159,10 +159,10 @@ impl BgzfWriter {
         self.sender.take();
         let result = join_bgzf_writer(&self.path, self.handle.take());
         if self.profile_enabled {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "JANUSX_IMP_VCF_BGZF_QUEUE_PROFILE queue_submit_s={:.6}",
                 self.profile_submit_elapsed.as_secs_f64(),
-            );
+            ));
         }
         result
     }
@@ -196,7 +196,7 @@ fn run_bgzf_writer(
         .and_then(|_| output.flush())
         .map_err(|err| format!("finish BGZF output {}: {err}", path.display()))?;
     if let Some(started) = started {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_VCF_BGZF_SINK_PROFILE blocks={} raw_bytes={} encoded_bytes={} compress_s={:.6} output_s={:.6} span_s={:.6}",
             profile.blocks,
             profile.raw_bytes,
@@ -204,7 +204,7 @@ fn run_bgzf_writer(
             profile.compress_elapsed.as_secs_f64(),
             profile.output_elapsed.as_secs_f64(),
             started.elapsed().as_secs_f64(),
-        );
+        ));
     }
     Ok(())
 }
@@ -588,7 +588,7 @@ impl ImpVcfWriter {
             VcfStream::Bgzip(writer) => writer.finish(worker_pool),
         };
         if profile_enabled {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "JANUSX_IMP_VCF_PROFILE rows={} format_s={:.6} format_bytes={} submit_s={:.6} submit_bytes={} buffered_bytes={} finish_s={:.6} total_s={:.6}",
                 rows_written,
                 profile.format_elapsed.as_secs_f64(),
@@ -604,7 +604,7 @@ impl ImpVcfWriter {
                         started.map_or(Duration::ZERO, |started| started.elapsed()),
                     )
                     .as_secs_f64(),
-            );
+            ));
         }
         result
     }

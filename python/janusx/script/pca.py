@@ -48,6 +48,7 @@ import logging
 import re
 import colorsys
 import multiprocessing as mp
+import queue
 import tempfile
 import shutil
 import sys
@@ -83,6 +84,8 @@ from ._common.reporting import (
     Column,
     RunReporter,
     build_rss_stats,
+    emit_warning_or_stderr,
+    get_any_active_run_reporter,
     get_process_rss_bytes,
 )
 from ._common.outprefix import apply_output_prefix_compat
@@ -486,6 +489,53 @@ def _rsvd_worker(
     evec_path: str,
     trace_path: str,
 ) -> None:
+    scope_id = None
+    legacy_capture = False
+    try:
+        begin_scope = getattr(jxrs, "begin_native_warning_capture_scope", None)
+        if callable(begin_scope):
+            scope_id = int(begin_scope())
+        else:
+            set_cap = getattr(jxrs, "set_native_warning_capture", None)
+            if callable(set_cap):
+                set_cap(True)
+                legacy_capture = True
+    except Exception:
+        scope_id = None
+        legacy_capture = False
+
+    def _close_and_drain_notices() -> list[tuple[str, str]]:
+        nonlocal scope_id, legacy_capture
+        items = ()
+        try:
+            if scope_id is not None:
+                sid = scope_id
+                scope_id = None
+                end_scope = getattr(jxrs, "end_native_warning_capture_scope", None)
+                if callable(end_scope):
+                    items = end_scope(sid) or ()
+            elif legacy_capture:
+                legacy_capture = False
+                atomic_end = getattr(jxrs, "end_native_warning_capture_and_drain", None)
+                if callable(atomic_end):
+                    items = atomic_end() or ()
+                else:
+                    drain_fn = getattr(jxrs, "drain_native_warnings", None)
+                    if callable(drain_fn):
+                        items = drain_fn() or ()
+                    set_cap = getattr(jxrs, "set_native_warning_capture", None)
+                    if callable(set_cap):
+                        set_cap(False)
+        except Exception:
+            items = ()
+        out: list[tuple[str, str]] = []
+        for item in items:
+            if isinstance(item, (tuple, list)) and len(item) >= 2:
+                out.append((str(item[0]), str(item[1])))
+            elif item:
+                out.append(("warning", str(item)))
+        return out
+
     try:
         if int(threads) > 0 and hasattr(jxrs, "admx_set_threads"):
             jxrs.admx_set_threads(int(threads))
@@ -511,9 +561,9 @@ def _rsvd_worker(
         np.save(trace_path, np.asarray([float(total_variance)], dtype=np.float64))
         cur_rss, peak_rss = get_process_rss_bytes()
         worker_rss = max(int(cur_rss or 0), int(peak_rss or 0))
-        q.put(("ok", str(worker_rss)))
+        q.put(("ok", str(worker_rss), _close_and_drain_notices()))
     except Exception as e:
-        q.put(("err", str(e)))
+        q.put(("err", str(e), _close_and_drain_notices()))
         raise
 
 
@@ -587,6 +637,26 @@ def _run_rsvd_subprocess(
     try:
         proc.start()
         t0 = time.monotonic()
+        payload = None
+        has_payload = False
+        while True:
+            try:
+                payload = q.get(timeout=0.1)
+                has_payload = True
+                break
+            except queue.Empty:
+                if progress_callback is not None:
+                    try:
+                        progress_callback(max(0.0, time.monotonic() - t0))
+                    except Exception:
+                        pass
+                if not proc.is_alive():
+                    try:
+                        payload = q.get(timeout=0.05)
+                        has_payload = True
+                    except queue.Empty:
+                        pass
+                    break
         while proc.is_alive():
             proc.join(timeout=0.1)
             if progress_callback is not None:
@@ -598,11 +668,28 @@ def _run_rsvd_subprocess(
 
         state = None
         msg = ""
-        try:
-            if not q.empty():
-                state, msg = q.get_nowait()
-        except Exception:
-            state = None
+        notices: list[tuple[str, str]] = []
+        if has_payload and isinstance(payload, (tuple, list)):
+            if len(payload) >= 2:
+                state, msg = payload[0], payload[1]
+            if len(payload) >= 3 and payload[2]:
+                for item in payload[2]:
+                    if isinstance(item, (tuple, list)) and len(item) >= 2:
+                        notices.append((str(item[0]), str(item[1])))
+                    elif item:
+                        notices.append(("warning", str(item)))
+
+        if notices:
+            rep = get_any_active_run_reporter()
+            if rep is not None:
+                rep._dispatch_native_notices(notices)
+            else:
+                for lvl, txt in notices:
+                    if str(lvl).strip().lower() == "info":
+                        sys.stderr.write(f"{txt}\n")
+                        sys.stderr.flush()
+                    else:
+                        emit_warning_or_stderr(txt)
 
         if proc.exitcode != 0:
             if state == "err" and msg:
@@ -637,6 +724,10 @@ def _run_rsvd_subprocess(
             pass
         try:
             q.close()
+        except Exception:
+            pass
+        try:
+            q.join_thread()
         except Exception:
             pass
         shutil.rmtree(tmpdir, ignore_errors=True)

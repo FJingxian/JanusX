@@ -205,7 +205,7 @@ fn emit_he_stage_timing(
     let other_secs =
         (total_secs - train_maf_secs - decode_secs - xmul_secs - xtmul_secs - trace_secs).max(0.0);
     let pct = |x: f64| -> f64 { (x * 100.0) / total };
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "HE stage timing {} batch={}/{} train_maf={:.3}s ({:.1}%) decode={:.3}s ({:.1}%) xmul={:.3}s ({:.1}%) xtmul={:.3}s ({:.1}%) trace={:.3}s ({:.1}%) other={:.3}s ({:.1}%) total={:.3}s bed2bit_gpu={}",
         label,
         batch_done,
@@ -224,7 +224,7 @@ fn emit_he_stage_timing(
         pct(other_secs),
         total_secs,
         gpu_tag,
-    );
+    ));
 }
 
 impl CovariateProjector {

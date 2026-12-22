@@ -212,9 +212,9 @@ fn maybe_write_residualized_approx_sample_debug_tsv(
         match read_fam(prefix) {
             Ok(ids) => Some(ids),
             Err(err) => {
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "SparseLMM approx sample debug: failed to read FAM IDs from {prefix}.fam ({err}); falling back to row/sample indices."
-                );
+                ));
                 None
             }
         }
@@ -271,11 +271,11 @@ fn maybe_write_residualized_approx_sample_debug_tsv(
     writer
         .flush()
         .map_err(|e| format!("flush approx sample debug TSV {}: {e}", out_path.display()))?;
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "SparseLMM approx sample debug: wrote {} rows to {}",
         y.len(),
         out_path.display()
-    );
+    ));
     Ok(())
 }
 
@@ -1121,7 +1121,7 @@ impl ResidualizedApproxNullFit {
             } else {
                 f64::NAN
             };
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "SparseLMM approx gamma debug: raw_centered_mean={:.9e}, raw_centered_ratio_of_sums={:.9e}, fastgwa_null_mean={:.9e}, scale_correction={:.9e}, raw_centered_mean_scaled={:.9e}, raw_centered_ratio_of_sums_scaled={:.9e}, fastgwa_null_mean_scaled={:.9e}, raw_centered_used={}, fastgwa_null_used={}, selected={}, selected_used={}",
                 raw_mean,
                 raw_ratio_of_sums,
@@ -1134,7 +1134,7 @@ impl ResidualizedApproxNullFit {
                 n_used,
                 if use_fastgwa_nulls { "fastgwa_null" } else { "all_valid_raw_centered" },
                 gamma_n_used,
-            );
+            ));
         }
         Ok((gamma_mean * self.gamma_scale_correction, gamma_n_used))
     }

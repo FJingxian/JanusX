@@ -2032,7 +2032,7 @@ fn impute_window_with_output(
             if let (Some(profile_started), Some(finalize_started)) =
                 (profile_started, finalize_started)
             {
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "JANUSX_IMP_IMPUTE_PROFILE window={}:{} markers={} posterior_projection_markers={posterior_projection_markers} direct_target_markers={direct_target_markers} target_samples={} batch_size={} reference_index_s={:.6} output_setup_s={:.6} posterior_s=0.000000 assembly_s={:.6} finalize_s={:.6} total_s={:.6} direct_target_fast_path=true streamed=true",
                     target.chrom,
                     target.index,
@@ -2044,7 +2044,7 @@ fn impute_window_with_output(
                     assembly_elapsed.as_secs_f64(),
                     finalize_started.elapsed().as_secs_f64(),
                     profile_started.elapsed().as_secs_f64(),
-                );
+                ));
             }
             return Ok(ImputedWindow { rows: Vec::new() });
         }
@@ -2082,7 +2082,7 @@ fn impute_window_with_output(
         let finalize_started = profile_impute.then(Instant::now);
         if let (Some(profile_started), Some(finalize_started)) = (profile_started, finalize_started)
         {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "JANUSX_IMP_IMPUTE_PROFILE window={}:{} markers={} posterior_projection_markers={posterior_projection_markers} direct_target_markers={direct_target_markers} target_samples={} batch_size={} reference_index_s={:.6} output_setup_s={:.6} posterior_s=0.000000 assembly_s={:.6} finalize_s={:.6} total_s={:.6} direct_target_fast_path=true",
                 target.chrom,
                 target.index,
@@ -2094,7 +2094,7 @@ fn impute_window_with_output(
                 assembly_elapsed.as_secs_f64(),
                 finalize_started.elapsed().as_secs_f64(),
                 profile_started.elapsed().as_secs_f64(),
-            );
+            ));
         }
         return Ok(ImputedWindow { rows: output_rows });
     }
@@ -2611,7 +2611,7 @@ fn impute_window_with_output(
         debug_assert_eq!(output_start, metadata.len());
         if let (Some(profile_started), Some(finalize_started)) = (profile_started, finalize_started)
         {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "JANUSX_IMP_IMPUTE_PROFILE window={}:{} markers={} posterior_projection_markers={posterior_projection_markers} direct_target_markers={direct_target_markers} target_samples={} batch_size={batch_size} reference_index_s={:.6} output_setup_s={:.6} posterior_s={:.6} assembly_s={:.6} finalize_s={:.6} total_s={:.6} streamed=true",
                 target.chrom,
                 target.index,
@@ -2623,7 +2623,7 @@ fn impute_window_with_output(
                 assembly_elapsed.as_secs_f64(),
                 finalize_started.elapsed().as_secs_f64(),
                 profile_started.elapsed().as_secs_f64(),
-            );
+            ));
         }
         return Ok(ImputedWindow { rows: Vec::new() });
     }
@@ -2643,7 +2643,7 @@ fn impute_window_with_output(
         }
     }
     if let (Some(profile_started), Some(finalize_started)) = (profile_started, finalize_started) {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_IMPUTE_PROFILE window={}:{} markers={} posterior_projection_markers={posterior_projection_markers} direct_target_markers={direct_target_markers} target_samples={} batch_size={batch_size} reference_index_s={:.6} output_setup_s={:.6} posterior_s={:.6} assembly_s={:.6} finalize_s={:.6} total_s={:.6}",
             target.chrom,
             target.index,
@@ -2655,7 +2655,7 @@ fn impute_window_with_output(
             assembly_elapsed.as_secs_f64(),
             finalize_started.elapsed().as_secs_f64(),
             profile_started.elapsed().as_secs_f64(),
-        );
+        ));
     }
     Ok(ImputedWindow { rows: output_rows })
 }
@@ -2768,7 +2768,7 @@ fn emit_imputation_state_accounting(
     } else {
         target_samples.saturating_mul(2)
     };
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "JANUSX_IMP_STATE_ACCOUNTING_PROFILE window={}:{} target_markers={} target_observed_markers={} target_fully_masked_markers={} target_observed_gt={} target_masked_gt={} target_partial_gt={} output_markers={} reference_only_markers={} imputation_haplotypes={} hap0_cluster_state_updates={} hap1_cluster_state_updates={} hap0_posterior_markers={} hap1_posterior_markers={} shared_alignment_passes=1 shared_cluster_plans=1 shared_emission_code_indices=1",
         target.chrom,
         target.index,
@@ -2785,7 +2785,7 @@ fn emit_imputation_state_accounting(
         haplotype_stats[1].cluster_state_updates,
         haplotype_stats[0].posterior_markers,
         haplotype_stats[1].posterior_markers,
-    );
+    ));
 }
 
 struct HaplotypeScratch {
@@ -2910,7 +2910,7 @@ fn sample_haplotype_posterior(
     )?;
     let hmm_elapsed = hmm_started.map_or(Duration::ZERO, |started| started.elapsed());
     if let Some(started) = total_started {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_HAPLOTYPE_PROFILE window={}:{} sample={sample} haplotype={haplotype} query_s={:.6} mosaic_s={:.6} cluster_s={:.6} hmm_s={:.6} total_s={:.6}",
             target.chrom,
             target.index,
@@ -2919,7 +2919,7 @@ fn sample_haplotype_posterior(
             cluster_elapsed.as_secs_f64(),
             hmm_elapsed.as_secs_f64(),
             started.elapsed().as_secs_f64(),
-        );
+        ));
     }
     Ok(HaplotypePosteriorStats {
         cluster_state_updates,
@@ -4016,7 +4016,7 @@ fn interpolated_haplotype_posteriors(
         }
     }
     if profile_projection {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_PROJECTION_PROFILE complete_markers={complete_gap_markers} incomplete_markers={incomplete_gap_markers} skipped_target_markers={skipped_target_markers} clusters={} retained_projection_clusters={retained_projection_cluster_count} mean_active_states={:.3} observed_s={:.6} donor_lookup_s={:.6} fused_s={:.6} fallback_pack_s={:.6} fallback_probability_s={:.6}",
             observations.n_markers,
             active_state_sum as f64 / observations.n_markers as f64,
@@ -4025,7 +4025,7 @@ fn interpolated_haplotype_posteriors(
             projection_fused_elapsed.as_secs_f64(),
             projection_pack_elapsed.as_secs_f64(),
             projection_probability_elapsed.as_secs_f64(),
-        );
+        ));
     }
     Ok(())
 }

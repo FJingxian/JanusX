@@ -3128,7 +3128,7 @@ pub fn grm_jhibd_f32<'py>(
             )?;
             if stage_timing {
                 let total_secs = total_t0.elapsed().as_secs_f64();
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "IBD GRM stage timing: open/events={:.3}s, pack={:.3}s, blas={:.3}s, total={:.3}s, n_samples={}, eff_bins={}, raw_cols={}, blas_cols={}, block_cols={}, method={}, weighting=physical_span_bp",
                     open_secs,
                     timing.pack_secs,
@@ -3140,7 +3140,7 @@ pub fn grm_jhibd_f32<'py>(
                     timing.eff_cols,
                     timing.block_cols,
                     method,
-                );
+                ));
             }
             Ok((grm, n, timing.eff_bins, sample_ids))
         })
@@ -3236,7 +3236,7 @@ pub fn grm_jhibd_f32_to_npy<'py>(
         let write_secs = write_t0.elapsed().as_secs_f64();
         if stage_timing {
             let total_secs = total_t0.elapsed().as_secs_f64();
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "IBD GRM stage timing: open/events={:.3}s, pack={:.3}s, blas={:.3}s, write={:.3}s, total={:.3}s, n_samples={}, eff_bins={}, raw_cols={}, blas_cols={}, block_cols={}, method={}, weighting=physical_span_bp",
                 open_secs,
                 timing.pack_secs,
@@ -3249,7 +3249,7 @@ pub fn grm_jhibd_f32_to_npy<'py>(
                 timing.eff_cols,
                 timing.block_cols,
                 method,
-            );
+            ));
         }
         Ok((timing.eff_bins, n, sample_ids))
     })

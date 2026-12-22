@@ -2391,7 +2391,7 @@ pub fn gs_gbdt_fit_predict_bed_f64<'py>(
 
                 let backend_tag = diag.gpu_backend.clone().unwrap_or_else(|| "cpu".to_string());
                 if env_truthy_gbdt("JX_GS_GBDT_DEBUG") || env_truthy_gbdt("JX_GS_DEBUG") {
-                    eprintln!(
+                    crate::bed2bit_gpu::emit_native_notice("info", &format!(
                         "[GS-GBDT-DEBUG] backend={} resident={} scans={} scan_gpu={} scan_cpu={} hist_gpu={} hist_cpu={} hist_fb={} screen_k={} trees={} used_snps={} lr={:.4} depth={} l2={:.2}",
                         backend_tag,
                         diag.gpu_resident_used,
@@ -2407,7 +2407,7 @@ pub fn gs_gbdt_fit_predict_bed_f64<'py>(
                         params.learning_rate,
                         params.max_depth,
                         params.reg_lambda
-                    );
+                    ));
                 }
 
                 Ok((
@@ -2743,7 +2743,7 @@ pub fn gs_gbdt_tune_and_fit_predict_bed_f64<'py>(
 
                 let backend_tag = diag.gpu_backend.clone().unwrap_or_else(|| "cpu".to_string());
                 if env_truthy_gbdt("JX_GS_GBDT_DEBUG") || env_truthy_gbdt("JX_GS_DEBUG") {
-                    eprintln!(
+                    crate::bed2bit_gpu::emit_native_notice("info", &format!(
                         "[GS-GBDT-DEBUG] backend={} resident={} scans={} scan_gpu={} scan_cpu={} hist_gpu={} hist_cpu={} hist_fb={} screen_k={} best_trees={} used_snps={} lr={:.4} depth={} l2={:.2} cv_r2={:.4} cv_r={:.4}",
                         backend_tag,
                         diag.gpu_resident_used,
@@ -2761,7 +2761,7 @@ pub fn gs_gbdt_tune_and_fit_predict_bed_f64<'py>(
                         tuned.best_reg_lambda,
                         tuned.best_r2,
                         tuned.best_pearson
-                    );
+                    ));
                 }
 
                 Ok((

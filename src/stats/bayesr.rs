@@ -315,7 +315,10 @@ fn bayesr_core_impl<B: BayesMarkerBackend>(
         None => {
             let mut seed_bytes = [0u8; 32];
             if let Err(error) = OsRng.try_fill_bytes(&mut seed_bytes) {
-                eprintln!("Failed to generate random seed: {error}; using a fixed fallback");
+                crate::bed2bit_gpu::emit_native_notice(
+                    "warning",
+                    &format!("Failed to generate random seed: {error}; using a fixed fallback"),
+                );
                 seed_bytes = [42u8; 32];
             }
             StdRng::from_seed(seed_bytes)

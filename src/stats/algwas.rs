@@ -1467,10 +1467,10 @@ fn msgps_alasso_weight_beta(
                     && pcg.x.iter().all(|v| v.is_finite());
                 if acceptable {
                     if algwas_stage1_timing_enabled() {
-                        eprintln!(
+                        crate::bed2bit_gpu::emit_native_notice("info", &format!(
                             "ALGWAS primal ridge PCG accepted approximate weights: iters={} rel_res={:.3e}",
                             pcg.iters, pcg.rel_res
-                        );
+                        ));
                     }
                     return Ok(pcg.x);
                 }
@@ -1542,10 +1542,10 @@ fn msgps_alasso_weight_beta(
                 ));
             }
             if algwas_stage1_timing_enabled() {
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "ALGWAS dual ridge PCG accepted approximate weights: iters={} rel_res={:.3e}",
                     pcg.iters, pcg.rel_res
-                );
+                ));
             }
         }
         let mut beta = vec![0.0_f64; p];
@@ -2387,7 +2387,7 @@ fn compute_unified_alasso_init_with_pool_cap(
     }
 
     if let Some(t0) = weights_total_t0 {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "ALGWAS stage1 weights timing: basil={:.3}s pool_select={:.3}s pool_decode={:.3}s resid={:.3}s ridge={:.3}s k_sel={} ridge_lambda={:.3e} total={:.3}s",
             basil_secs,
             pool_select_secs,
@@ -2397,7 +2397,7 @@ fn compute_unified_alasso_init_with_pool_cap(
             selected_rows.len(),
             logged_ridge_lambda,
             t0.elapsed().as_secs_f64(),
-        );
+        ));
     }
 
     Ok(AlgwasStage1AdaptiveInit {
@@ -3953,7 +3953,7 @@ impl<'a> AlgwasPackedDesign<'a> {
         };
         if let Some(t0) = fb_t0 {
             let resident = gpu_cache.as_ref().and_then(|c| c.mat.as_ref()).is_some();
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "ALGWAS stage1 from_backend timing: read_wait={:.3}s stats={:.3}s gpu_upload={:.3}s ss_std={:.3}s fused_diag_xty={:.3}s total={:.3}s resident={} prefetched={}",
                 read_secs,
                 stats_secs,
@@ -3963,7 +3963,7 @@ impl<'a> AlgwasPackedDesign<'a> {
                 t0.elapsed().as_secs_f64(),
                 resident,
                 prefetched_diag_xty.is_some(),
-            );
+            ));
         }
         let n_samples_used = sample_idx.len();
         let sample_idx_len = n_samples_used;
@@ -6305,7 +6305,7 @@ fn solve_algwas_stage1_active_from_stats_with_mode(
     }
     let rss = dot_f32_f64(&state.residual, &state.residual, design.pool.as_ref());
     if let Some(t0) = solve_t0 {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "ALGWAS stage1 solve timing lambda={:.6e} active_end={} active_peak={} outer={} sweeps={} strong_seed={} violators={} init={:.3}s restore={:.3}s strong={:.3}s cd_dense={:.3}s cd_stream_decode={:.3}s cd_stream_proj={:.3}s kkt={:.3}s expand={:.3}s total={:.3}s",
             lambda as f64,
             state.active_rows.len(),
@@ -6323,7 +6323,7 @@ fn solve_algwas_stage1_active_from_stats_with_mode(
             kkt_secs,
             expand_secs,
             t0.elapsed().as_secs_f64(),
-        );
+        ));
     }
     Ok((
         beta,
@@ -6623,13 +6623,13 @@ fn fit_stage1_greedy_screen_fallback(
     let best_bic_idx = best_stage1_path_index(&path, AlgwasStage1SelectCriterion::Bic);
     let best_ebic_idx = best_stage1_path_index(&path, AlgwasStage1SelectCriterion::Ebic);
     if std::env::var_os("JX_ALGWAS_DEBUG").is_some() {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "ALGWAS stage1 greedy fallback selected {} QTNs (best_step={}, bic={:.6e}, ebic={:.6e})",
             selected_indices.len(),
             best_step,
             path.get(best_bic_idx).map(|p| p.bic).unwrap_or(f64::NAN),
             path.get(best_ebic_idx).map(|p| p.ebic).unwrap_or(f64::NAN),
-        );
+        ));
     }
     let greedy_rescued_count = selected_indices.len();
     Ok(Some(AlgwasStage1Result {
@@ -6959,13 +6959,13 @@ fn fit_stage1_path_unified_with_pool_cap(
         }
     }
     if std::env::var_os("JX_ALGWAS_DEBUG").is_some() {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "ALGWAS stage1 unified init: two_stage={} seed={} / {} (cap={})",
             two_stage,
             initial_working_set.len(),
             p,
             initial_working_cap
-        );
+        ));
     }
     if let Some(cb) = progress_callback {
         Python::attach(|py| -> PyResult<()> {
@@ -7222,7 +7222,7 @@ fn fit_stage1_path_unified_with_pool_cap(
 
     if let Some(t0) = stage1_total_t0 {
         let total_secs = t0.elapsed().as_secs_f64().max(1e-12_f64);
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "ALGWAS stage1 unified timing: y_resid={:.3}s ({:.1}%) scan_diag_xty={:.3}s ({:.1}%) weights={:.3}s ({:.1}%) lambda_path={:.3}s ({:.1}%) total={:.3}s",
             y_secs,
             100.0_f64 * y_secs / total_secs,
@@ -7233,7 +7233,7 @@ fn fit_stage1_path_unified_with_pool_cap(
             path_solve_secs,
             100.0_f64 * path_solve_secs / total_secs,
             total_secs,
-        );
+        ));
     }
 
     if let Some(cb) = progress_callback {
@@ -9003,7 +9003,7 @@ fn write_stage2_tsv_from_source(
                 }
                 if let Some(msg) = resident_failed_msg {
                     if log_stage2_fallback {
-                        eprintln!("{}", msg);
+                        crate::bed2bit_gpu::emit_native_notice("info", &format!("{}", msg));
                     }
                     gpu_stage2 = None;
                     gx_f32_block = Vec::new();
@@ -9108,10 +9108,10 @@ fn write_stage2_tsv_from_source(
                             Err(err) => {
                                 gpu_fallback_chunks = gpu_fallback_chunks.saturating_add(1);
                                 if log_stage2_fallback {
-                                    eprintln!(
+                                    crate::bed2bit_gpu::emit_native_notice("info", &format!(
                                         "ALGWAS stage2 stream GPU failed at row {}: {}; falling back to CPU for remaining variants",
                                         i, err
-                                    );
+                                    ));
                                 }
                                 gpu_stage2 = None;
                                 gx_f32_block = Vec::new();
@@ -9334,7 +9334,7 @@ fn write_stage2_tsv_from_source(
         let total_secs = t0.elapsed().as_secs_f64();
         let scan_secs = (total_secs - bg_init_secs - masks_secs).max(0.0);
         let gpu_mode_str = format_gwas_gpu_mode(initial_gpu_active, initial_resident_rows, m);
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "ALGWAS stage2 timing: total={:.3}s bg_init={:.3}s masks={:.3}s scan={:.3}s unique_masks={} rows={} q_bg={} selected_qtn={} block_rows={} gpu={} mode={} block_mb={}",
             total_secs,
             bg_init_secs,
@@ -9348,7 +9348,7 @@ fn write_stage2_tsv_from_source(
             gpu_stage2.is_some(),
             gpu_mode_str,
             std::env::var("JX_ALGWAS_STAGE2_BLOCK_MB").unwrap_or_else(|_| "128".to_string())
-        );
+        ));
         emit_gwas_stage_timing(&GwasStageTimingReport {
             engine: "algwas",
             path: "stage2_packed",
@@ -9801,7 +9801,7 @@ pub fn algwas_packed_to_tsv(
                 )?;
             }
             if algwas_stage1_timing_enabled() || std::env::var_os("JX_ALGWAS_DEBUG").is_some() {
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "ALGWAS stage1 selection summary: criterion={} best_step={} alasso_qtn={} greedy_triggered={} greedy_rescued={} final_qtn={}",
                     stage1.selection_criterion,
                     stage1.best_step,
@@ -9809,7 +9809,7 @@ pub fn algwas_packed_to_tsv(
                     stage1.greedy_fallback_triggered,
                     stage1.greedy_rescued_count,
                     selected_indices.len(),
-                );
+                ));
             }
             let stage2_gpu_handoff = design.into_stage2_gpu_handoff();
 

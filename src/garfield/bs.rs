@@ -1204,7 +1204,7 @@ fn garfield_layer_debug_dump(mode: &str, max_layer: usize) {
             {
                 continue;
             }
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "[GARFIELD-LAYER-DEBUG] mode={mode} layer={layer} family={} considered={} train_ok={} abs_ok={} gain_ok={} parent_ok={} kept={} retained={}",
                 garfield_layer_debug_family_name(family),
                 considered,
@@ -1214,7 +1214,7 @@ fn garfield_layer_debug_dump(mode: &str, max_layer: usize) {
                 parent_ok,
                 kept,
                 retained,
-            );
+            ));
         }
     }
 }
@@ -1249,13 +1249,13 @@ fn garfield_layer_rss_breakpoint(
         .map(format_bytes)
         .unwrap_or_else(|| "NA".to_string());
     if debug_enabled {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "[GARFIELD-LAYER-RSS] mode={mode} layer={layer} phase={phase} frontier={frontier_len} retained={retained_len} metric={} current={} rss={} footprint={}",
             usage.metric,
             format_bytes(usage.current_bytes),
             rss_txt,
             footprint_txt,
-        );
+        ));
     }
     if let Some(limit) = limit_bytes {
         if usage.current_bytes > limit {

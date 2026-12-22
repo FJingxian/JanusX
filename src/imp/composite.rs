@@ -769,11 +769,11 @@ pub(crate) fn build_joint_phase_mosaic_view(
         ]);
     }
     if trace_phase_composite_target(view, target_sample) {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_COMPOSITE_DONORS\tWINDOW={}:{}\tSAMPLE={target_sample}\tPROPOSALS={proposals:?}",
             view.target_window().chrom,
             view.target_window().index
-        );
+        ));
     }
     let state_segments = select_donor_segments(
         step_ranges,
@@ -784,11 +784,11 @@ pub(crate) fn build_joint_phase_mosaic_view(
         min_lifetime_steps,
     )?;
     if trace_phase_composite_target(view, target_sample) {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_COMPOSITE_SEGMENTS\tWINDOW={}:{}\tSAMPLE={target_sample}\tSEGMENTS={state_segments:?}",
             view.target_window().chrom,
             view.target_window().index
-        );
+        ));
     }
     if state_segments.is_empty() {
         return build_random_phase_panel_view(view, target_sample, max_states, seed);
@@ -969,11 +969,11 @@ fn build_joint_phase_mosaic_reuse_impl<const INPUT_VALIDATED: bool>(
         let proposals = (0..step_ranges.len())
             .map(|step| pbwt_index.donor_haplotype_pair(step, first_target_haplotype))
             .collect::<Vec<_>>();
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_COMPOSITE_DONORS\tWINDOW={}:{}\tSAMPLE={target_sample}\tPROPOSALS={proposals:?}",
             view.target_window().chrom,
             view.target_window().index
-        );
+        ));
         let state_segments = select_donor_segments(
             step_ranges,
             &proposals,
@@ -982,11 +982,11 @@ fn build_joint_phase_mosaic_reuse_impl<const INPUT_VALIDATED: bool>(
             state_capacity,
             min_lifetime_steps,
         )?;
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_COMPOSITE_SEGMENTS\tWINDOW={}:{}\tSAMPLE={target_sample}\tSEGMENTS={state_segments:?}",
             view.target_window().chrom,
             view.target_window().index
-        );
+        ));
     }
     if state_count == 0 {
         let fallback_started = detail_profile.then(Instant::now);

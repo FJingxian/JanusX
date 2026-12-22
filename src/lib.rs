@@ -197,7 +197,11 @@ use bayes::{
     bayesc_packed, bayesc_stream_bed,
 };
 use bayesr::{bayesr as bayesr_fn, bayesr_packed, bayesr_stream_bed};
-use bed2bit_gpu::{bed2bit_gpu_backend_info, bed2bit_gpu_list_devices, Bed2BitGpuInitError};
+use bed2bit_gpu::{
+    bed2bit_gpu_backend_info, bed2bit_gpu_list_devices, begin_native_warning_capture_scope,
+    drain_native_warnings, drain_native_warnings_for_scope, end_native_warning_capture_and_drain,
+    end_native_warning_capture_scope, set_native_warning_capture, Bed2BitGpuInitError,
+};
 use binwriter::Bin01StreamWriter;
 use blas::{
     rust_blas_get_num_threads, rust_blas_set_num_threads, rust_eigh_lapack_backend,
@@ -424,7 +428,9 @@ fn haploid_ibd_run(
     // to call `py.check_signals()` every 25 ms (CPython only executes signal handlers
     // on the main thread of the main interpreter).
     let worker_cancelled = Arc::clone(&cancelled);
+    let notice_scope = bed2bit_gpu::current_native_notice_scope_id();
     let worker = std::thread::spawn(move || {
+        let _notice_guard = bed2bit_gpu::enter_native_notice_scope(notice_scope);
         let run_res = haploid::run_haploid_ibd_with_progress_and_cancel(
             config,
             |event| {
@@ -916,6 +922,12 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     )?)?;
     m.add_function(wrap_pyfunction!(bed2bit_gpu_backend_info, m)?)?;
     m.add_function(wrap_pyfunction!(bed2bit_gpu_list_devices, m)?)?;
+    m.add_function(wrap_pyfunction!(set_native_warning_capture, m)?)?;
+    m.add_function(wrap_pyfunction!(drain_native_warnings, m)?)?;
+    m.add_function(wrap_pyfunction!(end_native_warning_capture_and_drain, m)?)?;
+    m.add_function(wrap_pyfunction!(begin_native_warning_capture_scope, m)?)?;
+    m.add_function(wrap_pyfunction!(drain_native_warnings_for_scope, m)?)?;
+    m.add_function(wrap_pyfunction!(end_native_warning_capture_scope, m)?)?;
     m.add(
         "Bed2BitGpuInitError",
         m.py().get_type::<Bed2BitGpuInitError>(),

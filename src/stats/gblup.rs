@@ -826,7 +826,7 @@ where
     };
     grm_scale_and_symmetrize_inplace_f64(&mut grm, n_samples, 1.0_f64 / scale);
     if timing {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "gblup_meta_grm GPU ({}): m={}, n={}, chunks={}, chunk_rows={}, prec={}, prep={:.3}s, gpu={:.3}s, total={:.3}s",
             gpu_ctx.backend_tag(),
             eff_m,
@@ -837,7 +837,7 @@ where
             prep_secs,
             gpu_secs,
             total_t0.elapsed().as_secs_f64()
-        );
+        ));
     }
     Ok(Some((grm, row_sum_all, scale)))
 }
@@ -3533,7 +3533,7 @@ pub fn packed_mtm_f64<'py>(
                         0.0
                     }
                 };
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "Packed MTM stage timing: decode={:.3}s ({:.1}%), gemm={:.3}s ({:.1}%), \
 other={:.3}s ({:.1}%), total={:.3}s, row_step={}, n_samples={}, full_sample={}, threads={}",
                     decode_secs,
@@ -3551,7 +3551,7 @@ other={:.3}s ({:.1}%), total={:.3}s, row_step={}, n_samples={}, full_sample={}, 
                     } else {
                         rayon::current_num_threads()
                     },
-                );
+                ));
             }
             Ok(gram)
         })

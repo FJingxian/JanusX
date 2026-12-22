@@ -1389,11 +1389,11 @@ where
                     || env_truthy("JX_LMM2_UNIFIED_STAGE_TIMING")
                     || env_truthy("JX_GWAS_TIMING")
                 {
-                    eprintln!(
+                    crate::bed2bit_gpu::emit_native_notice("info", &format!(
                         "[lmm] bed2bit_gpu=cpu({}_fallback=1) prepare_ut failed: {}",
                         ctx.backend_tag(),
                         err
-                    );
+                    ));
                 }
                 None
             }
@@ -3053,7 +3053,7 @@ pub fn lmm_reml_assoc_bed_to_tsv_f32<'py>(
                     0.0
                 }
             };
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "LMM unified timing: count_qc={:.3}s ({:.1}%), metadata={:.3}s ({:.1}%), decode={:.3}s ({:.1}%), project={:.3}s ({:.1}%), assoc={:.3}s ({:.1}%), tsv={:.3}s ({:.1}%), pipeline_wall={:.3}s, total={:.3}s, rows={}, snps={}, n={}, chunk={}, proj_threads={}, assoc_threads={}, gpu={}",
                 summary.count_secs,
                 to_pct(summary.count_secs),
@@ -3076,7 +3076,7 @@ pub fn lmm_reml_assoc_bed_to_tsv_f32<'py>(
                 summary.proj_threads,
                 summary.assoc_threads,
                 summary.gpu_tag,
-            );
+            ));
             let gpu_mode_str = crate::stats_common::format_gwas_gpu_mode(
                 summary.gpu_ok_chunks > 0,
                 0,
@@ -3395,7 +3395,7 @@ pub fn lmm_reml_lmm2_assoc_bed_to_tsv_f32<'py>(
                     0.0
                 }
             };
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "LMM2 unified timing: null_ml_opt={:.3}s ({:.1}%), count_qc={:.3}s ({:.1}%), metadata={:.3}s ({:.1}%), decode={:.3}s ({:.1}%), project={:.3}s ({:.1}%), assoc={:.3}s ({:.1}%), tsv={:.3}s ({:.1}%), pipeline_wall={:.3}s, total={:.3}s, rows={}, snps={}, n={}, chunk={}, proj_threads={}, assoc_threads={}, gpu={}",
                 null_opt_secs,
                 to_pct(null_opt_secs),
@@ -3420,7 +3420,7 @@ pub fn lmm_reml_lmm2_assoc_bed_to_tsv_f32<'py>(
                 summary.proj_threads,
                 summary.assoc_threads,
                 summary.gpu_tag,
-            );
+            ));
             let gpu_mode_str = crate::stats_common::format_gwas_gpu_mode(
                 summary.gpu_ok_chunks > 0,
                 0,

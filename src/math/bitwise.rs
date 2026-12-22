@@ -1407,7 +1407,7 @@ pub(crate) fn resolve_reduce_backend() -> ReduceBackend {
     *BACKEND.get_or_init(|| {
         let b = choose_reduce_backend();
         if bitwise_backend_debug() {
-            eprintln!("[bitwise] reduce_backend={}", reduce_backend_name(b));
+            crate::bed2bit_gpu::emit_native_notice("info", &format!("[bitwise] reduce_backend={}", reduce_backend_name(b)));
         }
         b
     })
@@ -1477,7 +1477,7 @@ fn resolve_mutate_backend() -> MutateBackend {
     *BACKEND.get_or_init(|| {
         let b = choose_mutate_backend();
         if bitwise_backend_debug() {
-            eprintln!("[bitwise] mutate_backend={}", mutate_backend_name(b));
+            crate::bed2bit_gpu::emit_native_notice("info", &format!("[bitwise] mutate_backend={}", mutate_backend_name(b)));
         }
         b
     })

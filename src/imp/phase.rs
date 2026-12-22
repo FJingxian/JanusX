@@ -1568,7 +1568,7 @@ fn phase_window_prepared_impl(
                 .saturating_sub(pack_s)
                 .saturating_sub(rebuild_s)
                 .saturating_sub(em_update_s);
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "JANUSX_IMP_PHASE_ROUND_PROFILE window={}:{} round={} pairs={} targets={} round_total_s={:.6} sample_update_s={:.6} other_s={:.6} donor_index_s={:.6} pack_s={:.6} em_update_s={:.6} rebuild_s={:.6} avg_pair_prepare_s={:.6} avg_pair_backward_s={:.6} avg_pair_forward_s={:.6} prepare_cluster_s={:.6} prepare_transition_s={:.6} prepare_emission_s={:.6} prepare_workspace_s={:.6} mosaic_s={:.6} sample_updates={} clusters={} haplotype_state_updates={} emission_rows={} single_track_preparations={}",
                 target_window.chrom,
                 target_window.index,
@@ -1595,7 +1595,7 @@ fn phase_window_prepared_impl(
                 count_delta[3],
                 count_delta[8],
                 count_delta[11],
-            );
+            ));
         }
         if let (Ok(target), Ok(prefix)) = (
             std::env::var("JANUSX_TRACE_PHASE_WINDOW"),
@@ -1731,15 +1731,15 @@ fn phase_window_prepared_impl(
                 if let Some((vm_rss_bytes, vm_hwm_bytes)) =
                     super::memory::read_process_rss_hwm_bytes()
                 {
-                    eprintln!(
+                    crate::bed2bit_gpu::emit_native_notice("info", &format!(
                         "JANUSX_IMP_STAGE_TIMESTAMP stage=stage2_start window={}:{} unix_s={unix_s:.6} vm_rss_bytes={vm_rss_bytes} vm_hwm_bytes={vm_hwm_bytes}",
                         target_window.chrom, target_window.index
-                    );
+                    ));
                 } else {
-                    eprintln!(
+                    crate::bed2bit_gpu::emit_native_notice("info", &format!(
                         "JANUSX_IMP_STAGE_TIMESTAMP stage=stage2_start window={}:{} unix_s={unix_s:.6}",
                         target_window.chrom, target_window.index
-                    );
+                    ));
                 }
             }
             let snapshot = PhasedWindow {
@@ -1869,18 +1869,18 @@ fn phase_window_prepared_impl(
                 if let Some((vm_rss_bytes, vm_hwm_bytes)) =
                     super::memory::read_process_rss_hwm_bytes()
                 {
-                    eprintln!(
+                    crate::bed2bit_gpu::emit_native_notice("info", &format!(
                         "JANUSX_IMP_STAGE_TIMESTAMP stage=stage2_end window={}:{} unix_s={unix_s:.6} vm_rss_bytes={vm_rss_bytes} vm_hwm_bytes={vm_hwm_bytes}",
                         target_window.chrom, target_window.index
-                    );
+                    ));
                 } else {
-                    eprintln!(
+                    crate::bed2bit_gpu::emit_native_notice("info", &format!(
                         "JANUSX_IMP_STAGE_TIMESTAMP stage=stage2_end window={}:{} unix_s={unix_s:.6}",
                         target_window.chrom, target_window.index
-                    );
+                    ));
                 }
                 let stage2_forward = hmm::stage2_forward_profile_totals();
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "JANUSX_IMP_STAGE2_FORWARD_PROFILE window={}:{} calls={} checkpointed_calls={} budget_bytes={} max_selected_markers={} max_states={} max_full_forward_bytes={} max_active_forward_bytes={}",
                     target_window.chrom,
                     target_window.index,
@@ -1895,12 +1895,12 @@ fn phase_window_prepared_impl(
                     stage2_forward.max_states,
                     stage2_forward.max_full_forward_bytes,
                     stage2_forward.max_active_forward_bytes,
-                );
+                ));
             }
         }
         stage2_elapsed += stage2_started.map_or(Duration::ZERO, |start| start.elapsed());
         if profile {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "JANUSX_IMP_STAGE2_SPARSE_PROFILE window={}:{} skipped_samples={} unresolved_samples={} unresolved_markers={} anchor_markers={} full_anchor_markers={} plan_s={:.6} snapshot_s={:.6} pbwt_s={:.6} panel_s={:.6} panel_packed_calls={} panel_scalar_calls={} panel_packed_s={:.6} panel_scalar_s={:.6} callback_rows={} callback_target_donor_states={} callback_reference_fast_states={} callback_reference_fallback_states={} callback_missing_donor_states={} callback_target_het_rows={} callback_target_partial_or_missing_rows={} callback_probability_calculations={} callback_donor_source_reads={} callback_rare_flag_queries={} callback_marginal_additions={} callback_anchor_s={:.6} callback_interval_s={:.6} callback_weight_s={:.6} callback_row_s={:.6} hmm_s={:.6} result_s={:.6} samples_s={:.6} apply_s={:.6} total_s={:.6} shadow_runs={} shadow_hmm_s={:.6} shadow_result_s={:.6} shadow_matrix_bytes_sum={} shadow_anchor_posteriors={} shadow_marginal_cells={} shadow_gt_cells={}",
                 target_window.chrom,
                 target_window.index,
@@ -2000,13 +2000,13 @@ fn phase_window_prepared_impl(
                 STAGE2_SHADOW_GT_CELLS
                     .load(Ordering::Relaxed)
                     .saturating_sub(shadow_gt_cells_start),
-            );
+            ));
         } else {
             let shadow_runs = STAGE2_SHADOW_RUNS
                 .load(Ordering::Relaxed)
                 .saturating_sub(shadow_runs_start);
             if shadow_runs > 0 {
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "JANUSX_IMP_STAGE2_MISMATCH_SHADOW window={}:{} runs={} hmm_s={:.6} result_s={:.6} matrix_bytes_sum={} anchor_posteriors={} marginal_cells={} gt_cells={}",
                     target_window.chrom,
                     target_window.index,
@@ -2031,7 +2031,7 @@ fn phase_window_prepared_impl(
                     STAGE2_SHADOW_GT_CELLS
                         .load(Ordering::Relaxed)
                         .saturating_sub(shadow_gt_cells_start),
-                );
+                ));
             }
         }
     }
@@ -2043,7 +2043,7 @@ fn phase_window_prepared_impl(
             .iter()
             .filter(|trace| trace.stage == "em_init")
             .count();
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_PHASE_PROFILE window={}:{} rounds={} markers={} samples={} reference_samples={} total_haplotypes={} reference_packed_bytes={} donor_steps={} skipped_sample_updates={} packed_cache_budget={} packed_cache_bytes={} packed_cache_ready_rounds={} packed_cache_missing_rounds={} cluster_templates_s={:.6} initialize_s={:.6} low_frequency_s={:.6} pack_s={:.6} em_initialization_rounds={} em_initialize_s={:.6} em_mosaic_s={:.6} em_hmm_s={:.6} donor_index_s={:.6} em_update_s={:.6} sample_update_s={:.6} sample_mosaic_s={:.6} sample_select_s={:.6} sample_fill_s={:.6} sample_setup_s={:.6} sample_setup_input_s={:.6} sample_setup_panel_s={:.6} sample_fallback_s={:.6} sample_source_s={:.6} sample_hmm_s={:.6} pair_prepare_s={:.6} pair_backward_s={:.6} pair_forward_s={:.6} rebuild_s={:.6} packed_refresh_s={:.6} stage2_s={:.6} total_s={:.6}",
             target_window.chrom,
             target_window.index,
@@ -2086,15 +2086,15 @@ fn phase_window_prepared_impl(
             packed_refresh_elapsed.as_secs_f64(),
             stage2_elapsed.as_secs_f64(),
             started.elapsed().as_secs_f64(),
-        );
-        eprintln!(
+        ));
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_PREPARE_PROFILE clusters_s={:.6} transitions_s={:.6} emissions_s={:.6} workspace_s={:.6}",
             prepare_detail[0].saturating_sub(prepare_detail_start[0]) as f64 / 1e9,
             prepare_detail[1].saturating_sub(prepare_detail_start[1]) as f64 / 1e9,
             prepare_detail[2].saturating_sub(prepare_detail_start[2]) as f64 / 1e9,
             prepare_detail[3].saturating_sub(prepare_detail_start[3]) as f64 / 1e9,
-        );
-        eprintln!(
+        ));
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_MOSAIC_PROFILE select_s={:.6} fill_s={:.6} setup_s={:.6} fallback_s={:.6} source_s={:.6} setup_input_s={:.6} setup_panel_s={:.6}",
             mosaic_detail[0].saturating_sub(mosaic_detail_start[0]) as f64 / 1e9,
             mosaic_detail[1].saturating_sub(mosaic_detail_start[1]) as f64 / 1e9,
@@ -2103,7 +2103,7 @@ fn phase_window_prepared_impl(
             mosaic_detail[4].saturating_sub(mosaic_detail_start[4]) as f64 / 1e9,
             mosaic_detail[5].saturating_sub(mosaic_detail_start[5]) as f64 / 1e9,
             mosaic_detail[6].saturating_sub(mosaic_detail_start[6]) as f64 / 1e9,
-        );
+        ));
     }
     let count_totals = phase_baum::count_profile_totals();
     let count_deltas: [u64; 12] = std::array::from_fn(|index| {
@@ -2117,7 +2117,7 @@ fn phase_window_prepared_impl(
         let checkpointed_preparations = memory_profile
             .checkpointed_preparations
             .saturating_sub(phase_memory_profile_start.checkpointed_preparations);
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_PHASE_COUNTS_PROFILE window={}:{} sample_updates={} clusters={} states={} state_cluster_updates={phase_haplotype_state_updates} phase_haplotype_state_updates={phase_haplotype_state_updates} phase_forward_track_state_updates={phase_forward_track_state_updates} phase_backward_track_state_updates={phase_backward_track_state_updates} unphased_events={} missing_or_masked={} missing_events={} masked_heterozygote_events={} emission_rows={} beta_cache_allocated_bytes={} process_peak_beta_cache_bytes={} single_track_preparations={} window_aggregate_peak_beta_cache_bytes={} process_aggregate_peak_beta_cache_bytes={} aggregate_live_beta_cache_bytes={} window_aggregate_peak_event_workspace_bytes={} process_aggregate_peak_event_workspace_bytes={} aggregate_live_event_workspace_bytes={} checkpointed_preparations={}",
             target_window.chrom,
             target_window.index,
@@ -2139,7 +2139,7 @@ fn phase_window_prepared_impl(
             memory_profile.process_peak_live_event_workspace_bytes,
             memory_profile.live_event_workspace_bytes,
             checkpointed_preparations,
-        );
+        ));
     }
     Ok((current, hmm_config, parameter_trace, hmm_trace))
 }
@@ -2308,7 +2308,7 @@ fn phase_sample(
             },
         )?;
         if let Some(started) = profile_started {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "JANUSX_IMP_PHASE_HMM_PROFILE window={}:{} round={} states={} markers={} mosaic_s={:.6} hmm_s={:.6} total_s={:.6}",
                 input.chrom,
                 input.index,
@@ -2318,7 +2318,7 @@ fn phase_sample(
                 mosaic_elapsed.as_secs_f64(),
                 started.elapsed().as_secs_f64() - mosaic_elapsed.as_secs_f64(),
                 started.elapsed().as_secs_f64(),
-            );
+            ));
         }
         if any_unphased_heterozygote && !update.phase_confidences.is_empty() {
             let log_threshold = lr_threshold.ln();
@@ -5129,7 +5129,7 @@ fn estimate_sample_parameters(
                         .wrapping_add(allele.map(i64::from).unwrap_or(-1) as u64)
                 })
         });
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_EM_SAMPLE\tWINDOW={}:{}\tSAMPLE={}\tSTATES={}\tPHASEHASH={:016x}\tERRBITS={:016x}\tRECOMBBITS={:08x}\tMM={:.17}\tMMCOUNT={}\tDIST={:.17}\tSWITCH={:.17}",
             window.chrom,
             window.index,
@@ -5142,7 +5142,7 @@ fn estimate_sample_parameters(
             stats.mismatch_marker_count,
             stats.switch_distance_cm_sum,
             stats.switch_probability_sum,
-        );
+        ));
     }
     Ok(stats)
 }

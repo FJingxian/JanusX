@@ -8066,6 +8066,13 @@ def _resolve_gwas_output_for_runlog(args) -> tuple[str, str, str]:
 
 def _write_gwas_stderr(message: str) -> None:
     try:
+        from janusx.script._common.reporting import emit_warning_or_stderr
+
+        emit_warning_or_stderr(message, stderr_prefix="")
+        return
+    except Exception:
+        pass
+    try:
         sys.stderr.write(f"{message}\n")
         sys.stderr.flush()
     except Exception:

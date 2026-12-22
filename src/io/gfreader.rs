@@ -433,7 +433,7 @@ fn emit_bed_logic_meta_timing(
         + site_keep_secs
         + pack_kept_secs;
     let other_secs = (total_secs - accounted).max(0.0_f64);
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "BED logic meta timing stage={stage}: read_fam={:.3}s ({:.1}%), read_bim={:.3}s ({:.1}%), mmap={:.3}s ({:.1}%), row_stats={:.3}s ({:.1}%), site_keep={:.3}s ({:.1}%), pack_kept={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, n_samples={}, stats_n_samples={}, n_snps={}, kept_n={}, stats_only={}",
         read_fam_secs,
         timing_pct_local(read_fam_secs, total_secs),
@@ -455,7 +455,7 @@ fn emit_bed_logic_meta_timing(
         n_snps,
         kept_n,
         stats_only,
-    );
+    ));
 }
 
 fn emit_bed_logic_meta_py_timing(
@@ -471,7 +471,7 @@ fn emit_bed_logic_meta_py_timing(
         return;
     }
     let other_secs = (total_secs - rust_core_secs - py_arrays_secs).max(0.0_f64);
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "BED logic meta timing stage={stage}: rust_core={:.3}s ({:.1}%), py_arrays={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, n_samples_full={}, n_snps_total={}, kept_n={}",
         rust_core_secs,
         timing_pct_local(rust_core_secs, total_secs),
@@ -483,7 +483,7 @@ fn emit_bed_logic_meta_py_timing(
         n_samples_full,
         n_snps_total,
         kept_n,
-    );
+    ));
 }
 
 #[inline]
@@ -558,14 +558,14 @@ fn emit_gfreader_rss_debug(stage: &str, detail: &str) {
     }
     match process_rss_bytes_local() {
         Some((rss_bytes, rss_kind)) => {
-            println!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "[GFREADER-DEBUG] {stage} rss={} rss_kind={} {detail}",
                 format_debug_bytes_local(rss_bytes),
                 rss_kind,
-            );
+            ));
         }
         None => {
-            println!("[GFREADER-DEBUG] {stage} rss=NA rss_kind=unavailable {detail}");
+            crate::bed2bit_gpu::emit_native_notice("info", &format!("[GFREADER-DEBUG] {stage} rss=NA rss_kind=unavailable {detail}"));
         }
     }
     let _ = std::io::stdout().flush();

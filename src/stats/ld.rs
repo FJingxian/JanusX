@@ -1186,7 +1186,7 @@ fn try_ld_r2_matrix_from_packed_rows_gpu(
     }
     if ld_timing_enabled() {
         let t_norm = t_norm_start.elapsed();
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "[ld] r2_matrix backend={} m={} n={} total={:.3}s (lut={:.3}s syrk={:.3}s norm={:.3}s)",
             gpu_ctx.backend_tag(),
             m,
@@ -1195,7 +1195,7 @@ fn try_ld_r2_matrix_from_packed_rows_gpu(
             t_lut.as_secs_f64(),
             t_syrk.as_secs_f64(),
             t_norm.as_secs_f64()
-        );
+        ));
     }
     Ok(gram)
 }
@@ -1366,12 +1366,12 @@ fn ld_r2_matrix_from_packed_rows_blas_cpu(
         }
     }
     if ld_timing_enabled() {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "[ld] r2_matrix backend=cpu_blas m={} n={} total={:.3}s",
             m,
             n_samples,
             t0.elapsed().as_secs_f64()
-        );
+        ));
     }
     Ok(out)
 }
@@ -1415,7 +1415,7 @@ fn ld_r2_matrix_from_packed_rows_blas(
             Ok(out) => return Ok(out),
             Err(e) => {
                 if ld_timing_enabled() {
-                    eprintln!("[ld] gpu_syrk fallback to cpu_blas: {e}");
+                    crate::bed2bit_gpu::emit_native_notice("info", &format!("[ld] gpu_syrk fallback to cpu_blas: {e}"));
                 }
             }
         }

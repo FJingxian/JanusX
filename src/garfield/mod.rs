@@ -929,13 +929,13 @@ fn garfield_whole_genome_unit_breakpoint(
         .map(format_bytes)
         .unwrap_or_else(|| "NA".to_string());
     if debug_enabled {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "[GARFIELD-WG-UNIT] phase={phase} unit={unit_name} ml_features={ml_feature_count} elapsed={elapsed_s:.1}s metric={} current={} rss={} footprint={}",
             sample.metric,
             format_bytes(sample.current_bytes),
             rss_txt,
             footprint_txt,
-        );
+        ));
     }
     if let Some(limit) = limit_bytes {
         if sample.current_bytes > limit {
@@ -976,21 +976,21 @@ fn garfield_prepare_breakpoint(phase: &str, detail: Option<&str>) -> Result<(), 
     let detail_txt = detail.unwrap_or("");
     if debug_enabled {
         if detail_txt.is_empty() {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "[GARFIELD-PREP] phase={phase} metric={} current={} rss={} footprint={}",
                 sample.metric,
                 format_bytes(sample.current_bytes),
                 rss_txt,
                 footprint_txt,
-            );
+            ));
         } else {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "[GARFIELD-PREP] phase={phase} detail={detail_txt} metric={} current={} rss={} footprint={}",
                 sample.metric,
                 format_bytes(sample.current_bytes),
                 rss_txt,
                 footprint_txt,
-            );
+            ));
         }
     }
     if let Some(limit) = limit_bytes {
@@ -1211,7 +1211,7 @@ impl Max6GenotypePrepProfiler {
         } else {
             format!("{detail} rss_samples={}", memory.samples)
         };
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "{}",
             format_max6_genotype_prep_profile_line(
                 name,
@@ -1225,7 +1225,7 @@ impl Max6GenotypePrepProfiler {
                 footprint_peak,
                 detail.as_str(),
             )
-        );
+        ));
     }
 }
 
@@ -4026,7 +4026,7 @@ fn maybe_print_max6_gpu_batch_profile(timing: &Max6ObservedScanTiming) {
         return;
     }
     let u = timing.upstream_timing;
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "[MAX6-WSCAN-PROFILE] units={} upstream(meta_io={:.3}s geno_io={:.3}s qc_pack={:.3}s win_emit={:.3}s ld_sel={:.3}s chunks={}) screen(batches={} prep={:.3}s mem_prep={:.3}s scan_merge={:.3}s finalize={:.3}s) grm_int(wall={:.3}s batch_unique_pairs_sum={} pair_occ={} batches={} task_sum={:.3}s) drain={:.3}s",
         timing.units_timed,
         u.metadata_io_wall_seconds,
@@ -4046,7 +4046,7 @@ fn maybe_print_max6_gpu_batch_profile(timing: &Max6ObservedScanTiming) {
         timing.grm_int_batches,
         timing.grm_int_task_seconds,
         timing.scan_result_drain_wall_seconds,
-    );
+    ));
     let g = timing.gpu_batch_timing;
     if g.gpu_batches == 0 {
         return;
@@ -4056,7 +4056,7 @@ fn maybe_print_max6_gpu_batch_profile(timing: &Max6ObservedScanTiming) {
     } else {
         0.0
     };
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "[MAX6-GPU-BATCH] batches={} total_blocks={} refine_blocks={} ({:.2}%) finalist_pairs={} | pair_scan_merge={:.3}s [gather_pack={:.3}s block_plan={:.3}s gpu_reduce={:.3}s host_unique={:.3}s host_pass12={:.3}s gpu_refine_kernel={:.3}s host_refine_merge={:.3}s] fp64_finalize={:.3}s",
         g.gpu_batches,
         g.total_blocks,
@@ -4072,11 +4072,11 @@ fn maybe_print_max6_gpu_batch_profile(timing: &Max6ObservedScanTiming) {
         g.gpu_refine_kernel_seconds,
         g.host_refine_merge_seconds,
         timing.screen_finalist_wall_seconds,
-    );
+    ));
     if let Some(m) = crate::bed2bit_gpu::take_metal_max6_reduce_profile() {
         let wait_overhead_s = (m.wait_wall_s - m.gpu_exec_s).max(0.0);
         const MIB: f64 = 1024.0 * 1024.0;
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "[MAX6-METAL-REDUCE] calls={} blocks={} data(bits={:.1}MiB meta={:.1}MiB out={:.1}MiB) | wall={:.3}s [validate={:.3}s lock_alloc={:.3}s h2d_copy={:.3}s encode_commit={:.3}s wait_wall={:.3}s (gpu_exec={:.3}s wait_overhead={:.3}s kernel_sched={:.3}s) d2h_copy={:.3}s]",
             m.calls,
             m.total_blocks,
@@ -4093,7 +4093,7 @@ fn maybe_print_max6_gpu_batch_profile(timing: &Max6ObservedScanTiming) {
             wait_overhead_s,
             m.kernel_exec_s,
             m.d2h_memcpy_s,
-        );
+        ));
     }
 }
 

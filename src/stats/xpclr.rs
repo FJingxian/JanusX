@@ -3735,12 +3735,12 @@ fn run_xpclr(
         };
         let integrator = if use_simpson { "simpson" } else { "gl24" };
         let ld_mode = if use_scalar_ld { "scalar" } else { "syrk" };
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "[xpclr-profile] integrator={integrator} ld={ld_mode} | total={total_s:.3}s | setup+map={setup_s:.3}s | pass1={pass1_s:.3}s (io={pass1_io_s:.3}s, scan={pass1_scan_s:.3}s) | pass2={pass2_s:.3}s (io={pass2_io_s:.3}s, scan+nullL+decode={pass2_scan_s:.3}s, submit/backpressure={pass2_submit_s:.3}s, final_drain+spool={pass2_drain_s:.3}s)"
-        );
-        eprintln!(
+        ));
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "[xpclr-profile] workers(threads={effective_threads}, eval_windows={eval_win}/{total_windows}, avg_snps={avg_snps:.1}): ld_cpu={ld_cpu_s:.3}s ({ld_pct:.1}%), model_lik_cpu={lik_cpu_s:.3}s ({lik_pct:.1}%), sum_cpu={worker_total_cpu_s:.3}s"
-        );
+        ));
     }
     Ok((total_windows, valid))
 }

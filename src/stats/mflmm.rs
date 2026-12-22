@@ -8006,7 +8006,7 @@ impl MflmmPreparedState {
             gpu_panel_resident_rows,
             m1,
         );
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "mflmm stage timing gpu={} panel_gpu={} n={} m_total={} m_tested={} m1={} regions={} h2={:.10} delta={:.10e} nystrom_r={} (build={:.1}ms) pcg_iters=avg:{:.1}/max:{} ({:.2}s) w_tail={:.6} cal_trim={:.6} (lam_raw={:.3}->lam_cal={:.3}) refine={}/{} (fail={}, {:.1}it, {:.2}s) panel={:.2}s vc={:.2}s tail_cal={:.2}s schur_cal={:.2}s scan={:.2}s total={:.2}s",
             gpu_tag,
             panel_gpu_tag,
@@ -8037,7 +8037,7 @@ impl MflmmPreparedState {
             schur_cal_secs,
             scan_secs,
             total_secs
-        );
+        ));
         let scan_mode = if gpu_scan_used { "stream" } else { "cpu" };
         emit_gwas_stage_timing(&GwasStageTimingReport {
             engine: "mflmm",
@@ -9215,7 +9215,7 @@ mod tests {
         };
 
         // Enable exact PCG denominator refinement on all SNPs for exact dense-GLS parity check.
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_ref = std::env::var("JANUSX_MFLMM_REFINE_THRESH").ok();
         let prev_gpu = std::env::var("JANUSX_DISABLE_GPU").ok();
         std::env::set_var("JANUSX_MFLMM_REFINE_THRESH", "1e-9");
@@ -9660,7 +9660,7 @@ mod tests {
         };
 
         // Compare explicit opt-out (NO refinement) against DEFAULT auto exact-denominator refinement.
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_ref = std::env::var("JANUSX_MFLMM_REFINE_THRESH").ok();
         let prev_gpu = std::env::var("JANUSX_DISABLE_GPU").ok();
         std::env::remove_var("JANUSX_MFLMM_REFINE_THRESH");
@@ -9878,7 +9878,7 @@ mod tests {
         let sample_idx: Vec<usize> = (0..n).collect();
         let x_cov = vec![1.0_f64; n];
 
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_ref = std::env::var("JANUSX_MFLMM_REFINE_THRESH").ok();
         let prev_gpu = std::env::var("JANUSX_DISABLE_GPU").ok();
         std::env::remove_var("JANUSX_MFLMM_REFINE_THRESH");
@@ -10265,6 +10265,7 @@ mod tests {
 
     #[test]
     fn mflmm_pgen_matches_bed_output_verbatim() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         pyo3::Python::initialize();
         let n = 48usize;
         let m = 180usize;
@@ -10431,6 +10432,7 @@ mod tests {
 
     #[test]
     fn test_mflmm_fixed_h2_delta_matches_panel_exact_under_strong_covariate_and_zero_h2() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let n = 128usize;
         let m = 256usize;
         let mut seed: u64 = 0x51a7_2026_u64;

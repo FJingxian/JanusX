@@ -7008,10 +7008,10 @@ fn finalize_rrblup_exact_snp_cache_from_gram(
     };
     let _blas_guard = OpenBlasThreadGuard::enter(blas_threads_effective);
     if stage_timing {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "rrBLUP-EXACT prepare checkpoint stage=post_build_A {}",
             rrblup_exact_memory_snapshot(),
-        );
+        ));
     }
     let t_center = if stage_timing {
         Some(Instant::now())
@@ -7036,11 +7036,11 @@ fn finalize_rrblup_exact_snp_cache_from_gram(
     let (evals_all, mut evecs, eig_backend) = symmetric_eigh_f64_row_major(&a_star, eff_m)?;
     drop(a_star);
     if stage_timing {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "rrBLUP-EXACT prepare checkpoint stage=post_eigh backend={} {}",
             eig_backend,
             rrblup_exact_memory_snapshot(),
-        );
+        ));
     }
     let eigh_secs = t_eigh
         .map(|t0| t0.elapsed().as_secs_f64())
@@ -7092,7 +7092,7 @@ fn finalize_rrblup_exact_snp_cache_from_gram(
         let known_secs = build_a_secs + eigh_secs + basis_secs;
         let other_secs = (total_secs - known_secs).max(0.0_f64);
         let pct = |x: f64| -> f64 { (x * 100.0) / total_secs };
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "rrBLUP-EXACT prepare timing n_train={} m={} rank={} build_A={:.3}s ({:.1}%) [decode={:.3}s cast={:.3}s syrk={:.3}s center={:.3}s] eigh={:.3}s ({:.1}%) basis={:.3}s ({:.1}%) other={:.3}s ({:.1}%) total={:.3}s backend={}",
             n_train,
             eff_m,
@@ -7111,7 +7111,7 @@ fn finalize_rrblup_exact_snp_cache_from_gram(
             pct(other_secs),
             total_secs,
             eig_backend,
-        );
+        ));
     }
 
     Ok(RrblupExactSnpPreparedInner {
@@ -7180,7 +7180,7 @@ fn build_rrblup_exact_snp_cache_from_source(
     let mut a_star = vec![0.0_f64; eff_m * eff_m];
     let mut row_sum = vec![0.0_f64; eff_m];
     if stage_timing {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "rrBLUP-EXACT prepare workspace n_train={} m={} sample_block={} stream_row_block={} backend={} alloc[a_star={} row_sum={} window_target={}] {}",
             n_train,
             eff_m,
@@ -7191,7 +7191,7 @@ fn build_rrblup_exact_snp_cache_from_source(
             format_bytes((row_sum.len() * std::mem::size_of::<f64>()) as u64),
             format_bytes(window_target_bytes as u64),
             rrblup_exact_memory_snapshot(),
-        );
+        ));
     }
     let (build_a_decode_secs, build_a_cast_secs, build_a_rankk_secs) =
         accumulate_rrblup_exact_gram_from_source(
@@ -7333,7 +7333,7 @@ fn build_rrblup_exact_snp_raw_full_from_source(
         .map(|i| a_full_raw[i * eff_m + i].max(0.0_f64))
         .sum();
     if let Some(start) = t0 {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "rrBLUP-EXACT raw_full timing n_full={} m={} decode={:.3}s cast={:.3}s syrk={:.3}s total={:.3}s",
             n_full,
             eff_m,
@@ -7341,7 +7341,7 @@ fn build_rrblup_exact_snp_raw_full_from_source(
             cast_s,
             syrk_s,
             start.elapsed().as_secs_f64(),
-        );
+        ));
     }
     Ok(RrblupExactSnpRawFullInner {
         source_fingerprint: resolved_fingerprint,
@@ -7451,13 +7451,13 @@ where
         times
     };
     if stage_timing {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "rrBLUP-EXACT prepare_from_raw n_full={} n_train={} n_val={} m={}",
             raw_full.n_full,
             n_train,
             val_idx.len(),
             eff_m,
-        );
+        ));
     }
     let subtraction_trace_scale = if val_idx.is_empty() {
         None
@@ -7487,10 +7487,10 @@ where
         Ok(cache) => Ok(cache),
         Err(err) if err == RRBLUP_EXACT_SUBTRACTION_FALLBACK_DIRECT_MSG => {
             if stage_timing {
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "rrBLUP-EXACT prepare_from_raw fallback=direct n_train={} m={}",
                     n_train, eff_m,
-                );
+                ));
             }
             let source = build_source()?;
             build_rrblup_exact_snp_cache_from_source(
@@ -7593,7 +7593,7 @@ fn fit_rrblup_exact_snp_from_cache_source(
         })
         .sum::<f64>();
     if stage_timing {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "rrBLUP-EXACT fit workspace n_train={} m={} rank={} sample_block={} stream_row_block={} n_test={} train_pred={} backend={} alloc[y_center={} coeff={} y_proj={} beta={} pred_out={}] {}",
             cache.n_train,
             cache.m,
@@ -7618,7 +7618,7 @@ fn fit_rrblup_exact_snp_from_cache_source(
                 ((cache.train_idx.len() + test_idx.len()) * std::mem::size_of::<f64>()) as u64
             ),
             rrblup_exact_memory_snapshot(),
-        );
+        ));
     }
     let mut source = build_rrblup_source(
         resident_packed_flat,
@@ -7689,10 +7689,10 @@ fn fit_rrblup_exact_snp_from_cache_source(
     drop(tmp_dot);
     drop(y_center_f32);
     if stage_timing {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "rrBLUP-EXACT fit checkpoint stage=post_build_z {}",
             rrblup_exact_memory_snapshot(),
-        );
+        ));
     }
 
     let blas_threads_effective = if blas_threads > 0 {
@@ -7823,13 +7823,13 @@ fn fit_rrblup_exact_snp_from_cache_source(
         0.0_f64
     };
     if stage_timing {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "rrBLUP-EXACT fit checkpoint stage=post_solve lambda={:.6e} var_g={:.6e} sigma_e2={:.6e} {}",
             lambda_opt,
             var_g,
             sigma_e2,
             rrblup_exact_memory_snapshot(),
-        );
+        ));
     }
     let denom = var_g + sigma_e2;
     let pve_trainvar = if denom.is_finite() && denom > 0.0_f64 {
@@ -7970,7 +7970,7 @@ fn fit_rrblup_exact_snp_from_cache_source(
         let known_secs = build_z_secs + project_secs + reml_secs + solve_secs + predict_secs;
         let other_secs = (total_secs - known_secs).max(0.0_f64);
         let pct = |x: f64| -> f64 { (x * 100.0) / total_secs };
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "rrBLUP-EXACT fit timing n_train={} m={} rank={} build_z={:.3}s ({:.1}%) [decode={:.3}s mul={:.3}s] project={:.3}s ({:.1}%) reml={:.3}s ({:.1}%) solve_beta={:.3}s ({:.1}%) predict={:.3}s ({:.1}%) [train={:.3}s test={:.3}s] other={:.3}s ({:.1}%) total={:.3}s backend={}",
             cache.n_train,
             cache.m,
@@ -7993,7 +7993,7 @@ fn fit_rrblup_exact_snp_from_cache_source(
             pct(other_secs),
             total_secs,
             cache.eig_backend,
-        );
+        ));
     }
 
     Ok((
@@ -9528,7 +9528,7 @@ fn rrblup_pcg_bed_impl<'py>(
                                         acc.gpu_stream_ok_chunks,
                                         acc.gpu_fallback_chunks,
                                     );
-                                    eprintln!(
+                                    crate::bed2bit_gpu::emit_native_notice("info", &format!(
                                         "rrBLUP-PCG(dual) stage timing iter={}/{} decode={:.3}s ({:.1}%) xmul={:.3}s ({:.1}%) xtmul={:.3}s ({:.1}%) update={:.3}s ({:.1}%) callback={:.3}s ({:.1}%) total={:.3}s bed2bit_gpu={}",
                                         iters_now,
                                         iters_max,
@@ -9544,7 +9544,7 @@ fn rrblup_pcg_bed_impl<'py>(
                                         pct(cb_s),
                                         elapsed,
                                         gpu_tag
-                                    );
+                                    ));
                                 }
                             }
                         }
@@ -9640,7 +9640,7 @@ fn rrblup_pcg_bed_impl<'py>(
                                 acc.gpu_stream_ok_chunks,
                                 acc.gpu_fallback_chunks,
                             );
-                            eprintln!(
+                            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                                 "rrBLUP-PCG(dual) stage timing final iter={}/{} decode={:.3}s ({:.1}%) xmul={:.3}s ({:.1}%) xtmul={:.3}s ({:.1}%) update={:.3}s ({:.1}%) callback={:.3}s ({:.1}%) total={:.3}s precond={} bed2bit_gpu={}",
                                 iters_done,
                                 max_iter,
@@ -9657,7 +9657,7 @@ fn rrblup_pcg_bed_impl<'py>(
                                 elapsed,
                                 precond_tag,
                                 gpu_tag
-                            );
+                            ));
                         }
                     }
                     let pcg_solve_secs = t_pcg_solve
@@ -9778,7 +9778,7 @@ fn rrblup_pcg_bed_impl<'py>(
                             let api_total = api_t0
                                 .map(|t| t.elapsed().as_secs_f64())
                                 .unwrap_or(0.0);
-                            eprintln!(
+                            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                                 "rrBLUP-PCG(dual) api breakdown load_bed={:.3}s row_flip={:.3}s stats_prep={:.3}s op_init={:.3}s (luts={:.3}s gpu_upload={:.3}s) pcg_solve={:.3}s (xmul={:.3}s iter0_ss={:.3}s) recover_beta={:.3}s train_pred={:.3}s api_total={:.3}s",
                                 load_bed_secs,
                                 row_flip_secs,
@@ -9792,7 +9792,7 @@ fn rrblup_pcg_bed_impl<'py>(
                                 recover_beta_secs,
                                 train_pred_secs,
                                 api_total
-                            );
+                            ));
                         }
                     }
                     return Ok((
@@ -9848,14 +9848,14 @@ fn rrblup_pcg_bed_impl<'py>(
                     let prep_known = prep_decode_s + prep_rhs_s + prep_diag_s;
                     let prep_other_s = (prep_total - prep_known).max(0.0_f64);
                     let pct = |x: f64| -> f64 { (x * 100.0) / prep_total };
-                    eprintln!(
+                    crate::bed2bit_gpu::emit_native_notice("info", &format!(
                         "rrBLUP-PCG pre-pass timing decode={:.3}s ({:.1}%) rhs={:.3}s ({:.1}%) diag={:.3}s ({:.1}%) other={:.3}s ({:.1}%) total={:.3}s",
                         prep_decode_s, pct(prep_decode_s),
                         prep_rhs_s, pct(prep_rhs_s),
                         prep_diag_s, pct(prep_diag_s),
                         prep_other_s, pct(prep_other_s),
                         prep_total
-                    );
+                    ));
                 }
 
                 let mut last_notified = 0usize;
@@ -9936,7 +9936,7 @@ fn rrblup_pcg_bed_impl<'py>(
                                     let known = decode_s + xmul_s + xtmul_s + cb_s;
                                     let update_s = (elapsed - known).max(0.0_f64);
                                     let pct = |x: f64| -> f64 { (x * 100.0) / elapsed };
-                                    eprintln!(
+                                    crate::bed2bit_gpu::emit_native_notice("info", &format!(
                                         "rrBLUP-PCG stage timing iter={}/{} decode={:.3}s ({:.1}%) xmul={:.3}s ({:.1}%) xtmul={:.3}s ({:.1}%) update={:.3}s ({:.1}%) callback={:.3}s ({:.1}%) total={:.3}s",
                                         iters_now,
                                         iters_max,
@@ -9946,7 +9946,7 @@ fn rrblup_pcg_bed_impl<'py>(
                                         update_s, pct(update_s),
                                         cb_s, pct(cb_s),
                                         elapsed
-                                    );
+                                    ));
                                 }
                             }
                         }
@@ -9977,7 +9977,7 @@ fn rrblup_pcg_bed_impl<'py>(
                         let known = decode_s + xmul_s + xtmul_s + cb_s;
                         let update_s = (elapsed - known).max(0.0_f64);
                         let pct = |x: f64| -> f64 { (x * 100.0) / elapsed };
-                        eprintln!(
+                        crate::bed2bit_gpu::emit_native_notice("info", &format!(
                             "rrBLUP-PCG stage timing final iter={}/{} decode={:.3}s ({:.1}%) xmul={:.3}s ({:.1}%) xtmul={:.3}s ({:.1}%) update={:.3}s ({:.1}%) callback={:.3}s ({:.1}%) total={:.3}s",
                             iters_done,
                             max_iter,
@@ -9987,7 +9987,7 @@ fn rrblup_pcg_bed_impl<'py>(
                             update_s, pct(update_s),
                             cb_s, pct(cb_s),
                             elapsed
-                        );
+                        ));
                     }
                 }
 
@@ -11793,7 +11793,7 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
         } else {
             "identity".to_string()
         };
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "rrBLUP-PCG(dual-batch) api breakdown k={} chunk_k={} nystrom_wave_k={} max_iter_done={} gpu_upload=0.000s iter0_ss={:.3}s precond={} pcg_solve={:.3}s recover_beta={:.3}s api_total={:.3}s bed2bit_gpu=cpu_multi_rhs",
             tasks.len(),
             planned_k,
@@ -11804,7 +11804,7 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
             pcg_solve_secs,
             recover_secs,
             api_total,
-        );
+        ));
     }
     Ok((all_results, exec_meta))
 }
@@ -13673,7 +13673,7 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
         } else {
             "identity".to_string()
         };
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "rrBLUP-PCG(dual-batch) api breakdown k={} chunk_k={} max_iter_done={} gpu_upload={:.3}s iter0_ss={:.3}s precond={} pcg_solve={:.3}s recover_beta={:.3}s api_total={:.3}s bed2bit_gpu={}",
             tasks.len(),
             planned_k,
@@ -13685,7 +13685,7 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
             recover_secs,
             api_total,
             gpu_mode_tag,
-        );
+        ));
     }
     Ok((all_results, exec_meta))
 }
@@ -14886,7 +14886,7 @@ fn try_rrblup_standardized_grm_gpu(
     }
 
     if let Some(t0) = t_total {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "rrBLUP-GRM(gpu) backend={} n_full={} n_out={} m={} m_eff={} prec={} chunk={} read={:.3}s grm_push={:.3}s res_write={:.3}s (rows={}/{}) total={:.3}s",
             backend_tag,
             n_samples,
@@ -14901,7 +14901,7 @@ fn try_rrblup_standardized_grm_gpu(
             res_written,
             m,
             t0.elapsed().as_secs_f64()
-        );
+        ));
     }
     Some(grm_out)
 }
@@ -15380,7 +15380,7 @@ pub fn rrblup_standardized_grm_from_source<'py>(
 
             scale_and_mirror_rrblup_grm(&mut grm, n, 1.0_f64 / m_effective as f64);
             if let Some(t0) = cpu_t0 {
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "rrBLUP-GRM(cpu) n_full={} n_out={} m={} m_eff={} res_write={:.3}s (rows={}/{}) total={:.3}s",
                     n_samples,
                     n_out,
@@ -15390,7 +15390,7 @@ pub fn rrblup_standardized_grm_from_source<'py>(
                     res_written,
                     m,
                     t0.elapsed().as_secs_f64()
-                );
+                ));
             }
             Ok(grm)
         })

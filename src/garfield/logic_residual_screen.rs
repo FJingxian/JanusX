@@ -3537,13 +3537,13 @@ fn scan_residual_pairs_packed_max6_batch_with_min_anchor_len_and_profile(
                 static FALLBACK_COUNT: AtomicUsize = AtomicUsize::new(0);
                 let count = FALLBACK_COUNT.fetch_add(1, AtomicOrdering::Relaxed) + 1;
                 if count == 1 || super::garfield_stage_profile_enabled() {
-                    eprintln!(
+                    crate::bed2bit_gpu::emit_native_notice("info", &format!(
                         "[MAX6-GPU-FALLBACK] count={} m_unique={} n_samples={} reason={}",
                         count,
                         all_rows.len(),
                         n_samples,
                         err
-                    );
+                    ));
                 }
             }
         }

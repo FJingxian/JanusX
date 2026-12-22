@@ -507,27 +507,27 @@ pub(crate) fn build_phase_donor_index_with_pool_view(
                 || (view.target_window().chrom == "9" && view.target_window().index == 35))
                 && trace_sample < view.target_samples()
             {
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "JANUSX_DONOR_HEADER\tSEED={seed}\tDIRECTION={direction:?}\tSAMPLE={trace_sample}\tCANDIDATES={candidate_limit}\tIGNORE_IBD2={trace_ignore_ibd2}\tSTEP_CM={step_cm:.12}\tSPAN={:.12}\tNSTEPS={}",
                     cm_positions.last().copied().unwrap_or(0.0)
                         - cm_positions.first().copied().unwrap_or(0.0),
                     step_ranges.len()
-                );
+                ));
                 let hap0 = 2 * trace_sample;
                 for step in 0..step_ranges.len() {
                     let offset = step * n_proposal_haplotypes;
                     let [first, second] = donor_haplotypes.raw_pair(offset + hap0);
-                    eprintln!(
+                    crate::bed2bit_gpu::emit_native_notice("info", &format!(
                         "JANUSX_DONOR\tSEED={seed}\tSTEP={step}\tHAP0={}\tHAP1={}",
                         first, second
-                    );
+                    ));
                 }
             }
         }
     }
 
     if let Some(started) = profile_started {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_PBWT_CALL_PROFILE window={}:{} direction={direction:?} steps={} haplotypes={} batches={} ibd2_intervals={} encode_s={:.6} search_s={:.6} search_thread_s={:.6} total_s={:.6}",
             view.target_window().chrom,
             view.target_window().index,
@@ -539,7 +539,7 @@ pub(crate) fn build_phase_donor_index_with_pool_view(
             search_elapsed.as_secs_f64(),
             search_thread_elapsed.as_secs_f64(),
             started.elapsed().as_secs_f64(),
-        );
+        ));
     }
     Ok(PhasePbwtIndex {
         n_haplotypes,
@@ -1388,10 +1388,10 @@ fn build_phase_donor_batch<T: DonorProposalId>(
                                 .collect(),
                             PhaseStepCodes::Wide(rows) => rows[row_start..row_end].to_vec(),
                         };
-                        eprintln!(
+                        crate::bed2bit_gpu::emit_native_notice("info", &format!(
                             "JANUSX_PBWT_STATE\tWINDOW={}\tDIRECTION=Forward\tSTEP={step}\tSEED={seed}\tCODES={codes_dbg:?}\tORDER={order:?}\tDIVERGENCE={divergence:?}",
                             view.target_window().index,
-                        );
+                        ));
                     }
                     if step >= batch_start {
                         random.reset(seed.wrapping_add(step as u64));
@@ -1450,10 +1450,10 @@ fn build_phase_donor_batch<T: DonorProposalId>(
                                 .collect(),
                             PhaseStepCodes::Wide(rows) => rows[row_start..row_end].to_vec(),
                         };
-                        eprintln!(
+                        crate::bed2bit_gpu::emit_native_notice("info", &format!(
                             "JANUSX_PBWT_STATE\tWINDOW={}\tDIRECTION=Reverse\tSTEP={step}\tSEED={seed}\tCODES={codes_dbg:?}\tORDER={order:?}\tDIVERGENCE={divergence:?}",
                             view.target_window().index,
-                        );
+                        ));
                     }
                     let in_batch = (batch_start..batch_end).contains(&step);
                     if in_batch && trace_target && trace_seed {
@@ -1464,10 +1464,10 @@ fn build_phase_donor_batch<T: DonorProposalId>(
                                 .collect(),
                             PhaseStepCodes::Wide(rows) => rows[row_start..row_end].to_vec(),
                         };
-                        eprintln!(
+                        crate::bed2bit_gpu::emit_native_notice("info", &format!(
                             "JANUSX_STEP_CODES\tWINDOW={}\tSTEP={step}\tSTART={start}\tEND={end}\tCODES={codes_dbg:?}",
                             view.target_window().index,
-                        );
+                        ));
                     }
                     if step == 44 && trace_target && trace_seed {
                         let calls = (0..view.n_samples())
@@ -1480,16 +1480,16 @@ fn build_phase_donor_batch<T: DonorProposalId>(
                                 )
                             })
                             .collect::<Vec<_>>();
-                        eprintln!(
+                        crate::bed2bit_gpu::emit_native_notice("info", &format!(
                             "JANUSX_PBWT_RAW_CALLS\tWINDOW={}\tSTEP={step}\tMARKER={start}\tCALLS={calls:?}",
                             view.target_window().index
-                        );
+                        ));
                     }
                     if in_batch && trace_target && trace_seed {
-                        eprintln!(
+                        crate::bed2bit_gpu::emit_native_notice("info", &format!(
                             "JANUSX_PBWT_STEP_STATE\tWINDOW={}\tSEED={seed}\tSTEP={step}\tSTART={start}\tEND={end}\tORDER={order:?}\tDIVERGENCE={divergence:?}",
                             view.target_window().index
-                        );
+                        ));
                     }
                     if in_batch {
                         random.reset(seed.wrapping_add(step as u64));
@@ -3175,7 +3175,7 @@ pub(crate) fn initialize_with_reference_pool(
     if let Some(started) = rows_started {
         let rows_elapsed = started.elapsed();
         if let Some(total_started) = profile_started {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "JANUSX_IMP_INITIAL_PHASE_PROFILE markers={} samples={} chunks={} threads={} phase_s={:.6} reverse_thread_s={:.6} forward_thread_s={:.6} stitch_s={:.6} rows_s={:.6} total_s={:.6}",
                 n_markers,
                 n_samples,
@@ -3187,7 +3187,7 @@ pub(crate) fn initialize_with_reference_pool(
                 stitch_elapsed.as_secs_f64(),
                 rows_elapsed.as_secs_f64(),
                 total_started.elapsed().as_secs_f64(),
-            );
+            ));
         }
     }
     if std::env::var("JANUSX_TRACE_INITIAL_PHASE_WINDOW")
@@ -3199,10 +3199,10 @@ pub(crate) fn initialize_with_reference_pool(
                 .iter()
                 .map(|call| call.alleles)
                 .collect::<Vec<_>>();
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "JANUSX_INIT_GT\tWINDOW={}\tPOS={}\tCALLS={calls:?}",
                 window.index, row.meta.pos
-            );
+            ));
         }
     }
     Ok(PhasedWindow {

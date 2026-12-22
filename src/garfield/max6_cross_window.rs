@@ -413,7 +413,7 @@ pub(super) fn max6_cross_window_audit_window_parity(
                 screen.selected_global_rows[union_pair.first],
                 screen.selected_global_rows[union_pair.second],
             );
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "[MAX6-CROSS-WINDOW-PARITY-TOP10] unit={} rank={} reference_pair={}-{} reference_key={} reference_score={:.17e} reference_union_score={:.17e} union_pair={}-{} union_key={} union_score={:.17e} union_reference_score={:.17e} reference_pair_gap={:.17e} union_pair_gap={:.17e}",
                 unit_index,
                 rank + 1,
@@ -431,7 +431,7 @@ pub(super) fn max6_cross_window_audit_window_parity(
                     - reference_scores_by_candidate[union_candidate],
                 union_scores_by_candidate[reference_candidate]
                     - union_scores_by_candidate[union_candidate],
-            );
+            ));
         }
     }
     audit.rank_changed_pairs = rank_audit.rank_changed_pairs;

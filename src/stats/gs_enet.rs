@@ -1940,7 +1940,7 @@ fn run_enet_active_set_fit(
     }
 
     if env_truthy_enet("JX_GS_ENET_DEBUG") || env_truthy_enet("JX_GS_DEBUG") {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "[GS-ENET-DEBUG] scans={} outer_iters={} gpu_slabs={} cpu_slabs={} active_k={} nz={} alpha={:.6e} l1_ratio={:.4} conv={} cd_conv={} violators={} max_viol={:.3e}",
             diag.scans,
             outer_iters_run,
@@ -1954,7 +1954,7 @@ fn run_enet_active_set_fit(
             last_cd_ok,
             kkt_violators_left,
             max_kkt_violation
-        );
+        ));
     }
 
     let mut yhat_te = vec![y_mean; n_te];

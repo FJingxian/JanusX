@@ -124,15 +124,15 @@ fn farmcpu_emit_mem_debug(stage: &str, detail: &str) {
             .footprint_bytes
             .map(format_bytes)
             .unwrap_or_else(|| "NA".to_string());
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "[farmcpu-mem] stage={stage} {}={} rss={} footprint={} detail={detail}",
             usage.metric,
             format_bytes(usage.current_bytes),
             rss,
             footprint,
-        );
+        ));
     } else {
-        eprintln!("[farmcpu-mem] stage={stage} rss=NA detail={detail}");
+        crate::bed2bit_gpu::emit_native_notice("info", &format!("[farmcpu-mem] stage={stage} rss=NA detail={detail}"));
     }
 }
 
@@ -233,7 +233,7 @@ fn farmcpu_stage1_emit_iter_timing(
             0.0_f64
         }
     };
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "FarmCPU stage1 iter timing route={} iter={}/{} qtn_in={} qtn_out={} candidates={} build_x={:.3}s ({:.1}%) pinv={:.3}s ({:.1}%) fem={:.3}s ({:.1}%) rem={:.3}s ({:.1}%) merge={:.3}s ({:.1}%) callback={:.3}s ({:.1}%) other={:.3}s ({:.1}%) total={:.3}s",
         route_label,
         iter_idx + 1,
@@ -256,7 +256,7 @@ fn farmcpu_stage1_emit_iter_timing(
         other_secs,
         pct(other_secs),
         total_secs,
-    );
+    ));
 }
 
 fn farmcpu_stage1_emit_total_timing(_route: FarmcpuRoute, acc: &FarmcpuStage1TimingAccum) {
@@ -280,7 +280,7 @@ fn farmcpu_stage1_emit_total_timing(_route: FarmcpuRoute, acc: &FarmcpuStage1Tim
         }
     };
     let fem_side_secs = acc.build_x_secs + acc.pinv_secs + acc.fem_secs;
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "FarmCPU stage1 total timing route={} iters={} fem_side={:.3}s ({:.1}%) [build_x={:.3}s ({:.1}%) pinv={:.3}s ({:.1}%) fem_scan={:.3}s ({:.1}%)] rem={:.3}s ({:.1}%) merge={:.3}s ({:.1}%) final_merge={:.3}s ({:.1}%) callback={:.3}s ({:.1}%) other={:.3}s ({:.1}%) total={:.3}s",
         route_label,
         acc.iter_count,
@@ -303,7 +303,7 @@ fn farmcpu_stage1_emit_total_timing(_route: FarmcpuRoute, acc: &FarmcpuStage1Tim
         other_secs,
         pct(other_secs),
         acc.total_secs,
-    );
+    ));
 }
 
 #[inline]
@@ -2543,7 +2543,7 @@ fn build_farmcpu_gpu_resident_cache(
                     "[FarmCPU Metal -pg zero-copy] failed (no copy fallback): {reason} (m={m}, n_samples={n_samples}, bytes_per_snp={bytes_per_snp}, resident_n_snps={}, resident_bytes_per_snp={})",
                     res_bed.n_snps, res_bed.bytes_per_snp
                 );
-                eprintln!("{msg}");
+                crate::bed2bit_gpu::emit_native_notice("warning", &format!("{msg}"));
                 Err(msg)
             };
             if !res_bed.is_active() {
@@ -8127,7 +8127,7 @@ pub fn farmcpu_packed_to_tsv(
                     gpu_telemetry.resident_ok.saturating_add(gpu_telemetry.stream_ok),
                     gpu_telemetry.cpu_fallback,
                 );
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "[farmcpu] bed2bit_gpu={} preload={:.3}s stage1={:.3}s stage2={:.3}s gpu={:.3}s stats={:.3}s boundary={}",
                     gpu_tag,
                     gpu_telemetry.preload_secs,
@@ -8136,7 +8136,7 @@ pub fn farmcpu_packed_to_tsv(
                     gpu_telemetry.gpu_secs,
                     gpu_telemetry.stats_secs,
                     gpu_telemetry.boundary_rows,
-                );
+                ));
             }
             return Ok((
                 written_rows,
@@ -8152,7 +8152,7 @@ pub fn farmcpu_packed_to_tsv(
                 gpu_telemetry.resident_ok.saturating_add(gpu_telemetry.stream_ok),
                 gpu_telemetry.cpu_fallback,
             );
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "[farmcpu] bed2bit_gpu={} preload={:.3}s stage1={:.3}s stage2=0.000s gpu={:.3}s stats={:.3}s boundary={}",
                 gpu_tag,
                 gpu_telemetry.preload_secs,
@@ -8160,7 +8160,7 @@ pub fn farmcpu_packed_to_tsv(
                 gpu_telemetry.gpu_secs,
                 gpu_telemetry.stats_secs,
                 gpu_telemetry.boundary_rows,
-            );
+            ));
         }
         Ok((
             0usize,

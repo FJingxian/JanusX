@@ -118,8 +118,16 @@ def _emit_runtime_warning_once(flag_name: str, message: str) -> None:
         return
     if enabled:
         return
+    text = str(message).strip()
     try:
-        sys.stderr.write(f"\n! Warning: {str(message).strip()}\n")
+        from janusx.script._common.reporting import emit_warning_or_stderr
+
+        emit_warning_or_stderr(text, stderr_prefix="\n! Warning: ")
+        return
+    except Exception:
+        pass
+    try:
+        sys.stderr.write(f"\n! Warning: {text}\n")
         sys.stderr.flush()
     except Exception:
         pass

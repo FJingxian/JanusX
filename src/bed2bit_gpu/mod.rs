@@ -1796,6 +1796,10 @@ mod gpu_ffi {
             err_cap: usize,
         ) -> i32;
         #[cfg(jx_ascend_bed2bit)]
+        pub(super) fn jx_ascend_set_notice_callback(
+            cb: Option<unsafe extern "C" fn(i32, *const c_char)>,
+        );
+        #[cfg(jx_ascend_bed2bit)]
         pub(super) fn jx_ascend_bed2bit_device_count() -> u32;
         #[cfg(jx_ascend_bed2bit)]
         pub(super) fn jx_ascend_bed2bit_device_info(
@@ -2142,6 +2146,246 @@ impl Drop for Bed2BitPackedMatrix {
 
 static GLOBAL_GPU_CTX: OnceLock<Result<Arc<Bed2BitGpuContext>, String>> = OnceLock::new();
 
+struct NativeNoticeScope {
+    id: u64,
+    queue: Vec<(String, String)>,
+}
+
+struct NativeNoticeState {
+    next_scope_id: u64,
+    scopes: Vec<NativeNoticeScope>,
+}
+
+static NATIVE_NOTICE_STATE: OnceLock<Mutex<NativeNoticeState>> = OnceLock::new();
+
+thread_local! {
+    static THREAD_NATIVE_NOTICE_SCOPES: std::cell::RefCell<Vec<u64>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static THREAD_LEGACY_NOTICE_SCOPES: std::cell::RefCell<Vec<u64>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn lock_native_notice_state() -> std::sync::MutexGuard<'static, NativeNoticeState> {
+    let mutex = NATIVE_NOTICE_STATE.get_or_init(|| {
+        Mutex::new(NativeNoticeState {
+            next_scope_id: 1,
+            scopes: Vec::new(),
+        })
+    });
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn push_thread_notice_scope(scope_id: u64) {
+    THREAD_NATIVE_NOTICE_SCOPES.with(|cell| {
+        cell.borrow_mut().push(scope_id);
+    });
+}
+
+fn remove_thread_notice_scope(scope_id: u64) {
+    THREAD_NATIVE_NOTICE_SCOPES.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        if let Some(pos) = stack.iter().rposition(|&id| id == scope_id) {
+            stack.remove(pos);
+        }
+    });
+}
+
+fn push_thread_legacy_scope(scope_id: u64) {
+    THREAD_LEGACY_NOTICE_SCOPES.with(|cell| {
+        cell.borrow_mut().push(scope_id);
+    });
+}
+
+fn remove_thread_legacy_scope(scope_id: u64) {
+    THREAD_LEGACY_NOTICE_SCOPES.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        if let Some(pos) = stack.iter().rposition(|&id| id == scope_id) {
+            stack.remove(pos);
+        }
+    });
+}
+
+fn find_live_thread_scope_id(state: &NativeNoticeState) -> Option<u64> {
+    THREAD_NATIVE_NOTICE_SCOPES.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        stack.retain(|id| state.scopes.iter().any(|s| s.id == *id));
+        stack.last().copied()
+    })
+}
+
+fn find_live_thread_legacy_scope_id(state: &NativeNoticeState) -> Option<u64> {
+    THREAD_LEGACY_NOTICE_SCOPES.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        stack.retain(|id| state.scopes.iter().any(|s| s.id == *id));
+        stack.last().copied()
+    })
+}
+
+fn pop_live_thread_legacy_scope_id(state: &NativeNoticeState) -> Option<u64> {
+    THREAD_LEGACY_NOTICE_SCOPES.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        stack.retain(|id| state.scopes.iter().any(|s| s.id == *id));
+        stack.pop()
+    })
+}
+
+pub(crate) fn current_native_notice_scope_id() -> Option<u64> {
+    let state = lock_native_notice_state();
+    find_live_thread_scope_id(&state)
+}
+
+pub(crate) struct NativeNoticeScopeGuard {
+    pushed_id: Option<u64>,
+}
+
+impl Drop for NativeNoticeScopeGuard {
+    fn drop(&mut self) {
+        if let Some(scope_id) = self.pushed_id.take() {
+            remove_thread_notice_scope(scope_id);
+        }
+    }
+}
+
+pub(crate) fn enter_native_notice_scope(scope_id: Option<u64>) -> NativeNoticeScopeGuard {
+    if let Some(id) = scope_id {
+        push_thread_notice_scope(id);
+    }
+    NativeNoticeScopeGuard {
+        pushed_id: scope_id,
+    }
+}
+
+fn push_native_notice_scope(state: &mut NativeNoticeState) -> u64 {
+    let scope_id = state.next_scope_id;
+    state.next_scope_id = state.next_scope_id.saturating_add(1).max(1);
+    state.scopes.push(NativeNoticeScope {
+        id: scope_id,
+        queue: Vec::new(),
+    });
+    scope_id
+}
+
+fn drain_scope_queue(state: &mut NativeNoticeState, scope_id: u64) -> Vec<(String, String)> {
+    if let Some(scope) = state.scopes.iter_mut().find(|s| s.id == scope_id) {
+        std::mem::take(&mut scope.queue)
+    } else {
+        Vec::new()
+    }
+}
+
+fn remove_scope_and_drain(state: &mut NativeNoticeState, scope_id: u64) -> Vec<(String, String)> {
+    if let Some(idx) = state.scopes.iter().position(|s| s.id == scope_id) {
+        state.scopes.remove(idx).queue
+    } else {
+        Vec::new()
+    }
+}
+
+/// Buffer a native info/warning notice when a Python `RunReporter` is active,
+/// routing to the current thread's active scope first to isolate concurrent
+/// reporters across threads, and falling back to the latest active scope for
+/// unmanaged background threads or stderr for standalone invocations.
+pub(crate) fn emit_native_notice(level: &str, message: &str) {
+    let text = message.trim();
+    if text.is_empty() {
+        return;
+    }
+    {
+        let mut state = lock_native_notice_state();
+        let target_scope = match find_live_thread_scope_id(&state) {
+            Some(scope_id) => state.scopes.iter_mut().find(|s| s.id == scope_id),
+            None => state.scopes.last_mut(),
+        };
+        if let Some(active_scope) = target_scope {
+            active_scope
+                .queue
+                .push((level.to_ascii_lowercase(), text.to_string()));
+            return;
+        }
+    }
+    if level.eq_ignore_ascii_case("info") {
+        eprintln!("{text}");
+    } else if text.starts_with("Warning:") || text.starts_with("warning:") {
+        eprintln!("{text}");
+    } else {
+        eprintln!("Warning: {text}");
+    }
+}
+
+#[pyfunction]
+pub fn begin_native_warning_capture_scope() -> u64 {
+    let mut state = lock_native_notice_state();
+    let scope_id = push_native_notice_scope(&mut state);
+    push_thread_notice_scope(scope_id);
+    scope_id
+}
+
+#[pyfunction]
+pub fn drain_native_warnings_for_scope(scope_id: u64) -> Vec<(String, String)> {
+    let mut state = lock_native_notice_state();
+    drain_scope_queue(&mut state, scope_id)
+}
+
+/// Atomically close a specific capture scope and return only its buffered notices
+/// under a single lock so overlapping `RunReporter` instances remain isolated.
+#[pyfunction]
+pub fn end_native_warning_capture_scope(scope_id: u64) -> Vec<(String, String)> {
+    let mut state = lock_native_notice_state();
+    remove_thread_notice_scope(scope_id);
+    remove_thread_legacy_scope(scope_id);
+    remove_scope_and_drain(&mut state, scope_id)
+}
+
+#[pyfunction]
+pub fn set_native_warning_capture(enabled: bool) {
+    let mut state = lock_native_notice_state();
+    if enabled {
+        let scope_id = push_native_notice_scope(&mut state);
+        push_thread_notice_scope(scope_id);
+        push_thread_legacy_scope(scope_id);
+    } else if let Some(scope_id) = pop_live_thread_legacy_scope_id(&state) {
+        remove_thread_notice_scope(scope_id);
+        let _ = remove_scope_and_drain(&mut state, scope_id);
+    }
+}
+
+#[pyfunction]
+pub fn drain_native_warnings() -> Vec<(String, String)> {
+    let mut state = lock_native_notice_state();
+    if let Some(scope_id) = find_live_thread_legacy_scope_id(&state) {
+        drain_scope_queue(&mut state, scope_id)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Atomically close the current thread's legacy capture scope and drain its
+/// buffered notices under a single lock without touching any other thread's scope.
+#[pyfunction]
+pub fn end_native_warning_capture_and_drain() -> Vec<(String, String)> {
+    let mut state = lock_native_notice_state();
+    if let Some(scope_id) = pop_live_thread_legacy_scope_id(&state) {
+        remove_thread_notice_scope(scope_id);
+        remove_scope_and_drain(&mut state, scope_id)
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(jx_ascend_bed2bit)]
+unsafe extern "C" fn jx_rust_ascend_notice_cb(level: i32, msg: *const std::ffi::c_char) {
+    if msg.is_null() {
+        return;
+    }
+    if let Ok(text) = unsafe { std::ffi::CStr::from_ptr(msg) }.to_str() {
+        let lvl = if level == 0 { "info" } else { "warning" };
+        emit_native_notice(lvl, text);
+    }
+}
+
 /// Emit a one-time fallback warning (matching the macOS LAPACK fallback hint style)
 /// when an initialized GPU/NPU backend cannot run a stage and JanusX falls back to CPU.
 pub(crate) fn emit_gpu_fallback_warning(stage: &str, backend: &str, reason: &str) {
@@ -2153,9 +2397,11 @@ pub(crate) fn emit_gpu_fallback_warning(stage: &str, backend: &str, reason: &str
             return;
         }
     }
-    eprintln!("  backend: CPU (fallback from {backend})");
-    eprintln!(
-        "Warning: {backend} acceleration in {stage} was unavailable or skipped ({reason}); JanusX used CPU instead.\n  Pass -device cpu or set JX_BED2BIT_GPU=off to silence this fallback."
+    emit_native_notice(
+        "warning",
+        &format!(
+            "{backend} acceleration in {stage} was unavailable or skipped ({reason}); JanusX used CPU instead (pass -device cpu or set JX_BED2BIT_GPU=off to silence)."
+        ),
     );
 }
 
@@ -2269,6 +2515,9 @@ impl Bed2BitGpuContext {
 
     #[cfg(jx_ascend_bed2bit)]
     fn try_init_ascend() -> Result<Arc<Self>, String> {
+        unsafe {
+            gpu_ffi::jx_ascend_set_notice_callback(Some(jx_rust_ascend_notice_cb));
+        }
         let mut err_buf = [0 as std::ffi::c_char; 1024];
         let raw = unsafe { gpu_ffi::jx_ascend_bed2bit_create(err_buf.as_mut_ptr(), err_buf.len()) };
         if raw.is_null() {
@@ -5832,6 +6081,171 @@ mod tests {
     };
     use crate::decode::decode_centered_block_packed_f32;
     use crate::lmm_common::rotate_snp_block_with_ut;
+
+    static NATIVE_NOTICE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_native_notice_test() -> std::sync::MutexGuard<'static, ()> {
+        NATIVE_NOTICE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn native_notice_capture_buffers_and_drains_when_enabled() {
+        let _test_guard = lock_native_notice_test();
+        let _ = super::drain_native_warnings();
+        super::set_native_warning_capture(true);
+        super::emit_native_notice("info", "[janusx] First-time Ascend NPU setup");
+        super::emit_native_notice("warning", "Ascend C kernel auto-build failed");
+        let drained = super::end_native_warning_capture_and_drain();
+        assert_eq!(
+            drained,
+            vec![
+                (
+                    "info".to_string(),
+                    "[janusx] First-time Ascend NPU setup".to_string()
+                ),
+                (
+                    "warning".to_string(),
+                    "Ascend C kernel auto-build failed".to_string()
+                ),
+            ]
+        );
+        // Capture depth is now 0, so subsequent notices are not buffered.
+        super::emit_native_notice("info", "standalone notice after capture closed");
+        assert!(super::drain_native_warnings().is_empty());
+    }
+
+    #[test]
+    fn native_notice_overlapping_scopes_isolate_queues() {
+        let _test_guard = lock_native_notice_test();
+        let s1 = super::begin_native_warning_capture_scope();
+        super::emit_native_notice("info", "scope-1-info");
+
+        let s2 = super::begin_native_warning_capture_scope();
+        super::emit_native_notice("warning", "scope-2-warn");
+
+        // Closing outer scope s1 must drain only s1 and leave s2 intact.
+        let drained_s1 = super::end_native_warning_capture_scope(s1);
+        assert_eq!(
+            drained_s1,
+            vec![("info".to_string(), "scope-1-info".to_string())]
+        );
+
+        // Subsequent notices still route to the remaining active scope s2.
+        super::emit_native_notice("info", "scope-2-after-s1-closed");
+        let drained_s2 = super::end_native_warning_capture_scope(s2);
+        assert_eq!(
+            drained_s2,
+            vec![
+                ("warning".to_string(), "scope-2-warn".to_string()),
+                ("info".to_string(), "scope-2-after-s1-closed".to_string()),
+            ]
+        );
+
+        // No active scopes remain, so new notices are not buffered.
+        super::emit_native_notice("info", "standalone after scopes closed");
+        assert!(super::drain_native_warnings().is_empty());
+    }
+
+    #[test]
+    fn native_notice_cross_thread_scopes_isolate_and_propagate() {
+        use std::sync::{Arc, Barrier};
+
+        let _test_guard = lock_native_notice_test();
+        let open_barrier = Arc::new(Barrier::new(2));
+        let emit_barrier = Arc::new(Barrier::new(2));
+
+        let ob_a = Arc::clone(&open_barrier);
+        let eb_a = Arc::clone(&emit_barrier);
+        let handle_a = std::thread::spawn(move || {
+            let scope_a = super::begin_native_warning_capture_scope();
+            ob_a.wait();
+            super::emit_native_notice("info", "thread-a-info");
+            let inherited = super::current_native_notice_scope_id();
+            let worker = std::thread::spawn(move || {
+                let _guard = super::enter_native_notice_scope(inherited);
+                super::emit_native_notice("info", "thread-a-worker-info");
+            });
+            worker.join().expect("worker thread should finish");
+            eb_a.wait();
+            super::end_native_warning_capture_scope(scope_a)
+        });
+
+        let ob_b = Arc::clone(&open_barrier);
+        let eb_b = Arc::clone(&emit_barrier);
+        let handle_b = std::thread::spawn(move || {
+            let scope_b = super::begin_native_warning_capture_scope();
+            ob_b.wait();
+            super::emit_native_notice("warning", "thread-b-warn");
+            eb_b.wait();
+            super::end_native_warning_capture_scope(scope_b)
+        });
+
+        let drained_a = handle_a.join().expect("thread A should finish");
+        let drained_b = handle_b.join().expect("thread B should finish");
+        assert_eq!(
+            drained_a,
+            vec![
+                ("info".to_string(), "thread-a-info".to_string()),
+                ("info".to_string(), "thread-a-worker-info".to_string()),
+            ]
+        );
+        assert_eq!(
+            drained_b,
+            vec![("warning".to_string(), "thread-b-warn".to_string())]
+        );
+    }
+
+    #[test]
+    fn native_notice_legacy_api_cannot_steal_other_thread_scope() {
+        use std::sync::{Arc, Barrier};
+
+        let _test_guard = lock_native_notice_test();
+        for use_legacy_on_a in [false, true] {
+            let emitted_barrier = Arc::new(Barrier::new(2));
+            let stolen_attempt_done = Arc::new(Barrier::new(2));
+
+            let eb_a = Arc::clone(&emitted_barrier);
+            let sd_a = Arc::clone(&stolen_attempt_done);
+            let handle_a = std::thread::spawn(move || {
+                let scope_id = if use_legacy_on_a {
+                    super::set_native_warning_capture(true);
+                    None
+                } else {
+                    Some(super::begin_native_warning_capture_scope())
+                };
+                for i in 0..11 {
+                    super::emit_native_notice("info", &format!("[RSVD-TIME] step={i}"));
+                }
+                eb_a.wait();
+                sd_a.wait();
+                if let Some(sid) = scope_id {
+                    super::end_native_warning_capture_scope(sid)
+                } else {
+                    super::end_native_warning_capture_and_drain()
+                }
+            });
+
+            let eb_b = Arc::clone(&emitted_barrier);
+            let sd_b = Arc::clone(&stolen_attempt_done);
+            let handle_b = std::thread::spawn(move || {
+                eb_b.wait();
+                // Thread B never enabled capture; legacy APIs must not steal or close Thread A's scope.
+                let stolen_drain = super::drain_native_warnings();
+                let stolen_end = super::end_native_warning_capture_and_drain();
+                super::set_native_warning_capture(false);
+                sd_b.wait();
+                (stolen_drain, stolen_end)
+            });
+
+            let (stolen_drain, stolen_end) = handle_b.join().expect("thread B should finish");
+            let drained_a = handle_a.join().expect("thread A should finish");
+            assert!(stolen_drain.is_empty(), "legacy drain stole another thread's notices");
+            assert!(stolen_end.is_empty(), "legacy end stole/closed another thread's scope");
+            assert_eq!(drained_a.len(), 11);
+        }
+    }
 
     #[test]
     fn centered_additive_lut_matches_cpu_decode_exactly() {

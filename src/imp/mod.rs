@@ -45,15 +45,15 @@ fn emit_stage_timestamp(stage: &str, chrom: &str, window_index: u64, run_started
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |duration| duration.as_secs_f64());
     if let Some((vm_rss_bytes, vm_hwm_bytes)) = memory::read_process_rss_hwm_bytes() {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_STAGE_TIMESTAMP stage={stage} window={chrom}:{window_index} unix_s={unix_s:.6} run_elapsed_s={:.6} vm_rss_bytes={vm_rss_bytes} vm_hwm_bytes={vm_hwm_bytes}",
             run_started.elapsed().as_secs_f64()
-        );
+        ));
     } else {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IMP_STAGE_TIMESTAMP stage={stage} window={chrom}:{window_index} unix_s={unix_s:.6} run_elapsed_s={:.6}",
             run_started.elapsed().as_secs_f64()
-        );
+        ));
     }
 }
 
@@ -201,10 +201,10 @@ impl PostPhasePipeline {
                         let _ = done.send(());
                     }
                     if let Some(started) = started {
-                        eprintln!(
+                        crate::bed2bit_gpu::emit_native_notice("info", &format!(
                             "JANUSX_IMP_POSTPHASE_PROFILE job={job_kind} elapsed_s={:.6}",
                             started.elapsed().as_secs_f64()
-                        );
+                        ));
                     }
                 }
                 writer.finish(last_pool.as_deref())
@@ -353,7 +353,7 @@ fn process_post_phase_job(
                 .saturating_sub(selection_elapsed)
                 .saturating_sub(write_elapsed);
             if let Some(started) = job_started {
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "JANUSX_IMP_POSTPHASE_DETAIL_PROFILE job=impute window={} rows={} impute_s={:.6} selection_s={:.6} write_s={:.6} total_s={:.6}",
                     profile_window,
                     emitted_rows,
@@ -361,7 +361,7 @@ fn process_post_phase_job(
                     selection_elapsed.as_secs_f64(),
                     write_elapsed.as_secs_f64(),
                     started.elapsed().as_secs_f64(),
-                );
+                ));
             }
             Ok(())
         }
@@ -392,13 +392,13 @@ fn process_post_phase_job(
             let write_elapsed = write_started.map_or(Duration::ZERO, |started| started.elapsed());
             completed_rows.fetch_add(emitted.len() as u64, Ordering::Relaxed);
             if let Some(started) = job_started {
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "JANUSX_IMP_POSTPHASE_DETAIL_PROFILE job=write rows={} selection_s={:.6} write_s={:.6} total_s={:.6}",
                     emitted.len(),
                     selection_elapsed.as_secs_f64(),
                     write_elapsed.as_secs_f64(),
                     started.elapsed().as_secs_f64(),
-                );
+                ));
             }
             Ok(())
         }
@@ -679,7 +679,7 @@ impl ReferenceWindowStream {
             rows: phased_rows,
         };
         if let Some(started) = finalize_started {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "JANUSX_IMP_REFERENCE_STREAM_PROFILE window={}:{} decode_s={:.6} validate_s={:.6} map_s={:.6} finalize_s={:.6}",
                 target.chrom,
                 target.index,
@@ -687,7 +687,7 @@ impl ReferenceWindowStream {
                 (self.profile_validate_elapsed - profile_validate_start).as_secs_f64(),
                 (self.profile_map_elapsed - profile_map_start).as_secs_f64(),
                 started.elapsed().as_secs_f64(),
-            );
+            ));
         }
         // `read_next` validates every newly decoded row; rows carried across
         // windows were validated when first read, so a whole-window rescan
@@ -1917,7 +1917,7 @@ where
                 .saturating_add(active_estimate.imputation_scratch_bytes_per_worker)
                 .saturating_add(active_estimate.output_scratch_bytes_per_worker)
                 .saturating_mul(active_estimate.worker_count);
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "JANUSX_IMP_MEMORY_ESTIMATE_PROFILE window={}:{} bits_per_allele={} phase_stage_bytes={} phase_init_pbwt_stage_bytes={} phase_stage1_bytes={} phase_stage2_bytes={} imputation_stage_bytes={} output_stage_bytes={} total_bytes={} input_window_bytes={} phase_snapshot_bytes={} phase_base_snapshot_bytes={} initial_pbwt_bytes={} phase_expansion_bytes={} stage1_pbwt_donors_bytes={} stage2_pbwt_donors_bytes={} ibd2_bytes={} phase_worker_bytes={} phase_event_workspace_per_worker={} phase_checkpoint_per_worker={} phase_scratch_per_worker={} imputation_fixed_bytes={} imputation_worker_bytes={} imputation_checkpoint_per_worker={}",
                 window.chrom,
                 window.index,
@@ -1944,7 +1944,7 @@ where
                 active_estimate.imputation_fixed_bytes,
                 imputation_worker_bytes,
                 active_estimate.imputation_checkpoint_bytes_per_worker,
-            );
+            ));
         }
         summary.peak_window_bytes = summary
             .peak_window_bytes
@@ -2127,7 +2127,7 @@ where
                     write_started.map_or(Duration::ZERO, |started| started.elapsed());
                 let impute_elapsed = Duration::ZERO;
                 if let Some(started) = window_started {
-                    eprintln!(
+                    crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "JANUSX_IMP_WINDOW_PROFILE window={}:{} markers={} imp_states={} phase_s={:.6} impute_s={:.6} ibd2_s={:.6} reference_s={:.6} write_s={:.6} total_s={:.6}",
                     output_chrom,
                     output_window_index,
@@ -2139,7 +2139,7 @@ where
                     reference_elapsed.as_secs_f64(),
                     write_elapsed.as_secs_f64(),
                     started.elapsed().as_secs_f64(),
-                );
+                ));
                 }
             }
             Some(ActiveReferenceWindow::Phased(
@@ -2193,7 +2193,7 @@ where
                 let write_elapsed =
                     write_started.map_or(Duration::ZERO, |started| started.elapsed());
                 if let Some(started) = window_started {
-                    eprintln!(
+                    crate::bed2bit_gpu::emit_native_notice("info", &format!(
                         "JANUSX_IMP_WINDOW_PROFILE window={}:{} markers={} imp_states={} phase_s={:.6} impute_s={:.6} ibd2_s={:.6} reference_s={:.6} write_s={:.6} total_s={:.6}",
                         output_chrom,
                         output_window_index,
@@ -2205,7 +2205,7 @@ where
                         reference_elapsed.as_secs_f64(),
                         write_elapsed.as_secs_f64(),
                         started.elapsed().as_secs_f64(),
-                    );
+                    ));
                 }
             }
             None => {
@@ -2231,7 +2231,7 @@ where
                 let write_elapsed =
                     write_started.map_or(Duration::ZERO, |started| started.elapsed());
                 if let Some(started) = window_started {
-                    eprintln!(
+                    crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "JANUSX_IMP_WINDOW_PROFILE window={}:{} markers={} imp_states={} phase_s={:.6} impute_s={:.6} ibd2_s={:.6} reference_s={:.6} write_s={:.6} total_s={:.6}",
                     output_chrom,
                     output_window_index,
@@ -2243,7 +2243,7 @@ where
                     reference_elapsed.as_secs_f64(),
                     write_elapsed.as_secs_f64(),
                     started.elapsed().as_secs_f64(),
-                );
+                ));
                 }
             }
         }

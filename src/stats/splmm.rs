@@ -293,7 +293,7 @@ fn emit_splmm_packed_scan_timing_with_gpu(
         rayon::current_num_threads()
     };
     if let Some(tag) = gpu_tag {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "SparseLMM packed timing mode={mode}: qc={:.3}s ({:.1}%), decode={:.3}s ({:.1}%), gpu={:.3}s ({:.1}%), gpy={:.3}s ({:.1}%), gx={:.3}s ({:.1}%), assoc={:.3}s ({:.1}%), row_sumsq={:.3}s ({:.1}%), repack={:.3}s ({:.1}%), solve={:.3}s ({:.1}%), xtz={:.3}s ({:.1}%), denom={:.3}s ({:.1}%), sink={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, rows={}, n={}, p={}, bed2bit_gpu={tag}, threads={eff_threads}",
             timing.qc_secs,
             to_pct(timing.qc_secs),
@@ -325,9 +325,9 @@ fn emit_splmm_packed_scan_timing_with_gpu(
             rows,
             n,
             p,
-        );
+        ));
     } else {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "SparseLMM packed timing mode={mode}: qc={:.3}s ({:.1}%), decode={:.3}s ({:.1}%), gpy={:.3}s ({:.1}%), gx={:.3}s ({:.1}%), assoc={:.3}s ({:.1}%), row_sumsq={:.3}s ({:.1}%), repack={:.3}s ({:.1}%), solve={:.3}s ({:.1}%), xtz={:.3}s ({:.1}%), denom={:.3}s ({:.1}%), sink={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, rows={}, n={}, p={}, threads={eff_threads}",
             timing.qc_secs,
             to_pct(timing.qc_secs),
@@ -357,7 +357,7 @@ fn emit_splmm_packed_scan_timing_with_gpu(
             rows,
             n,
             p,
-        );
+        ));
     }
 }
 
@@ -384,7 +384,7 @@ fn emit_splmm_prepare_timing(
             0.0
         }
     };
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "SparseLMM prepare timing mode={mode}: workspace={:.3}s ({:.1}%), xtx_chol={:.3}s ({:.1}%), null_state={:.3}s ({:.1}%), rhat_decode={:.3}s ({:.1}%), rhat_solve={:.3}s ({:.1}%), rhat_mx={:.3}s ({:.1}%), rhat_p0={:.3}s ({:.1}%), rhat_reduce={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, rows={}, n={}, p={}, rhat_requested={}, rhat_used={}",
         timing.workspace_secs,
         to_pct(timing.workspace_secs),
@@ -410,7 +410,7 @@ fn emit_splmm_prepare_timing(
         p,
         timing.n_rhat_requested,
         timing.n_rhat_used,
-    );
+    ));
 
     let null_total = timing.null_state.total_secs;
     let null_to_pct = |x: f64| -> f64 {
@@ -420,7 +420,7 @@ fn emit_splmm_prepare_timing(
             0.0
         }
     };
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "SparseLMM null-state timing: solve_y={:.3}s ({:.1}%), solve_x={:.3}s ({:.1}%), xt_v_inv_y={:.3}s ({:.1}%), xt_v_inv_x={:.3}s ({:.1}%), chol={:.3}s ({:.1}%), beta_py={:.3}s ({:.1}%), scale={:.3}s ({:.1}%), total={:.3}s, n={}, p={}",
         timing.null_state.solve_y_secs,
         null_to_pct(timing.null_state.solve_y_secs),
@@ -439,11 +439,11 @@ fn emit_splmm_prepare_timing(
         null_total,
         n,
         p,
-    );
+    ));
 }
 
 fn emit_splmm_tsv_timing(mode: &str, timing: &SplmmTsvTiming, rows: usize) {
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "SparseLMM TSV timing mode={mode}: scan_compute={:.3}s, send_wait={:.3}s, writer_tail_wait={:.3}s, producer_wall={:.3}s, bim_read_wall={:.3}s, format_wall={:.3}s, write_wall={:.3}s, total_wall={:.3}s, rows={}, blocks={}, bytes={}, format_threads={}",
         timing.scan_compute_secs(),
         timing.send_secs,
@@ -457,7 +457,7 @@ fn emit_splmm_tsv_timing(mode: &str, timing: &SplmmTsvTiming, rows: usize) {
         timing.blocks,
         timing.bytes,
         timing.format_threads,
-    );
+    ));
 }
 
 fn emit_splmm_assoc_top_level_timing(
@@ -475,7 +475,7 @@ fn emit_splmm_assoc_top_level_timing(
             0.0
         }
     };
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "SparseLMM top-level timing mode={mode}: prepare_inputs={:.3}s ({:.1}%), bim_meta={:.3}s ({:.1}%), null_scan_core={:.3}s ({:.1}%), writer_wait={:.3}s ({:.1}%), detach_wall={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, rows={}, n={}, p={}, threads={}",
         timing.prepare_inputs_secs,
         to_pct(timing.prepare_inputs_secs),
@@ -494,7 +494,7 @@ fn emit_splmm_assoc_top_level_timing(
         n,
         p,
         threads,
-    );
+    ));
 }
 
 pub(crate) fn emit_splmm_null_scan_core_timing(
@@ -516,7 +516,7 @@ pub(crate) fn emit_splmm_null_scan_core_timing(
             0.0
         }
     };
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "SparseLMM null-scan-core timing mode={mode}: factor_load={:.3}s ({:.1}%), scan_prepare={:.3}s ({:.1}%), scan_compute={:.3}s ({:.1}%), writer_send_wait={:.3}s ({:.1}%), writer_tail_wait={:.3}s ({:.1}%), writer_bim_read={:.3}s, writer_format={:.3}s, writer_write={:.3}s, writer_format_threads={}, writer_blocks={}, scan_wall={:.3}s, total={:.3}s, rows={}, n={}, p={}, threads={}",
         factor_load_secs,
         to_pct(factor_load_secs),
@@ -539,7 +539,7 @@ pub(crate) fn emit_splmm_null_scan_core_timing(
         n,
         p,
         threads,
-    );
+    ));
 }
 
 #[inline]
@@ -1568,7 +1568,7 @@ fn splmm_raw_estimate_gamma(
         gamma_progress_total,
     )?;
     if splmm_top_level_timing_enabled() {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "SparseLMM approx gamma timing: static_select={:.3}s, candidate_qc_decode={:.3}s, sparse_solve_reduce={:.3}s, requested={}, candidates={}, qc_valid={}, used={}",
             static_select_secs,
             candidate_qc_secs,
@@ -1577,7 +1577,7 @@ fn splmm_raw_estimate_gamma(
             candidates.len(),
             qc_valid,
             n_used,
-        );
+        ));
     }
     Ok(SplmmRawGammaInfo {
         gamma,
@@ -4876,14 +4876,14 @@ fn splmm_fused_block_plan(
 
 fn emit_splmm_fused_block_plan(mode: &str, memory_mb: Option<f64>, plan: &SplmmFusedBlockPlan) {
     if splmm_top_level_timing_enabled() || splmm_packed_stage_timing_enabled() {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "SparseLMM BED buffers: mode={mode}, target_mb={memory_mb:?}, read_block_rows={}, compute_block_rows={}, write_block_rows={}, estimated_working_bytes={}, prefetch_buffers={}",
             plan.read_rows,
             plan.compute_rows,
             plan.write_rows,
             plan.estimated_bytes,
             plan.prefetch_buffers,
-        );
+        ));
     }
 }
 
@@ -7509,7 +7509,7 @@ fn splmm_fused_approx_assoc_to_tsv(
     let decode_plan = AdditiveDecodePlan::from_sample_indices(n_samples_full, &scan_sample_idx);
     let scan_prepare_secs = scan_prepare_t0.elapsed().as_secs_f64();
     if env_truthy("JX_SPLMM_APPROX_GAMMA_DEBUG") {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "SparseLMM fused approx gamma: gamma={:.9e}, requested={}, used={}, static={}, candidates={}, QC-valid={}, attempts={}, branch={}",
             gamma_info.gamma,
             gamma_info.n_requested,
@@ -7523,7 +7523,7 @@ fn splmm_fused_approx_assoc_to_tsv(
             } else {
                 "all-valid-raw-centered"
             },
-        );
+        ));
     }
     let n_snps = reader.n_snps();
     let block_plan = splmm_fused_block_plan(

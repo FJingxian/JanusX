@@ -2010,12 +2010,25 @@ def write_bin01_output(
             fbim.close()
 
     if written != int(total_sites):
-        print(
-            f"! Warning: Written site count mismatch for BIN output: {written} vs {total_sites}. "
-            f"Header was written with n_sites={written}.",
-            file=sys.stderr,
+        _emit_genoio_warning(
+            f"Written site count mismatch for BIN output: {written} vs {total_sites}. "
+            f"Header was written with n_sites={written}."
         )
 
+
+
+def _emit_genoio_warning(message: str) -> None:
+    text = str(message or "").strip()
+    if not text:
+        return
+    try:
+        from .reporting import emit_warning_or_stderr
+
+        emit_warning_or_stderr(text, stderr_prefix="! Warning: ")
+        return
+    except Exception:
+        pass
+    print(f"! Warning: {text}", file=sys.stderr)
 
 
 def _open_site_progress(desc: str, total_sites: int | None):
@@ -2083,10 +2096,9 @@ def write_text_output(
         finally:
             _close_site_progress(progress, pbar)
     if total_sites is not None and written != int(total_sites):
-        print(
-            f"! Warning: Written site count mismatch for text output: {written} vs {total_sites}. "
-            f"Kept written rows={written}.",
-            file=sys.stderr,
+        _emit_genoio_warning(
+            f"Written site count mismatch for text output: {written} vs {total_sites}. "
+            f"Kept written rows={written}."
         )
 
 
@@ -2125,10 +2137,9 @@ def write_npy_output(
         # Keep conversion usable when upstream site counting is conservative:
         # rewrite the npy file to the true written row count.
         if offset < expected:
-            print(
-                f"! Warning: Written site count mismatch for npy output: {offset} vs {total_sites}. "
-                f"Adjusting output shape to written rows={offset}.",
-                file=sys.stderr,
+            _emit_genoio_warning(
+                f"Written site count mismatch for npy output: {offset} vs {total_sites}. "
+                f"Adjusting output shape to written rows={offset}."
             )
             tmp_out = f"{out_path}.tmp"
             fixed_mm = np.lib.format.open_memmap(

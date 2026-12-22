@@ -2734,7 +2734,7 @@ pub fn grm_packed_f32<'py>(
                         0.0
                     }
                 };
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "GRM stage timing: decode={:.3}s ({:.1}%), gemm={:.3}s ({:.1}%), \
 other={:.3}s ({:.1}%), overlap={:.3}s ({:.1}%), total={:.3}s, row_step={}, \
 block_target_mb={:.1}, local_xxt_rows={}, n_samples={}, full_sample={}, threads_total={}, decode_threads={}, \
@@ -2758,7 +2758,7 @@ blas_threads={}, overlap={}, accum={}",
                     blas_threads,
                     if pipeline_overlap { "on" } else { "off" },
                     grm_accum_mode_name(accum_mode_runtime),
-                );
+                ));
             }
             drop(grm_tmp);
             drop(block_a);
@@ -3555,7 +3555,7 @@ fn grm_stream_bed_gpu_f32(
         let total_secs = total_t0.elapsed().as_secs_f64();
         let gpu_tag =
             crate::bed2bit_gpu::format_gpu_exec_tag(Some(gpu_ctx.backend_tag()), gpu_ok_chunks, 0);
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "[grm] bed2bit_gpu={} prec={} flush={} prep={:.3}s gpu={:.3}s total={:.3}s n_samples={} eff_m={} chunk_rows={}",
             gpu_tag,
             if use_fp16 { "fp16" } else { "fp32" },
@@ -3566,7 +3566,7 @@ fn grm_stream_bed_gpu_f32(
             n_samples,
             eff_m,
             chunk_rows,
-        );
+        ));
     }
     grm_progress_notify(
         progress_callback,
@@ -3825,11 +3825,11 @@ pub fn grm_stream_bed_f32<'py>(
                     }
                     Err(GrmGpuError::Recoverable(msg)) => {
                         if stage_timing || env_truthy("JX_GWAS_TIMING") {
-                            eprintln!(
+                            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                                 "[grm] bed2bit_gpu=cpu({}_fallback=1) reason={}",
                                 gpu_ctx.backend_tag(),
                                 msg
-                            );
+                            ));
                         }
                         it.set_cursor(0);
                     }
@@ -4351,7 +4351,7 @@ pub fn grm_stream_bed_f32<'py>(
                         0.0
                     }
                 };
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "GRM stream timing: decode={:.3}s ({:.1}%), gemm={:.3}s ({:.1}%), \
 other={:.3}s ({:.1}%), total={:.3}s, row_step={}, decode_batch_rows={}, n_samples={}, eff_m={}, \
 threads_total={}, decode_threads={}, blas_threads={}, overlap={}, par_decode={}, accum={}, prestat_core={}",
@@ -4373,7 +4373,7 @@ threads_total={}, decode_threads={}, blas_threads={}, overlap={}, par_decode={},
                     if parallel_decode { "on" } else { "off" },
                     grm_accum_mode_name(accum_mode_runtime),
                     if stream_prestat_core { "on" } else { "off" }
-                );
+                ));
             }
             grm_progress_notify(
                 progress_callback.as_ref(),

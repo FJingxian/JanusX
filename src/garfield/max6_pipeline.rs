@@ -1928,7 +1928,7 @@ pub(super) fn run_max6_grmmax6_pipeline(
     if cross_window_union_rerank {
         if cross_window_parity_audit {
             let parity = cross_window_batch_summary.parity_audit;
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "[MAX6-CROSS-WINDOW-PARITY] channels=[AND00,AND01,AND10,AND11,XOR,DOSAGE,MAX6] windows={} pairs={} max_abs={:?} max_rel={:?} pairs_abs_gt_1e-12={:?} finite_mask_mismatch_pairs={} best_channel_mismatch_pairs={} rank_changed_pairs={} max_rank_displacement={} topk_set_symmetric_difference=[1:{},10:{},100:{},500:{}] topk_order_changed_windows=[1:{},10:{},100:{},500:{}]",
                 parity.windows_checked,
                 parity.pairs_checked,
@@ -1947,7 +1947,7 @@ pub(super) fn run_max6_grmmax6_pipeline(
                 parity.topk_order_changed_windows[1],
                 parity.topk_order_changed_windows[2],
                 parity.topk_order_changed_windows[3],
-            );
+            ));
         }
     }
 

@@ -23857,7 +23857,7 @@ def _run_gs_pipeline_impl_body(
                     f"{_format_debug_bytes(budget_now)} "
                     f"({gs_route_budget_reason or 'budget limit'}). "
                     "Provide a symmetric C-contiguous float64 .npy GRM for zero-copy memmap "
-                    "or increase available memory / -ram-limit."
+                    f"or increase available memory / {RAM_LIMIT_FLAG}."
                 )
 
         if grm_mmap_preview is None:

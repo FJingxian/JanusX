@@ -2252,18 +2252,18 @@ fn emit_rsvd_rss_debug(stage: &str, detail: &str) {
                 .footprint_bytes
                 .map(format_debug_bytes_local)
                 .unwrap_or_else(|| "NA".to_string());
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "[RSVD-DEBUG] {stage} mem={} metric={} rss={} footprint={} {detail}",
                 format_debug_bytes_local(usage.current_bytes),
                 usage.metric,
                 rss,
                 footprint,
-            );
+            ));
         }
         None => {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "[RSVD-DEBUG] {stage} mem=NA metric=unavailable rss=NA footprint=NA {detail}"
-            );
+            ));
         }
     }
     let _ = std::io::stderr().flush();
@@ -2273,8 +2273,7 @@ fn emit_rsvd_time_debug(stage: &str, detail: &str) {
     if !rsvd_time_debug_enabled() {
         return;
     }
-    println!("[RSVD-TIME] {stage} {detail}");
-    let _ = std::io::stdout().flush();
+    crate::bed2bit_gpu::emit_native_notice("info", &format!("[RSVD-TIME] {stage} {detail}"));
 }
 
 #[inline]
@@ -5414,7 +5413,7 @@ fn rsvd_stream_sample_packed_impl_with_gpu(
                 None => ("off".to_string(), 0.0_f64, 0usize, 0usize, ""),
             };
         if gpu_last_err.is_empty() {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "[rsvd] bed2bit_gpu={} gpu_resident_rows={} gpu_chunk_rows={} backend={:.3}s preload={:.3}s init_proj={:.3}s power_mul={:.3}s gram={:.3}s total={:.3}s n={} m={} kp={} power_iters={}",
                 gpu_tag,
                 gpu_resident_rows,
@@ -5429,9 +5428,9 @@ fn rsvd_stream_sample_packed_impl_with_gpu(
                 m,
                 kp,
                 power_iters_done
-            );
+            ));
         } else {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "[rsvd] bed2bit_gpu={} gpu_resident_rows={} gpu_chunk_rows={} gpu_last_err=\"{}\" backend={:.3}s preload={:.3}s init_proj={:.3}s power_mul={:.3}s gram={:.3}s total={:.3}s n={} m={} kp={} power_iters={}",
                 gpu_tag,
                 gpu_resident_rows,
@@ -5447,7 +5446,7 @@ fn rsvd_stream_sample_packed_impl_with_gpu(
                 m,
                 kp,
                 power_iters_done
-            );
+            ));
         }
     }
     emit_rsvd_time_debug(

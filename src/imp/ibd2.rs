@@ -157,18 +157,18 @@ fn detect_intervals_with_marker_flags(
         )
     });
     if std::env::var("JANUSX_TRACE_IBD2_TARGET").as_deref() == Ok("35:63") && window.index == 35 {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "JANUSX_IBD2_HEADER\tWINDOW={}\tSAMPLE=63\tNMARKERS={}\tFIRST={}\tLAST={}",
             window.index,
             window.rows.len(),
             window.rows.first().map_or(0, |row| row.meta.pos),
             window.rows.last().map_or(0, |row| row.meta.pos),
-        );
+        ));
         for interval in intervals
             .iter()
             .filter(|interval| interval.source_sample == 63 || interval.target_sample == 63)
         {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "JANUSX_IBD2\tSOURCE={}\tTARGET={}\tSTART={}\tEND={}\tSTARTPOS={}\tENDPOS={}",
                 interval.source_sample,
                 interval.target_sample,
@@ -176,7 +176,7 @@ fn detect_intervals_with_marker_flags(
                 interval.end_marker,
                 window.rows[interval.start_marker].meta.pos,
                 window.rows[interval.end_marker - 1].meta.pos,
-            );
+            ));
         }
     }
     Ok(intervals)

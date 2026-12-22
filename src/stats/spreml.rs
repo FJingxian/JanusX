@@ -116,7 +116,7 @@ fn emit_sparse_reml_timing(
         - timing.brent_secs
         - timing.final_eval_secs)
         .max(0.0_f64);
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "SPREML timing: analysis_load={:.3}s, design={:.3}s, grid={:.3}s (evals={}, factorize={:.3}s, fill_rhs={:.3}s, solve={:.3}s, dense={:.3}s, other={:.3}s), brent={:.3}s (evals={}, factorize={:.3}s, fill_rhs={:.3}s, solve={:.3}s, dense={:.3}s, other={:.3}s), final_eval={:.3}s (factorize={:.3}s, fill_rhs={:.3}s, solve={:.3}s, dense={:.3}s, other={:.3}s), total={:.3}s, other={:.3}s, n={}, p={}, grid_size={}, max_iter={}",
         timing.analysis_load_secs,
         timing.design_secs,
@@ -146,7 +146,7 @@ fn emit_sparse_reml_timing(
         p,
         grid_size,
         max_iter,
-    );
+    ));
 }
 
 fn refine_monotone_valid_lower_bound<F>(
@@ -566,7 +566,7 @@ fn sparse_reml_grid_search_core(
             }
             Err(err) => {
                 if sparse_reml_debug_enabled() {
-                    eprintln!("SPREML grid eval failed at log10(lambda)={log10_lambda:.6e}: {err}");
+                    crate::bed2bit_gpu::emit_native_notice("info", &format!("SPREML grid eval failed at log10(lambda)={log10_lambda:.6e}: {err}"));
                 }
                 if first_err.is_none() {
                     first_err = Some(err);
@@ -695,7 +695,7 @@ fn sparse_reml_brent_search_with_progress(
                 }
                 Err(err) => {
                     if sparse_reml_debug_enabled() {
-                        eprintln!("SPREML Brent eval failed at log10(lambda)={x0:.6e}: {err}");
+                        crate::bed2bit_gpu::emit_native_notice("info", &format!("SPREML Brent eval failed at log10(lambda)={x0:.6e}: {err}"));
                     }
                     if brent_eval_err.borrow().is_none() {
                         *brent_eval_err.borrow_mut() = Some(err);

@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import unicodedata
+import warnings
 import weakref
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -830,8 +831,9 @@ class ProgressManager:
                             label_part = f"{st.name} / {st.active_stage}"
                         else:
                             label_part = st.active_stage or st.name
+                        prefix = f"{st.task_id} " if (st.task_id and st.task_id != "[1/1]") else ""
                         lines_to_emit.append(
-                            f"  HEARTBEAT {st.task_id} {label_part} [{elapsed}]"
+                            f"  HEARTBEAT {prefix}{label_part} [{elapsed}]"
                         )
             for line in lines_to_emit:
                 self._emit_line(line)
@@ -1616,6 +1618,39 @@ class TaskReporter:
 _ACTIVE_RUN_REPORTERS_LOCK = threading.Lock()
 _ACTIVE_RUN_REPORTERS: list[weakref.ref["RunReporter"]] = []
 
+_WARNINGS_HOOK_LOCK = threading.RLock()
+_WARNINGS_HOOK_DEPTH: int = 0
+_WARNINGS_ORIG_SHOWWARNING: Any = None
+
+
+def _janusx_shared_showwarning(
+    message: Any,
+    category: Any,
+    filename: str,
+    lineno: int,
+    file: Any = None,
+    line: Optional[str] = None,
+) -> None:
+    if file is None:
+        rep = get_any_active_run_reporter()
+        if rep is not None and not rep._finished:
+            cat_name = getattr(category, "__name__", "") if category is not None else ""
+            msg_text = str(message or "").strip()
+            if msg_text:
+                formatted = (
+                    f"{cat_name}: {msg_text}"
+                    if (cat_name and cat_name != "UserWarning")
+                    else msg_text
+                )
+                rep.warn(formatted)
+                return
+    orig = _WARNINGS_ORIG_SHOWWARNING
+    if callable(orig):
+        try:
+            orig(message, category, filename, lineno, file=file, line=line)
+        except Exception:
+            pass
+
 
 def has_active_run_reporter() -> bool:
     """Return True if any unfinished RunReporter is active (prep or task phase)."""
@@ -1640,6 +1675,45 @@ def get_active_run_reporter() -> Optional["RunReporter"]:
                     found = rep
         _ACTIVE_RUN_REPORTERS[:] = alive
         return found
+
+
+def get_any_active_run_reporter() -> Optional["RunReporter"]:
+    """Return the innermost unfinished RunReporter (prep or task phase)."""
+    with _ACTIVE_RUN_REPORTERS_LOCK:
+        alive: list[weakref.ref[RunReporter]] = []
+        found: Optional[RunReporter] = None
+        for ref in _ACTIVE_RUN_REPORTERS:
+            rep = ref()
+            if rep is not None and not rep._finished:
+                alive.append(ref)
+                found = rep
+        _ACTIVE_RUN_REPORTERS[:] = alive
+        return found
+
+
+def emit_warning_or_stderr(message: Any, *, stderr_prefix: str = "Warning: ") -> bool:
+    """Route a runtime warning into the active RunReporter, or fall back to stderr.
+
+    Returns True when captured by an active RunReporter, False when written to stderr.
+    """
+    text = str(message or "").strip()
+    if not text:
+        return False
+    rep = get_any_active_run_reporter()
+    if rep is not None:
+        rep.warn(text)
+        return True
+    prefix = str(stderr_prefix or "")
+    if prefix and text.lower().startswith(prefix.strip().lower()):
+        out = f"{text}\n"
+    else:
+        out = f"{prefix}{text}\n"
+    try:
+        sys.stderr.write(out)
+        sys.stderr.flush()
+    except Exception:
+        pass
+    return False
 
 
 class RunReporter:
@@ -1767,6 +1841,9 @@ class RunReporter:
         self._structured_log_flag = threading.local()
         self._file_guard = _StructuredFileLogGuard(self._structured_log_flag)
         self._guarded_file_handlers: list[logging.Handler] = []
+        self._native_capture_enabled = False
+        self._native_notice_scope_id: Optional[int] = None
+        self._warnings_hook_attached = False
 
     def _write_log(self, text: str, *, level: int = logging.INFO) -> None:
         """Write plain-text lines exclusively to file log handlers (no stdout echo)."""
@@ -1810,6 +1887,132 @@ class RunReporter:
             return
         self._record_console_warning(text)
         self._write_log(f"  WARN  {text}", level=logging.WARNING)
+
+    def _enable_native_warning_capture(self) -> None:
+        if self._native_capture_enabled:
+            return
+        try:
+            from janusx import janusx as _jx_core  # type: ignore[attr-defined]
+
+            begin_scope = getattr(_jx_core, "begin_native_warning_capture_scope", None)
+            if callable(begin_scope):
+                self._native_notice_scope_id = int(begin_scope())
+                self._native_capture_enabled = True
+                return
+            fn = getattr(_jx_core, "set_native_warning_capture", None)
+            if callable(fn):
+                fn(True)
+                self._native_capture_enabled = True
+        except Exception:
+            pass
+
+    def _dispatch_native_notices(self, items: Iterable[Any]) -> int:
+        drained = 0
+        for item in items:
+            try:
+                level, msg = item
+            except Exception:
+                level, msg = "warning", item
+            text = str(msg or "").strip()
+            if not text:
+                continue
+            drained += 1
+            if str(level or "").strip().lower() == "info":
+                self.log_info(text)
+            else:
+                self.warn(text)
+        return drained
+
+    def _disable_native_warning_capture(self) -> None:
+        if not self._native_capture_enabled:
+            return
+        self._native_capture_enabled = False
+        scope_id = self._native_notice_scope_id
+        self._native_notice_scope_id = None
+        try:
+            from janusx import janusx as _jx_core  # type: ignore[attr-defined]
+
+            if scope_id is not None:
+                end_scope = getattr(_jx_core, "end_native_warning_capture_scope", None)
+                if callable(end_scope):
+                    end_scope(scope_id)
+                    return
+            fn = getattr(_jx_core, "set_native_warning_capture", None)
+            if callable(fn):
+                fn(False)
+        except Exception:
+            pass
+
+    def _drain_and_disable_native_warning_capture(self) -> int:
+        """Atomically close native capture and drain any remaining buffered notices."""
+        if not self._native_capture_enabled:
+            return self.drain_native_warnings()
+        self._native_capture_enabled = False
+        scope_id = self._native_notice_scope_id
+        self._native_notice_scope_id = None
+        try:
+            from janusx import janusx as _jx_core  # type: ignore[attr-defined]
+
+            if scope_id is not None:
+                end_scope = getattr(_jx_core, "end_native_warning_capture_scope", None)
+                if callable(end_scope):
+                    items = end_scope(scope_id) or ()
+                    return self._dispatch_native_notices(items)
+            atomic_fn = getattr(_jx_core, "end_native_warning_capture_and_drain", None)
+            if callable(atomic_fn):
+                items = atomic_fn() or ()
+                return self._dispatch_native_notices(items)
+            drain_fn = getattr(_jx_core, "drain_native_warnings", None)
+            items = drain_fn() or () if callable(drain_fn) else ()
+            set_fn = getattr(_jx_core, "set_native_warning_capture", None)
+            if callable(set_fn):
+                set_fn(False)
+            return self._dispatch_native_notices(items)
+        except Exception:
+            return 0
+
+    def drain_native_warnings(self) -> int:
+        """Drain buffered Rust/C++ native notices into deferred Warnings or .log."""
+        try:
+            from janusx import janusx as _jx_core  # type: ignore[attr-defined]
+
+            if self._native_notice_scope_id is not None:
+                scope_drain = getattr(_jx_core, "drain_native_warnings_for_scope", None)
+                if callable(scope_drain):
+                    items = scope_drain(self._native_notice_scope_id) or ()
+                    return self._dispatch_native_notices(items)
+            fn = getattr(_jx_core, "drain_native_warnings", None)
+            if not callable(fn):
+                return 0
+            items = fn() or ()
+        except Exception:
+            return 0
+        return self._dispatch_native_notices(items)
+
+    def _attach_warnings_hook(self) -> None:
+        global _WARNINGS_HOOK_DEPTH, _WARNINGS_ORIG_SHOWWARNING
+        with _WARNINGS_HOOK_LOCK:
+            if self._warnings_hook_attached:
+                return
+            self._warnings_hook_attached = True
+            if _WARNINGS_HOOK_DEPTH == 0:
+                _WARNINGS_ORIG_SHOWWARNING = warnings.showwarning
+                warnings.showwarning = _janusx_shared_showwarning  # type: ignore[assignment]
+            _WARNINGS_HOOK_DEPTH += 1
+
+    def _detach_warnings_hook(self) -> None:
+        global _WARNINGS_HOOK_DEPTH, _WARNINGS_ORIG_SHOWWARNING
+        with _WARNINGS_HOOK_LOCK:
+            if not self._warnings_hook_attached:
+                return
+            self._warnings_hook_attached = False
+            _WARNINGS_HOOK_DEPTH = max(0, _WARNINGS_HOOK_DEPTH - 1)
+            if _WARNINGS_HOOK_DEPTH == 0 and _WARNINGS_ORIG_SHOWWARNING is not None:
+                try:
+                    warnings.showwarning = _WARNINGS_ORIG_SHOWWARNING
+                except Exception:
+                    pass
+                _WARNINGS_ORIG_SHOWWARNING = None
 
     def _target_console_stream(self) -> Any:
         if self._console_stream is not None:
@@ -2080,6 +2283,9 @@ class RunReporter:
         if self._prep_start_ts is None:
             self._prep_start_ts = time.monotonic()
         self._attach_file_guard()
+        self._register_active()
+        self._enable_native_warning_capture()
+        self._attach_warnings_hook()
         self._write_log("\n[ Preparation ]")
         title = f"{_ANSI_BOLD}Preparation{_ANSI_RESET}" if self.use_color else "Preparation"
         self._write_console(f"\n{title}")
@@ -2417,6 +2623,8 @@ class RunReporter:
         self._attach_file_guard()
         self._attach_console_guard()
         self._register_active()
+        self._enable_native_warning_capture()
+        self._attach_warnings_hook()
         if self.interactive:
             self._table_header_printed = True
             header_label = self._table_header_label()
@@ -2632,6 +2840,7 @@ class RunReporter:
         return tot_vals
 
     def _on_task_end(self, rec: TaskRecord, *, task_id: Optional[str] = None) -> None:
+        self.drain_native_warnings()
         norm_status = normalize_task_status(rec.status)
         with self._tasks_lock:
             # Build single immutable TaskResult consumed by DONE, Summary, and Log.
@@ -2979,7 +3188,9 @@ class RunReporter:
             if str(status).upper() == "CANCELLED":
                 setattr(self.logger, "_janusx_cancelled_reported", True)
         self._finish_start_ts = time.monotonic()
+        self._drain_and_disable_native_warning_capture()
         self._unregister_active()
+        self._detach_warnings_hook()
         self._progress_mgr.stop()
         self._spinner.stop()
         self._detach_console_guard()
@@ -3139,7 +3350,9 @@ class RunReporter:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        self._drain_and_disable_native_warning_capture()
         self._unregister_active()
+        self._detach_warnings_hook()
         self._progress_mgr.stop()
         self._spinner.stop()
         self._detach_console_guard()

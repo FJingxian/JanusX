@@ -4148,7 +4148,7 @@ fn bayesb_core_impl(
         None => {
             let mut seed_bytes = [0u8; 32]; // 生成 32 字节随机种子（适配 StdRng）
             if let Err(err) = OsRng.try_fill_bytes(&mut seed_bytes) {
-                eprintln!("False to generate random seed: {err}, try to use fixed seed");
+                crate::bed2bit_gpu::emit_native_notice("warning", &format!("False to generate random seed: {err}, try to use fixed seed"));
                 seed_bytes = [42u8; 32];
             }
             StdRng::from_seed(seed_bytes) // 用随机种子初始化 StdRng（无 Result，直接返回）
@@ -4453,7 +4453,7 @@ fn bayesc_core_impl(
         None => {
             let mut seed_bytes = [0u8; 32]; // 生成 32 字节随机种子（适配 StdRng）
             if let Err(err) = OsRng.try_fill_bytes(&mut seed_bytes) {
-                eprintln!("False to generate random seed: {err}, try to use fixed seed");
+                crate::bed2bit_gpu::emit_native_notice("warning", &format!("False to generate random seed: {err}, try to use fixed seed"));
                 seed_bytes = [42u8; 32];
             }
             StdRng::from_seed(seed_bytes) // 用随机种子初始化 StdRng（无 Result，直接返回）
@@ -4737,7 +4737,7 @@ fn bayesa_core_impl(
         None => {
             let mut seed_bytes = [0u8; 32]; // 生成 32 字节随机种子（适配 StdRng）
             if let Err(err) = OsRng.try_fill_bytes(&mut seed_bytes) {
-                eprintln!("False to generate random seed: {err}, try to use fixed seed");
+                crate::bed2bit_gpu::emit_native_notice("warning", &format!("False to generate random seed: {err}, try to use fixed seed"));
                 seed_bytes = [42u8; 32];
             }
             StdRng::from_seed(seed_bytes) // 用随机种子初始化 StdRng（无 Result，直接返回）
@@ -7046,7 +7046,7 @@ fn bayesa_packed_core_impl(
         None => {
             let mut seed_bytes = [0u8; 32];
             if let Err(err) = OsRng.try_fill_bytes(&mut seed_bytes) {
-                eprintln!("False to generate random seed: {err}, try to use fixed seed");
+                crate::bed2bit_gpu::emit_native_notice("warning", &format!("False to generate random seed: {err}, try to use fixed seed"));
                 seed_bytes = [42u8; 32];
             }
             StdRng::from_seed(seed_bytes)
@@ -7422,7 +7422,7 @@ fn bayesb_packed_core_impl(
         None => {
             let mut seed_bytes = [0u8; 32];
             if let Err(err) = OsRng.try_fill_bytes(&mut seed_bytes) {
-                eprintln!("False to generate random seed: {err}, try to use fixed seed");
+                crate::bed2bit_gpu::emit_native_notice("warning", &format!("False to generate random seed: {err}, try to use fixed seed"));
                 seed_bytes = [42u8; 32];
             }
             StdRng::from_seed(seed_bytes)
@@ -7868,7 +7868,7 @@ fn bayesc_packed_core_impl(
         None => {
             let mut seed_bytes = [0u8; 32];
             if let Err(err) = OsRng.try_fill_bytes(&mut seed_bytes) {
-                eprintln!("False to generate random seed: {err}, try to use fixed seed");
+                crate::bed2bit_gpu::emit_native_notice("warning", &format!("False to generate random seed: {err}, try to use fixed seed"));
                 seed_bytes = [42u8; 32];
             }
             StdRng::from_seed(seed_bytes)

@@ -2492,7 +2492,7 @@ pub(super) fn garfield_logic_search_bed_owned(
             let singleton_n = accumulator.values(ProposalFamily::Singleton, false).len();
             let two_plus_n = accumulator.values(ProposalFamily::TwoPlus, false).len();
             let three_plus_n = accumulator.values(ProposalFamily::ThreePlus, false).len();
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "[GARFIELD-PROPOSAL] shared_inner_maxT ready: n={{1:{singleton_n},2+:{two_plus_n},3+:{three_plus_n}}} q99={{1:{},2+:{},3+:{}}} delta_q99={{1:{},2+:{},3+:{}}}",
                 format_optional_score(accumulator.q99(ProposalFamily::Singleton, false)),
                 format_optional_score(accumulator.q99(ProposalFamily::TwoPlus, false)),
@@ -2500,7 +2500,7 @@ pub(super) fn garfield_logic_search_bed_owned(
                 format_optional_score(accumulator.q99(ProposalFamily::Singleton, true)),
                 format_optional_score(accumulator.q99(ProposalFamily::TwoPlus, true)),
                 format_optional_score(accumulator.q99(ProposalFamily::ThreePlus, true)),
-            );
+            ));
         }
         let search_lookup = prev_search_lookup
             .unwrap_or_else(|| search_bucket_scores.finalize_with_method(rule_null_penalty_method));

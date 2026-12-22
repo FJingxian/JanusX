@@ -3235,9 +3235,12 @@ fn purge_stale_txt_cache(paths: &TxtPaths) -> Result<(), String> {
         .min();
 
     if matches!((newest_source, oldest_cache), (Some(src), Some(cache)) if cache < src) {
-        eprintln!(
-            "warning: detected stale TXT cache for {} (cache older than genotype files); removing and rebuilding.",
-            paths.prefix.display()
+        crate::bed2bit_gpu::emit_native_notice(
+            "warning",
+            &format!(
+                "Detected stale TXT cache for {} (cache older than genotype files); removing and rebuilding.",
+                paths.prefix.display()
+            ),
         );
         for path in cache_files {
             if path.exists() {

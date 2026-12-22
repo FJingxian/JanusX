@@ -2160,13 +2160,13 @@ pub(super) fn evaluate_logic_unit_prepared_continuous(
 ) -> Result<GarfieldUnitEvaluationOutput, String> {
     let beam_params_search = beam_params_for_prepared(prepared, beam_params.clone());
     if env_truthy("JX_GARFIELD_LAYER_DEBUG") {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "[GARFIELD-LAYER-DEBUG] unit={} stage=beam_start selected_rows={} beam_width={} max_pick={}",
             unit.label,
             prepared.selected_global_rows.len(),
             beam_params_search.beam_width,
             beam_params_search.max_pick,
-        );
+        ));
     }
     let literal_scores = if prepared_bits.test_bits.is_none()
         && prepared_bits.test_bits_hi.is_none()
@@ -2198,11 +2198,11 @@ pub(super) fn evaluate_logic_unit_prepared_continuous(
         )?
     };
     if env_truthy("JX_GARFIELD_LAYER_DEBUG") {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "[GARFIELD-LAYER-DEBUG] unit={} stage=beam_end hits={}",
             unit.label,
             beam_hits.len(),
-        );
+        ));
     }
     let local_sites =
         local_sites_from_selected_rows(prepared.selected_global_rows.as_slice(), logic_bits)?;

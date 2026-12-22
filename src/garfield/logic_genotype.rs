@@ -775,7 +775,7 @@ pub(super) fn convert_bed_prefix_to_logic_bits(
         kept_start = kept_end;
     }
     if env_truthy("JX_BED_LOGIC_META_TIMING") {
-        eprintln!(
+        crate::bed2bit_gpu::emit_native_notice("info", &format!(
             "GARFIELD logic bits timing: sites={:.3}s, alloc={:.3}s, bed_open={:.3}s, fill={:.3}s, total={:.3}s, mode={:?}, source_rows={}, output_rows={}, samples={}, row_words={}, mmap_window_mb={}",
             sites_secs,
             bits_alloc_secs,
@@ -788,7 +788,7 @@ pub(super) fn convert_bed_prefix_to_logic_bits(
             n_samples,
             row_words,
             garfield_logic_mmap_window_mb(),
-        );
+        ));
     }
 
     let bits_mmap = if let Some(mmap_mut) = bits_mmap_mut {

@@ -1042,10 +1042,10 @@ fn write_fst_tsv_streaming(
     if result.is_err() && temporary_created {
         if let Err(cleanup_err) = std::fs::remove_file(&temporary_path) {
             if cleanup_err.kind() != std::io::ErrorKind::NotFound {
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("warning", &format!(
                     "Warning: failed to remove temporary FST output {} after an earlier error: {cleanup_err}",
                     temporary_path.display()
-                );
+                ));
             }
         }
     }

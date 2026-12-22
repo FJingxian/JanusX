@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdarg>
 #include <cstdlib>
 #include <cstring>
 
@@ -651,6 +652,23 @@ AscendOpsCacheSpec resolve_ascend_ops_cache_spec(
     return spec;
 }
 
+using jx_ascend_notice_cb_t = void (*)(int level, const char* msg);
+std::atomic<jx_ascend_notice_cb_t> g_ascend_notice_cb{nullptr};
+
+void emit_ascend_notice(int level, const char* fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (auto cb = g_ascend_notice_cb.load(std::memory_order_acquire)) {
+        cb(level, buf);
+    } else {
+        std::fprintf(stderr, "%s\n", buf);
+        std::fflush(stderr);
+    }
+}
+
 bool auto_build_ascend_ops_to_cache(const AscendOpsCacheSpec& spec) {
     if (!spec.valid || spec.toolkit_home.empty()) {
         return false;
@@ -679,13 +697,12 @@ bool auto_build_ascend_ops_to_cache(const AscendOpsCacheSpec& spec) {
 
     const std::string log_path = spec.cache_dir + "/build.log";
     const std::string soc_label = spec.effective_soc.empty() ? std::string("auto") : spec.effective_soc;
-    std::fprintf(
-        stderr,
-        "[janusx] First-time Ascend NPU setup: compiling Ascend C kernels for %s (cached in %s)...\n",
+    emit_ascend_notice(
+        0,
+        "[janusx] First-time Ascend NPU setup: compiling Ascend C kernels for %s (cached in %s)...",
         soc_label.c_str(),
         spec.cache_dir.c_str()
     );
-    std::fflush(stderr);
 
     // Build child envp without mutating parent process environment.
     std::vector<std::string> env_storage;
@@ -738,17 +755,15 @@ bool auto_build_ascend_ops_to_cache(const AscendOpsCacheSpec& spec) {
         }
     }
     if (ok) {
-        std::fprintf(stderr, "[janusx] Ascend C kernels ready: %s\n", spec.cached_so.c_str());
-        std::fflush(stderr);
+        emit_ascend_notice(0, "[janusx] Ascend C kernels ready: %s", spec.cached_so.c_str());
     } else {
-        std::fprintf(
-            stderr,
-            "[janusx] Warning: Ascend C kernel auto-build failed (spawn_rc=%d, exit=%d; see %s). Continuing with fallback.\n",
+        emit_ascend_notice(
+            1,
+            "Ascend C kernel auto-build failed (spawn_rc=%d, exit=%d; see %s). Continuing with fallback.",
             spawn_rc,
             exit_code,
             log_path.c_str()
         );
-        std::fflush(stderr);
     }
 
     ::flock(lock_fd, LOCK_UN);
@@ -2515,9 +2530,9 @@ static int run_ztz_stream_slabs_locked(
             if (ztz_timing) {
                 const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ztz_wall_t0).count();
                 const uint32_t n_slabs = (m_rows + fused_slab_cap - 1u) / fused_slab_cap;
-                std::fprintf(
-                    stderr,
-                    "[ascend_ztz] mode=%s M=%u N=%u k=%u slabs=%u wall=%.2fms (has_fused=%d)\n",
+                emit_ascend_notice(
+                    0,
+                    "[ascend_ztz] mode=%s M=%u N=%u k=%u slabs=%u wall=%.2fms (has_fused=%d)",
                     use_resident_fused_ztz ? "fused" : "stream_fused",
                     m_rows, n, k, n_slabs, wall_ms, api.has_ztz_fused_kernels ? 1 : 0
                 );
@@ -2794,9 +2809,9 @@ static int run_ztz_stream_slabs_locked(
         const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ztz_wall_t0).count();
         const uint32_t n_slabs = (m_rows + slab_cap - 1u) / slab_cap;
         const char* mode_str = resident_dense_f32 ? "dense" : (use_hbm_unpack ? "hbm_unpack" : (use_stream_unpack ? "stream_unpack" : "host_unpack"));
-        std::fprintf(
-            stderr,
-            "[ascend_ztz] mode=%s M=%u N=%u k=%u slabs=%u wall=%.2fms (has_fused=%d)\n",
+        emit_ascend_notice(
+            0,
+            "[ascend_ztz] mode=%s M=%u N=%u k=%u slabs=%u wall=%.2fms (has_fused=%d)",
             mode_str, m_rows, n, k, n_slabs, wall_ms, api.has_ztz_fused_kernels ? 1 : 0
         );
     }
@@ -3406,6 +3421,10 @@ static bool grm_accum_flush_lower_triangle(
 // =============================================================================
 
 extern "C" {
+
+void jx_ascend_set_notice_callback(jx_ascend_notice_cb_t cb) {
+    g_ascend_notice_cb.store(cb, std::memory_order_release);
+}
 
 uint32_t jx_ascend_bed2bit_device_count(void) {
     if (!has_ascend_davinci_device_node()) return 0u;
@@ -5881,9 +5900,9 @@ void jx_ascend_bed2bit_fvlmm_async_destroy(JxAscendFvlmmAsync* st) {
         auto pct = [&](double ms) -> double {
             return (st->timing_total_ms > 0.0) ? (ms * 100.0 / st->timing_total_ms) : 0.0;
         };
-        std::fprintf(
-            stderr,
-            "FvLMM Ascend events: h2d=%.3fs (%.1f%%), unpack=%.3fs (%.1f%%), mm=%.3fs (%.1f%%), sumsq=%.3fs (%.1f%%), proj_d2h=%.3fs (%.1f%%), total=%.3fs, chunks=%llu\n",
+        emit_ascend_notice(
+            0,
+            "FvLMM Ascend events: h2d=%.3fs (%.1f%%), unpack=%.3fs (%.1f%%), mm=%.3fs (%.1f%%), sumsq=%.3fs (%.1f%%), proj_d2h=%.3fs (%.1f%%), total=%.3fs, chunks=%llu",
             st->timing_h2d_ms * 1e-3,
             pct(st->timing_h2d_ms),
             st->timing_unpack_ms * 1e-3,
@@ -8013,9 +8032,9 @@ static int ascend_max6_pair_blocks_impl(
             const double enq_ms = std::chrono::duration<double, std::milli>(t_sync0 - t_k0).count();
             const double sync_ms = std::chrono::duration<double, std::milli>(t_end - t_sync0).count();
             const double total_ms = std::chrono::duration<double, std::milli>(t_end - t_fn0).count();
-            std::fprintf(
-                stderr,
-                "[MAX6-ASCEND-HETERO] mode=%s cache_hit=%u m=%u n=%u blocks=%u super_tiles=%zu cores=%u total=%.2fms (h2d=%.2fms enqueue=%.2fms sync_d2h=%.2fms)\n",
+            emit_ascend_notice(
+                0,
+                "[MAX6-ASCEND-HETERO] mode=%s cache_hit=%u m=%u n=%u blocks=%u super_tiles=%zu cores=%u total=%.2fms (h2d=%.2fms enqueue=%.2fms sync_d2h=%.2fms)",
                 reduce_mode ? "reduce" : "refine",
                 panel_cache_hit ? 1u : 0u,
                 m_rows, n, num_blocks, htiles.size(), launch_blocks, total_ms, h2d_ms, enq_ms, sync_ms
@@ -8582,9 +8601,9 @@ static int ascend_max6_pair_blocks_impl(
         const double total_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_fn_start
         ).count();
-        std::fprintf(
-            stderr,
-            "[MAX6-ASCEND-REDUCE] mode=%s resident=%d cache_hit=%d double_buf=%d m=%u n=%u blocks=%u super_tiles=%zu total=%.2fms (unpack_h2d=%.2fms mm_d2h=%.2fms score_reduce=%.2fms)\n",
+        emit_ascend_notice(
+            0,
+            "[MAX6-ASCEND-REDUCE] mode=%s resident=%d cache_hit=%d double_buf=%d m=%u n=%u blocks=%u super_tiles=%zu total=%.2fms (unpack_h2d=%.2fms mm_d2h=%.2fms score_reduce=%.2fms)",
             reduce_mode ? "reduce" : "refine",
             use_resident_panel ? 1 : 0,
             panel_cache_hit ? 1 : 0,
@@ -8946,9 +8965,9 @@ void jx_ascend_bed2bit_grm_int_destroy(void* raw) {
     auto* g = static_cast<JxAscendGrmIntDenseCtx*>(raw);
     const AscendApi& api = load_ascend_api();
     if (ascend_grm_int_profile_enabled() && g->prof_batches > 0u) {
-        std::fprintf(
-            stderr,
-            "[GRM-INT-ASCEND] n=%u mode=ozaki_f32 slices=%u b=%u batches=%llu endpoints=%llu pairs=%llu total=%.3fs (prep=%.3fs x_pc=%.3fs z_merge=%.3fs q_pairs=%.3fs)\n",
+        emit_ascend_notice(
+            0,
+            "[GRM-INT-ASCEND] n=%u mode=ozaki_f32 slices=%u b=%u batches=%llu endpoints=%llu pairs=%llu total=%.3fs (prep=%.3fs x_pc=%.3fs z_merge=%.3fs q_pairs=%.3fs)",
             g->n,
             g->n_slices,
             g->slice_bits,

@@ -110,11 +110,11 @@ impl ClusterSequenceIndex {
                 .collect()
         });
         if std::env::var_os("JANUSX_IMP_HMM_PROFILE").is_some() {
-            eprintln!("JANUSX_IMP_CLUSTER_CODE_PROFILE clusters={} indexed={} u8={} u16={} u32={} u64={} rejected={} retained_bytes={} budget_bytes={} build_s={:.6}",
+            crate::bed2bit_gpu::emit_native_notice("info", &format!("JANUSX_IMP_CLUSTER_CODE_PROFILE clusters={} indexed={} u8={} u16={} u32={} u64={} rejected={} retained_bytes={} budget_bytes={} build_s={:.6}",
                 members.len(), clusters.iter().filter(|c| c.is_some()).count(),
                 width_counts[1], width_counts[2], width_counts[4], width_counts[8],
                 width_counts[0], budget_bytes - remaining, budget_bytes,
-                started.elapsed().as_secs_f64());
+                started.elapsed().as_secs_f64()));
         }
         Self { clusters }
     }

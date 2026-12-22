@@ -349,7 +349,7 @@ fn emit_fvlmm_bed_stage_timing(
     } else {
         (accounted_nanos as f64) / (total_nanos as f64)
     };
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "FvLMM BED timing: decode={:.3}s ({:.1}%), projection={:.3}s ({:.1}%), association={:.3}s ({:.1}%), tsv={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, active_over_wall={:.2}x, rows_scanned={}, rows_written={}, n={}, p={}, block_rows={}, bed_source={}, backend={}, bed2bit_gpu={}, threads={}, proj_threads={}, assoc_threads={}, pipeline={}",
         (decode_nanos as f64) * 1e-9,
         pct(decode_nanos),
@@ -375,7 +375,7 @@ fn emit_fvlmm_bed_stage_timing(
         proj_threads,
         assoc_threads,
         pipeline,
-    );
+    ));
 }
 
 const FVLMM_TSV_QUEUE_DEPTH_DEFAULT: usize = 8;
@@ -837,7 +837,7 @@ impl AsyncFvLmmTsvWriter {
         };
         let finish_wait = finish_t0.elapsed().as_secs_f64();
         if self.profiling {
-            eprintln!(
+            crate::bed2bit_gpu::emit_native_notice("info", &format!(
                 "FvLMM TSV pipeline: queue_wait={:.3}s, format={:.3}s, write={:.3}s, finish_wait={:.3}s, worker={:.3}s, rows={}, blocks={}, bytes={}, format_threads={}, queue_depth={}, write_queue_depth={}, buf_mb={}",
                 elapsed_nanos_to_secs(&self.timing.queue_wait_nanos),
                 elapsed_nanos_to_secs(&self.timing.format_nanos),
@@ -851,7 +851,7 @@ impl AsyncFvLmmTsvWriter {
                 self.queue_depth,
                 self.write_queue_depth,
                 self.buf_mb,
-            );
+            ));
         }
         format_result?;
         write_result
@@ -1105,7 +1105,7 @@ fn maybe_emit_fvlmm_chunk_profile(
         0.0
     };
 
-    eprintln!(
+    crate::bed2bit_gpu::emit_native_notice("info", &format!(
         "FvLMM chunk profiling[{route}]: calls={call_idx}, rows_total={rows_total}, last_rows={rows}, n={n}, p={p}, chunk_wall={:.3}s, chunk_prep={:.3}s, chunk_proj={:.3}s, chunk_assoc={:.3}s, cum_wall={:.3}s, cum_prep={:.3}s ({:.1}%), cum_proj={:.3}s ({:.1}%), cum_assoc={:.3}s ({:.1}%), active_over_wall={:.2}x, threads={}, proj_threads={}, assoc_threads={}",
         (wall_nanos as f64) * 1e-9,
         (prep_nanos as f64) * 1e-9,
@@ -1122,7 +1122,7 @@ fn maybe_emit_fvlmm_chunk_profile(
         threads,
         proj_threads,
         assoc_threads,
-    );
+    ));
 }
 
 fn run_rotate_finalize_double_buffer_f32<FR, FF>(
@@ -3825,7 +3825,7 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                         (ns as f64) * 100.0 / (prod_total as f64)
                     }
                 };
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "FvLMM BED producer: bed_io={:.3}s ({:.1}%), bim_io={:.3}s ({:.1}%), bim_fields={:.3}s ({:.1}%), bim_alloc={:.3}s ({:.1}%), qc={:.3}s ({:.1}%), collect={:.3}s ({:.1}%), decode_pack={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, chunks={}, prepared={}, gpu_rot={}",
                     (prod_bed_io as f64) * 1e-9,
                     prod_pct(prod_bed_io),
@@ -3847,7 +3847,7 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                     stage_prod_chunks.load(Ordering::Relaxed),
                     prepared_meta.is_some(),
                     use_gpu_rot,
-                );
+                ));
                 let proj_total = stage_projection_nanos.load(Ordering::Relaxed);
                 let proj_lut = stage_proj_lut_nanos.load(Ordering::Relaxed);
                 let proj_submit = stage_proj_submit_nanos.load(Ordering::Relaxed);
@@ -3865,7 +3865,7 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                         (ns as f64) * 100.0 / (proj_total as f64)
                     }
                 };
-                eprintln!(
+                crate::bed2bit_gpu::emit_native_notice("info", &format!(
                     "FvLMM BED projection: lut={:.3}s ({:.1}%), submit={:.3}s ({:.1}%), wait={:.3}s ({:.1}%), fallback={:.3}s ({:.1}%), other={:.3}s ({:.1}%), total={:.3}s, async_slots={}",
                     (proj_lut as f64) * 1e-9,
                     proj_pct(proj_lut),
@@ -3879,7 +3879,7 @@ pub fn fvlmm_assoc_bed_to_tsv_f32<'py>(
                     proj_pct(proj_other),
                     (proj_total as f64) * 1e-9,
                     gpu_async.is_some(),
-                );
+                ));
             }
             Ok((total_rows, pve_out, log_det_v_out))
         })

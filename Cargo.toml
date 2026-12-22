@@ -9,6 +9,7 @@ readme = "README.md"
 documentation = "https://github.com/FJingxian/JanusX/blob/main/doc/JanusXcore.md"
 homepage = "https://github.com/FJingxian/JanusX"
 repository = "https://github.com/FJingxian/JanusX"
+exclude = ["/PKG-INFO"]
 
 [lib]
 name = "janusx"

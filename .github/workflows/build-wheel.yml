@@ -1088,11 +1088,13 @@ jobs:
           path: .ci-helpers
           sparse-checkout: |
             scripts/sync_version_from_tag.py
+            scripts/ci/check_sdist_tar_format.py
           sparse-checkout-cone-mode: false
 
       - name: Sync version for package build
         shell: bash
         run: |
+          cp .ci-helpers/scripts/ci/check_sdist_tar_format.py "${RUNNER_TEMP}/check_sdist_tar_format.py"
           VERSION="${{ inputs.package_version }}"
           SOURCE_REF="${{ inputs.source_ref }}"
           if [[ -z "$VERSION" ]]; then
@@ -1120,11 +1122,15 @@ jobs:
       - name: Install build tools
         run: |
           python -m pip install --upgrade pip
-          python -m pip install maturin==1.9.4
+          python -m pip install "maturin>=1.15.0,<2"
 
       - name: Build sdist
         run: |
           maturin sdist --out dist
+
+      - name: Verify sdist uses POSIX pax tar format
+        run: |
+          python "${RUNNER_TEMP}/check_sdist_tar_format.py" --exactly-one dist/*.tar.gz
 
       - name: Upload sdist artifact
         if: ${{ inputs.retention_days != '' }}

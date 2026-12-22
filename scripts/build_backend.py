@@ -1955,11 +1955,261 @@ def prepare_metadata_for_build_editable(
     return fn(metadata_directory, config_settings)
 
 
+def _parse_posix_octal(raw: bytes, *, allow_trailing_space_after_nul: bool = False) -> int | None:
+    """Parse a strict POSIX ASCII octal field (matching scripts/ci/check_sdist_tar_format.py)."""
+    if not raw or (raw[0] & 0x80):
+        return None
+    head, sep, tail = raw.partition(b"\x00")
+    if sep:
+        allowed_tail = (0, 32) if allow_trailing_space_after_nul else (0,)
+        if any(b not in allowed_tail for b in tail):
+            return None
+    text = head.strip(b" ")
+    if not text:
+        return None
+    if not all(48 <= b <= 55 for b in text):  # '0'..'7'
+        return None
+    return int(text.decode("ascii"), 8)
+
+
+def _scan_sdist_tar_stream(sdist_path: Path) -> tuple[bool, int]:
+    """Scan raw 512-byte tar blocks, validating checksums, POSIX octal fields, and EOF markers.
+
+    Returns `(needs_pax_repack, raw_member_count)`. Raises `RuntimeError` if the
+    tar stream is corrupted (bad checksum, invalid octal UID/GID/size, truncated
+    block/payload, missing EOF marker, or trailing non-zero blocks after EOF) so
+    repacking never silently drops members or accepts invalid POSIX headers.
+    """
+    import gzip
+
+    posix_magic = b"ustar\x00"
+    posix_version = b"00"
+    gnu_typeflags = {b"L", b"K", b"S", b"D", b"M", b"N", b"V"}
+    meta_typeflags = {b"x", b"g", b"L", b"K"}
+    needs_repack = False
+    header_count = 0
+    member_count = 0
+    zero_blocks = 0
+    seen_eof = False
+    pending_pax_size: int | None = None
+
+    with gzip.open(sdist_path, "rb") as gz:
+        while True:
+            block = gz.read(512)
+            if not block:
+                break
+            if len(block) < 512:
+                raise RuntimeError(
+                    f"Corrupted sdist {sdist_path.name}: truncated tar block ({len(block)} bytes)"
+                )
+            if block == b"\x00" * 512:
+                seen_eof = True
+                zero_blocks += 1
+                continue
+            if seen_eof:
+                raise RuntimeError(
+                    f"Corrupted sdist {sdist_path.name}: non-zero block after EOF zero blocks"
+                )
+
+            header_count += 1
+            raw_name = block[0:100].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            stored_chk = _parse_posix_octal(block[148:156], allow_trailing_space_after_nul=True)
+            if stored_chk is None:
+                raise RuntimeError(
+                    f"Corrupted sdist {sdist_path.name}: invalid checksum field on header #{header_count} ({raw_name!r})"
+                )
+            computed_chk = sum(block[:148]) + (8 * 32) + sum(block[156:512])
+            if stored_chk != computed_chk:
+                raise RuntimeError(
+                    f"Corrupted sdist {sdist_path.name}: tar header checksum mismatch on "
+                    f"header #{header_count} ({raw_name!r}): stored={stored_chk}, computed={computed_chk}"
+                )
+
+            typeflag = block[156:157]
+            magic = block[257:263]
+            version = block[263:265]
+            is_posix_header = (magic == posix_magic) and (version == posix_version)
+            if not is_posix_header or typeflag in gnu_typeflags:
+                needs_repack = True
+
+            # Validate UID/GID with the same strict POSIX octal rule as CI
+            for field_name, field_bytes in (("UID", block[108:116]), ("GID", block[116:124])):
+                if field_bytes[0] & 0x80:
+                    if is_posix_header:
+                        raise RuntimeError(
+                            f"Corrupted sdist {sdist_path.name}: GNU base-256 {field_name} in POSIX header #{header_count} ({raw_name!r})"
+                        )
+                    needs_repack = True
+                elif _parse_posix_octal(field_bytes) is None:
+                    if not is_posix_header and field_bytes == b"\x00" * 8:
+                        needs_repack = True
+                    else:
+                        raise RuntimeError(
+                            f"Corrupted sdist {sdist_path.name}: invalid POSIX octal {field_name} field "
+                            f"{field_bytes!r} on header #{header_count} ({raw_name!r})"
+                        )
+
+            raw_size = block[124:136]
+            if raw_size[0] & 0x80:
+                if is_posix_header:
+                    raise RuntimeError(
+                        f"Corrupted sdist {sdist_path.name}: GNU base-256 size in POSIX header #{header_count} ({raw_name!r})"
+                    )
+                needs_repack = True
+                size = raw_size[0] & 0x7F
+                for b in raw_size[1:]:
+                    size = (size << 8) | b
+            else:
+                parsed_size = _parse_posix_octal(raw_size)
+                if parsed_size is None:
+                    raise RuntimeError(
+                        f"Corrupted sdist {sdist_path.name}: invalid POSIX octal size field "
+                        f"{raw_size!r} on header #{header_count} ({raw_name!r})"
+                    )
+                size = parsed_size
+            if pending_pax_size is not None and typeflag not in {b"x", b"g"}:
+                size = pending_pax_size
+                pending_pax_size = None
+
+            if typeflag not in meta_typeflags:
+                member_count += 1
+
+            padded = ((size + 511) // 512) * 512
+            if padded > 0:
+                payload = gz.read(padded)
+                if len(payload) < padded:
+                    raise RuntimeError(
+                        f"Corrupted sdist {sdist_path.name}: truncated payload on header #{header_count} ({raw_name!r})"
+                    )
+                if typeflag == b"x":
+                    pax_payload = payload[:size]
+                    pos = 0
+                    while pos < len(pax_payload):
+                        sp = pax_payload.find(b" ", pos)
+                        if sp < 0:
+                            break
+                        try:
+                            rec_len = int(pax_payload[pos:sp].decode("ascii"))
+                        except ValueError:
+                            break
+                        if rec_len <= 0 or pos + rec_len > len(pax_payload):
+                            break
+                        body = pax_payload[sp + 1 : pos + rec_len].rstrip(b"\n")
+                        if body.startswith(b"size="):
+                            try:
+                                pending_pax_size = int(body[5:].decode("ascii"))
+                            except ValueError:
+                                pass
+                        pos += rec_len
+
+    if header_count == 0:
+        raise RuntimeError(f"Corrupted sdist {sdist_path.name}: archive contains no tar headers")
+    if zero_blocks < 2:
+        raise RuntimeError(
+            f"Corrupted sdist {sdist_path.name}: missing tar end-of-archive zero blocks (found {zero_blocks})"
+        )
+    return needs_repack, member_count
+
+
+def _sdist_member_manifest(sdist_path: Path) -> list[tuple[str, bytes, int, str, str]]:
+    """Return ordered `(name, type, size, linkname, sha256)` manifest for all members."""
+    manifest: list[tuple[str, bytes, int, str, str]] = []
+    with tarfile.open(sdist_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            digest = ""
+            if member.isreg():
+                h = hashlib.sha256()
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    raise RuntimeError(
+                        f"Failed to read regular member {member.name!r} from {sdist_path.name}"
+                    )
+                with fobj:
+                    while True:
+                        chunk = fobj.read(1 << 20)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                digest = h.hexdigest()
+            manifest.append((member.name, member.type, member.size, member.linkname, digest))
+    return manifest
+
+
+def _ensure_pax_sdist(sdist_path: Path) -> None:
+    """Ensure sdist .tar.gz uses POSIX.1-2001 pax format (no GNU/V7 headers).
+
+    maturin>=1.14 emits pax headers natively (zero-touch fast path). When an
+    older maturin (<1.14) builds a local sdist, validate source archive
+    integrity first, repack in-place with PAX_FORMAT, and verify full member
+    and content parity before atomic replacement.
+    """
+    if not sdist_path.is_file():
+        return
+    needs_repack, raw_member_count = _scan_sdist_tar_stream(sdist_path)
+    if not needs_repack:
+        return
+
+    src_manifest = _sdist_member_manifest(sdist_path)
+    if len(src_manifest) != raw_member_count:
+        raise RuntimeError(
+            f"Corrupted sdist {sdist_path.name}: tarfile read {len(src_manifest)} members "
+            f"but raw tar stream contains {raw_member_count} members"
+        )
+
+    repacked = sdist_path.with_name(f".{sdist_path.name}.pax.tmp")
+    try:
+        with (
+            tarfile.open(sdist_path, "r:gz") as zin,
+            tarfile.open(repacked, "w:gz", format=tarfile.PAX_FORMAT, compresslevel=9) as zout,
+        ):
+            for member in zin.getmembers():
+                info = tarfile.TarInfo(name=member.name)
+                info.size = member.size
+                info.mtime = member.mtime
+                info.mode = member.mode
+                info.type = member.type
+                info.linkname = member.linkname
+                info.uid = member.uid
+                info.gid = member.gid
+                info.uname = member.uname
+                info.gname = member.gname
+                if member.isreg():
+                    fileobj = zin.extractfile(member)
+                    zout.addfile(info, fileobj)
+                else:
+                    zout.addfile(info)
+
+        still_needs_repack, dst_raw_count = _scan_sdist_tar_stream(repacked)
+        if still_needs_repack:
+            raise RuntimeError(
+                f"Repacked sdist still contains non-PAX tar headers: {sdist_path.name}"
+            )
+        dst_manifest = _sdist_member_manifest(repacked)
+        if dst_raw_count != len(dst_manifest) or dst_manifest != src_manifest:
+            raise RuntimeError(
+                f"Repacked sdist member/content mismatch for {sdist_path.name}: "
+                f"source={len(src_manifest)} members, repacked={len(dst_manifest)} members"
+            )
+
+        repacked.replace(sdist_path)
+        print(
+            f"[build-backend] normalized sdist tar headers to POSIX pax format: "
+            f"{sdist_path.name} ({len(dst_manifest)} members verified)",
+            flush=True,
+        )
+    except Exception:
+        repacked.unlink(missing_ok=True)
+        raise
+
+
 def build_sdist(
     sdist_directory: str,
     config_settings: dict[str, Any] | None = None,
 ) -> str:
-    return _MATURIN.build_sdist(sdist_directory, config_settings)
+    _ensure_maturin_on_path()
+    sdist_name = _MATURIN.build_sdist(sdist_directory, config_settings)
+    _ensure_pax_sdist(Path(sdist_directory).resolve() / sdist_name)
+    return sdist_name
 
 
 def _default_macos_deployment_target() -> str | None:

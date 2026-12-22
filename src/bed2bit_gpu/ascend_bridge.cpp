@@ -1375,6 +1375,68 @@ uint32_t choose_panel_slab_rows(uint32_t n, size_t elem_bytes) {
     return static_cast<uint32_t>(std::min<size_t>(rows, 262144u));
 }
 
+// Dynamically scale panel slab budget up to max_panel_bytes when free HBM and
+// JX_VRAM_LIMIT_BYTES (-vram-limit) permit. Prevents tiny 64-row slabs and thousands
+// of aclnn*GetWorkspaceSize dispatches on large-N cohorts (e.g. N=500,000).
+uint32_t choose_adaptive_panel_slab_rows(
+    const AscendApi& api,
+    size_t existing_panel_cap,
+    uint32_t n,
+    size_t elem_bytes,
+    uint32_t panel_copies = 1u,
+    size_t max_panel_bytes = 1024u * 1024u * 1024u,
+    size_t extra_reserve_bytes = 0u
+) {
+    constexpr size_t MIN_PANEL_BYTES = 128u * 1024u * 1024u;
+    constexpr uint64_t HEADROOM_BYTES = 2ull * 1024ull * 1024ull * 1024ull;
+    size_t target_bytes = MIN_PANEL_BYTES;
+
+    uint64_t free_mem = 0u;
+    uint64_t total_mem = 0u;
+    const bool has_mem = ascend_query_device_mem(api, free_mem, total_mem);
+    uint64_t effective_free = free_mem;
+    uint64_t vram_limit = 0u;
+    if (const char* raw_lim = std::getenv("JX_VRAM_LIMIT_BYTES"); raw_lim && raw_lim[0] != '\0') {
+        char* endp = nullptr;
+        const unsigned long long parsed = std::strtoull(raw_lim, &endp, 10);
+        if (endp != raw_lim && parsed > 0ull) {
+            vram_limit = static_cast<uint64_t>(parsed);
+        }
+    }
+    if (has_mem && vram_limit > 0u) {
+        const uint64_t used_mem = (total_mem > free_mem) ? (total_mem - free_mem) : 0u;
+        const uint64_t vram_rem = (vram_limit > used_mem) ? (vram_limit - used_mem) : 0u;
+        effective_free = std::min<uint64_t>(effective_free, vram_rem);
+    }
+    const uint64_t avail_with_owned = effective_free + static_cast<uint64_t>(existing_panel_cap);
+    const uint64_t reserve_bytes = HEADROOM_BYTES + static_cast<uint64_t>(extra_reserve_bytes);
+
+    if (const char* raw = std::getenv("JX_ASCEND_PANEL_MIB"); raw && raw[0] != '\0') {
+        const long mib = std::atol(raw);
+        if (mib >= 64L && mib <= 8192L) {
+            target_bytes = static_cast<size_t>(mib) * 1024u * 1024u;
+        }
+        if (has_mem && vram_limit > 0u) {
+            const uint64_t max_allowed = (avail_with_owned > reserve_bytes)
+                ? std::max<uint64_t>(MIN_PANEL_BYTES, (avail_with_owned - reserve_bytes) / 2u)
+                : static_cast<uint64_t>(MIN_PANEL_BYTES);
+            target_bytes = static_cast<size_t>(std::min<uint64_t>(target_bytes, max_allowed));
+        }
+    } else if (has_mem && avail_with_owned > reserve_bytes + MIN_PANEL_BYTES) {
+        // Keep at least 2 GiB + extra_reserve_bytes headroom for aclnn workspaces & buffers,
+        // and cap panel buffer at 25% of remaining free HBM (+ already-owned cap).
+        const uint64_t usable = (avail_with_owned - reserve_bytes) / 4u;
+        target_bytes = static_cast<size_t>(std::min<uint64_t>(
+            std::max<uint64_t>(MIN_PANEL_BYTES, usable),
+            static_cast<uint64_t>(max_panel_bytes)
+        ));
+    }
+    const size_t copies = std::max<size_t>(1u, static_cast<size_t>(panel_copies));
+    const size_t row_bytes = std::max<size_t>(static_cast<size_t>(n) * elem_bytes * copies, 4u);
+    const size_t rows = std::max<size_t>(64u, target_bytes / row_bytes);
+    return static_cast<uint32_t>(std::min<size_t>(rows, 262144u));
+}
+
 aclTensor* make_2d_tensor(
     const AscendApi& api,
     void* data,
@@ -2476,7 +2538,11 @@ static int run_ztz_stream_slabs_locked(
         api.has_unpack_kernel
     );
     const uint32_t unpack_blocks = (use_hbm_unpack || use_stream_unpack) ? parse_ascend_unpack_blocks_env() : 0u;
-    const uint32_t slab_cap = std::min(m_rows, choose_panel_slab_rows(n, sizeof(float)));
+    // Keep choose_panel_slab_rows when staging_budget_cap_bytes > 0 (e.g. rSVD / jx pca)
+    // so slab allocation stays strictly aligned with ascend_rsvd_peaks_impl.
+    const uint32_t slab_cap = (use_hbm_unpack && staging_budget_cap_bytes == 0u)
+        ? std::min(m_rows, choose_adaptive_panel_slab_rows(api, ctx->cap_panel, n, sizeof(float), 1u, 2u * 1024u * 1024u * 1024u))
+        : std::min(m_rows, choose_panel_slab_rows(n, sizeof(float)));
     const size_t panel_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(n) * sizeof(float);
     const size_t packed_slab_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(bytes_per_snp);
     const size_t luts_slab_bytes = static_cast<size_t>(slab_cap) * 4u * sizeof(float);
@@ -4852,18 +4918,38 @@ static int ascend_resident_ss_batch_npu_locked(
     }
 
     const uint32_t unpack_blocks = use_hbm_unpack ? parse_ascend_unpack_blocks_env() : 0u;
-    const uint32_t max_rows_panel = std::max<uint32_t>(64u, choose_panel_slab_rows(n, sizeof(float)) / 2u);
-    const uint32_t out_row_planes = (centered != 0u) ? 2u : 1u;
-    const uint32_t max_rows_out = std::max<uint32_t>(
-        64u,
-        static_cast<uint32_t>((32u * 1024u * 1024u) / std::max<size_t>(static_cast<size_t>(k) * out_row_planes * sizeof(float), 8u))
+    const uint32_t panel_copies = (mat->buf_dense_f32 && centered == 0u) ? 1u : 2u;
+    const uint32_t max_rows_panel = choose_adaptive_panel_slab_rows(
+        api, ctx->cap_panel, n, sizeof(float), panel_copies, 2u * 1024u * 1024u * 1024u
     );
-    const uint32_t slab_cap = std::min(m_rows, std::min(max_rows_panel, max_rows_out));
+    const uint32_t out_row_planes = (centered != 0u) ? 2u : 1u;
+    constexpr size_t MAX_SS_OUT_BYTES = 64u * 1024u * 1024u;
+    constexpr size_t SS_OUT_ALIGN_FLOATS = 128u; // 512-byte alignment for Ascend Fixpipe/DMA
+    auto align_up_ss_out = [](size_t floats) -> size_t {
+        return (floats + (SS_OUT_ALIGN_FLOATS - 1u)) & ~(SS_OUT_ALIGN_FLOATS - 1u);
+    };
+    const size_t out_row_bytes = std::max<size_t>(static_cast<size_t>(k) * out_row_planes * sizeof(float), 4u);
+    const uint32_t max_rows_out_window = std::min<uint32_t>(
+        m_rows,
+        std::max<uint32_t>(64u, static_cast<uint32_t>(MAX_SS_OUT_BYTES / out_row_bytes))
+    );
+    const uint32_t slab_cap = std::min(m_rows, std::min(max_rows_panel, max_rows_out_window));
     const size_t panel_slab_floats = static_cast<size_t>(slab_cap) * static_cast<size_t>(n);
-    const size_t panel_bytes = (mat->buf_dense_f32 && centered == 0u)
-        ? (panel_slab_floats * sizeof(float))
-        : (panel_slab_floats * 2u * sizeof(float));
-    const size_t out_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * out_row_planes * sizeof(float);
+    const size_t panel_bytes = panel_slab_floats * static_cast<size_t>(panel_copies) * sizeof(float);
+    // Allocate an output window large enough to accumulate many slabs (often all m_rows)
+    // on-device before issuing a single D2H + stream sync, with 512B alignment per slab.
+    const size_t single_slab_aligned_floats = align_up_ss_out(
+        static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * static_cast<size_t>(out_row_planes)
+    );
+    const size_t est_slabs_in_window = (static_cast<size_t>(max_rows_out_window) + static_cast<size_t>(slab_cap) - 1u) / static_cast<size_t>(slab_cap);
+    const size_t out_window_floats = std::max<size_t>(
+        single_slab_aligned_floats,
+        align_up_ss_out(
+            static_cast<size_t>(max_rows_out_window) * static_cast<size_t>(k) * static_cast<size_t>(out_row_planes)
+            + est_slabs_in_window * SS_OUT_ALIGN_FLOATS
+        )
+    );
+    const size_t out_bytes = out_window_floats * sizeof(float);
     const size_t sum_vec_bytes = static_cast<size_t>(slab_cap) * sizeof(float);
 
     ctx->max6_panel_cache_valid = false;
@@ -4912,11 +4998,82 @@ static int ascend_resident_ss_batch_npu_locked(
 
     int rc = 0;
     bool stream_has_pending = false;
+    struct PendingSsSlab {
+        uint32_t cur_m;
+        size_t float_offset;
+    };
+    std::vector<PendingSsSlab> pending_slabs;
+    pending_slabs.reserve((m_rows + slab_cap - 1u) / slab_cap);
+    size_t out_float_offset = 0u;
+
+    auto flush_pending_slabs = [&]() -> bool {
+        if (pending_slabs.empty()) return true;
+        const size_t copy_bytes = out_float_offset * sizeof(float);
+        if (!check_acl(
+                api.rtMemcpyAsync(ctx->host_t, copy_bytes, ctx->buf_t, copy_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream),
+                "D2H batched sums in resident_ss_batch", err_buf, err_cap)) {
+            rc = -7;
+            return false;
+        }
+        if (!sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync batched slabs in resident_ss_batch", err_buf, err_cap)) {
+            rc = -7;
+            return false;
+        }
+        stream_has_pending = false;
+        const float* base_out = static_cast<const float*>(ctx->host_t);
+        for (const auto& ps : pending_slabs) {
+            const float* out_src = base_out + ps.float_offset;
+            if (centered != 0u) {
+                const float* s1_ptr = out_src;
+                const float* s2_ptr = out_src + static_cast<size_t>(ps.cur_m) * static_cast<size_t>(k);
+                for (uint32_t r = 0u; r < ps.cur_m; ++r) {
+                    const float* s1_row = s1_ptr + static_cast<size_t>(r) * static_cast<size_t>(k);
+                    const float* s2_row = s2_ptr + static_cast<size_t>(r) * static_cast<size_t>(k);
+                    for (uint32_t c = 0u; c < k; ++c) {
+                        if (n_totals[c] <= 0.0) continue;
+                        const double s1 = static_cast<double>(s1_row[c]);
+                        const double s2 = static_cast<double>(s2_row[c]);
+                        if (!std::isfinite(s1) || !std::isfinite(s2)) {
+                            write_err(err_buf, err_cap, "Ascend resident_ss_batch produced non-finite intermediate sum");
+                            rc = -8;
+                            return false;
+                        }
+                        const double row_ss = s2 - (s1 * s1) / n_totals[c];
+                        if (row_ss > 0.0) {
+                            out_sum_ss_f64[c] += row_ss;
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t r = 0u; r < ps.cur_m; ++r) {
+                    const float* s2_row = out_src + static_cast<size_t>(r) * static_cast<size_t>(k);
+                    for (uint32_t c = 0u; c < k; ++c) {
+                        if (n_totals[c] <= 0.0) continue;
+                        const double v = static_cast<double>(s2_row[c]);
+                        if (!std::isfinite(v) || v < 0.0) {
+                            write_err(err_buf, err_cap, "Ascend resident_ss_batch produced non-finite or negative row sum-of-squares");
+                            rc = -8;
+                            return false;
+                        }
+                        out_sum_ss_f64[c] += v;
+                    }
+                }
+            }
+        }
+        pending_slabs.clear();
+        out_float_offset = 0u;
+        return true;
+    };
+
     for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_cap) {
         const uint32_t cur_m = std::min(slab_cap, m_rows - slab_start);
         const size_t cur_panel_floats = static_cast<size_t>(cur_m) * static_cast<size_t>(n);
         const size_t cur_panel_bytes = cur_panel_floats * sizeof(float);
-        const size_t cur_out_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(k) * out_row_planes * sizeof(float);
+        const size_t cur_out_floats = static_cast<size_t>(cur_m) * static_cast<size_t>(k) * static_cast<size_t>(out_row_planes);
+        const size_t cur_out_stride_floats = align_up_ss_out(cur_out_floats);
+        if (out_float_offset + cur_out_stride_floats > out_window_floats) {
+            if (!flush_pending_slabs()) break;
+        }
 
         float* panel_front = static_cast<float*>(ctx->buf_panel);
         float* panel_back = panel_front + cur_panel_floats;
@@ -4968,7 +5125,8 @@ static int ascend_resident_ss_batch_npu_locked(
             ? make_2d_tensor(api, panel_front, cur_m * 2u, n, ACL_FLOAT, false, cur_m * 2u, n, 0)
             : ten_z_sq;
         aclTensor* ten_mm_out = make_2d_tensor(
-            api, ctx->buf_t, cur_m * out_row_planes, k, ACL_FLOAT, false, cur_m * out_row_planes, k, 0
+            api, static_cast<float*>(ctx->buf_t) + out_float_offset,
+            cur_m * out_row_planes, k, ACL_FLOAT, false, cur_m * out_row_planes, k, 0
         );
 
         if (!ten_z || !ten_z_sq || !ten_mm_lhs || !ten_mm_out || (centered != 0u && !ten_sum)) {
@@ -5043,17 +5201,6 @@ static int ascend_resident_ss_batch_npu_locked(
             );
             if (ok) stream_has_pending = true;
         }
-        if (ok) {
-            ok = check_acl(
-                api.rtMemcpyAsync(ctx->host_t, cur_out_bytes, ctx->buf_t, cur_out_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream),
-                "D2H sums in resident_ss_batch", err_buf, err_cap
-            );
-        }
-        if (ok) {
-            ok = sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync slab in resident_ss_batch", err_buf, err_cap);
-            if (ok) stream_has_pending = false;
-        }
-
         api.destroyTensor(ten_z);
         api.destroyTensor(ten_z_sq);
         if (ten_sum) api.destroyTensor(ten_sum);
@@ -5064,49 +5211,11 @@ static int ascend_resident_ss_batch_npu_locked(
             rc = -7;
             break;
         }
-
-        const float* out_src = static_cast<const float*>(ctx->host_t);
-        if (centered != 0u) {
-            const float* s1_ptr = out_src;
-            const float* s2_ptr = out_src + static_cast<size_t>(cur_m) * static_cast<size_t>(k);
-            for (uint32_t r = 0u; r < cur_m; ++r) {
-                const float* s1_row = s1_ptr + static_cast<size_t>(r) * static_cast<size_t>(k);
-                const float* s2_row = s2_ptr + static_cast<size_t>(r) * static_cast<size_t>(k);
-                for (uint32_t c = 0u; c < k; ++c) {
-                    if (n_totals[c] <= 0.0) continue;
-                    const double s1 = static_cast<double>(s1_row[c]);
-                    const double s2 = static_cast<double>(s2_row[c]);
-                    if (!std::isfinite(s1) || !std::isfinite(s2)) {
-                        write_err(err_buf, err_cap, "Ascend resident_ss_batch produced non-finite intermediate sum");
-                        rc = -8;
-                        break;
-                    }
-                    const double row_ss = s2 - (s1 * s1) / n_totals[c];
-                    if (row_ss > 0.0) {
-                        out_sum_ss_f64[c] += row_ss;
-                    }
-                }
-                if (rc != 0) break;
-            }
-        } else {
-            for (uint32_t r = 0u; r < cur_m; ++r) {
-                const float* s2_row = out_src + static_cast<size_t>(r) * static_cast<size_t>(k);
-                for (uint32_t c = 0u; c < k; ++c) {
-                    if (n_totals[c] <= 0.0) continue;
-                    const double v = static_cast<double>(s2_row[c]);
-                    if (!std::isfinite(v) || v < 0.0) {
-                        write_err(err_buf, err_cap, "Ascend resident_ss_batch produced non-finite or negative row sum-of-squares");
-                        rc = -8;
-                        break;
-                    }
-                    out_sum_ss_f64[c] += v;
-                }
-                if (rc != 0) break;
-            }
-        }
-        if (rc != 0) {
-            break;
-        }
+        pending_slabs.push_back(PendingSsSlab{cur_m, out_float_offset});
+        out_float_offset += cur_out_stride_floats;
+    }
+    if (rc == 0) {
+        (void)flush_pending_slabs();
     }
 
     api.destroyTensor(ten_m);
@@ -9424,9 +9533,13 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     // Ensure reusable Z^T(Z*q) staging buffers.
     const uint32_t fused_blocks = parse_ascend_unpack_blocks_env();
     constexpr size_t MAX_FUSED_T_BYTES = 128u * 1024u * 1024u;
+    // Account for 7 local PCG vector buffers (d_mask..d_tmp2) + buf_v + buf_y when sizing panel.
+    const size_t pcg_vec_reserve_bytes = 9u * vec_bytes;
     const uint32_t slab_cap = use_fused
         ? std::min<uint32_t>(m_rows, static_cast<uint32_t>(std::max<size_t>(1024u, MAX_FUSED_T_BYTES / std::max<size_t>(static_cast<size_t>(k) * sizeof(float), 4u))))
-        : std::min<uint32_t>(m_rows, choose_panel_slab_rows(n, sizeof(float)));
+        : (use_hbm_unpack
+            ? std::min<uint32_t>(m_rows, choose_adaptive_panel_slab_rows(api, ctx->cap_panel, n, sizeof(float), 1u, 2u * 1024u * 1024u * 1024u, pcg_vec_reserve_bytes))
+            : std::min<uint32_t>(m_rows, choose_panel_slab_rows(n, sizeof(float))));
     const size_t t_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * sizeof(float);
     const size_t panel_bytes = use_hbm_unpack
         ? static_cast<size_t>(slab_cap) * static_cast<size_t>(n) * sizeof(float)
@@ -9471,6 +9584,9 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     aclTensor* ten_k_scalar = nullptr;
     aclTensor* ten_k_active = nullptr;
     aclTensor* ten_k_out = nullptr;
+    aclTensor* ten_z_full = nullptr;
+    aclTensor* ten_zt_full = nullptr;
+    aclTensor* ten_t_full = nullptr;
     aclScalar* sc_one = nullptr;
     aclScalar* sc_neg_one = nullptr;
     aclIntArray* reduce_dims = nullptr;
@@ -9489,6 +9605,9 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         if (ten_k_scalar) api.destroyTensor(ten_k_scalar);
         if (ten_k_active) api.destroyTensor(ten_k_active);
         if (ten_k_out) api.destroyTensor(ten_k_out);
+        if (ten_z_full) api.destroyTensor(ten_z_full);
+        if (ten_zt_full) api.destroyTensor(ten_zt_full);
+        if (ten_t_full) api.destroyTensor(ten_t_full);
         if (sc_one) api.destroyScalar(sc_one);
         if (sc_neg_one) api.destroyScalar(sc_neg_one);
         if (reduce_dims) api.destroyIntArray(reduce_dims);
@@ -9556,9 +9675,15 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     sc_neg_one = api.createScalar(&neg_one_val, ACL_FLOAT);
     reduce_dims = api.createIntArray(&red_dim_val, 1u);
 
+    if (use_hbm_unpack) {
+        ten_z_full = make_2d_tensor(api, ctx->buf_panel, slab_cap, n, ACL_FLOAT, false, slab_cap, n, 0);
+        ten_zt_full = make_2d_tensor(api, ctx->buf_panel, slab_cap, n, ACL_FLOAT, true, slab_cap, n, 0);
+        ten_t_full = make_2d_tensor(api, ctx->buf_t, slab_cap, k, ACL_FLOAT, false, slab_cap, k, 0);
+    }
     if (!ten_mask || !ten_x || !ten_r || !ten_p || !ten_ap || !ten_tmp1 || !ten_tmp2 ||
         !ten_v || !ten_y || !ten_k_lam || !ten_k_scalar || !ten_k_active || !ten_k_out ||
-        !sc_one || !sc_neg_one || !reduce_dims) {
+        !sc_one || !sc_neg_one || !reduce_dims ||
+        (use_hbm_unpack && (!ten_z_full || !ten_zt_full || !ten_t_full))) {
         write_err(err_buf, err_cap, "Ascend aclCreateTensor/Scalar failed in pcg_resident_batch");
         cleanup();
         return -6;
@@ -9638,10 +9763,13 @@ int jx_ascend_bed2bit_pcg_resident_batch(
             const uint32_t cur_m = std::min(slab_cap, m_rows - slab_start);
             aclTensor* ten_z = nullptr;
             aclTensor* ten_zt = nullptr;
+            aclTensor* ten_t = nullptr;
+            bool own_tensors = true;
             if (use_dense) {
                 const int64_t off = static_cast<int64_t>(slab_start) * static_cast<int64_t>(n);
                 ten_z = make_2d_tensor(api, const_cast<void*>(mat->buf_dense_f32), cur_m, n, ACL_FLOAT, false, m_rows, n, off);
                 ten_zt = make_2d_tensor(api, const_cast<void*>(mat->buf_dense_f32), cur_m, n, ACL_FLOAT, true, m_rows, n, off);
+                ten_t = make_2d_tensor(api, ctx->buf_t, cur_m, k, ACL_FLOAT, false, cur_m, k, 0);
             } else {
                 const int urc = api.unpackBed2BitF32(
                     ctx->stream,
@@ -9655,14 +9783,23 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                     write_err(err_buf, err_cap, "Ascend C unpack kernel failed in pcg (rc=" + std::to_string(urc) + ")");
                     return false;
                 }
-                ten_z = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, false, cur_m, n, 0);
-                ten_zt = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, true, cur_m, n, 0);
+                if (cur_m == slab_cap) {
+                    ten_z = ten_z_full;
+                    ten_zt = ten_zt_full;
+                    ten_t = ten_t_full;
+                    own_tensors = false;
+                } else {
+                    ten_z = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, false, cur_m, n, 0);
+                    ten_zt = make_2d_tensor(api, ctx->buf_panel, cur_m, n, ACL_FLOAT, true, cur_m, n, 0);
+                    ten_t = make_2d_tensor(api, ctx->buf_t, cur_m, k, ACL_FLOAT, false, cur_m, k, 0);
+                }
             }
-            aclTensor* ten_t = make_2d_tensor(api, ctx->buf_t, cur_m, k, ACL_FLOAT, false, cur_m, k, 0);
             if (!ten_z || !ten_zt || !ten_t) {
-                if (ten_z) api.destroyTensor(ten_z);
-                if (ten_zt) api.destroyTensor(ten_zt);
-                if (ten_t) api.destroyTensor(ten_t);
+                if (own_tensors) {
+                    if (ten_z) api.destroyTensor(ten_z);
+                    if (ten_zt) api.destroyTensor(ten_zt);
+                    if (ten_t) api.destroyTensor(ten_t);
+                }
                 write_err(err_buf, err_cap, "Ascend aclCreateTensor failed for slab in pcg");
                 return false;
             }
@@ -9674,9 +9811,11 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                 api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
                 ten_zt, ten_t, ten_y, slab_start > 0u, ctx->cube_math_type, err_buf, err_cap, 0u
             );
-            api.destroyTensor(ten_z);
-            api.destroyTensor(ten_zt);
-            api.destroyTensor(ten_t);
+            if (own_tensors) {
+                api.destroyTensor(ten_z);
+                api.destroyTensor(ten_zt);
+                api.destroyTensor(ten_t);
+            }
             if (!ok2) return false;
         }
         return true;

@@ -3961,7 +3961,7 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
             },
         )?;
         match res {
-            Ok((out_x_rm, out_iters, out_conv, out_rel_res)) => {
+            Ok((out_x_rm, out_iters, out_conv, out_rel_res, _out_stop)) => {
                 if let Some(ts) = t_gpu {
                     if let Ok(mut acc) = self.stage_accum.lock() {
                         acc.xmul_secs += ts.elapsed().as_secs_f64();
@@ -3982,8 +3982,98 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
                 if cb_failed {
                     Some(Err(e))
                 } else {
+                    crate::bed2bit_gpu::emit_native_notice(
+                        "warning",
+                        &format!(
+                            "GPU resident PCG failed ({e}); falling back to host FP32 PCG loop"
+                        ),
+                    );
                     None
                 }
+            }
+        }
+    }
+
+    fn verify_pcg_result_fp64(
+        &mut self,
+        b: &[f32],
+        tol: f64,
+        pcg_res: &mut crate::pcg::PcgResult<f32>,
+    ) -> Result<(), String> {
+        if pcg_res.iters == 0 || self.m == 0 || self.n_train == 0 {
+            return Ok(());
+        }
+        let padded_n = self.bytes_per_snp.saturating_mul(4);
+        let verify_mode = PcgVerifyFp64Mode::from_env();
+        let should_verify_f64 = match verify_mode {
+            PcgVerifyFp64Mode::Always => true,
+            PcgVerifyFp64Mode::Off => false,
+            PcgVerifyFp64Mode::Auto => {
+                !pcg_res.converged
+                    || (padded_n as u64).saturating_mul(self.m as u64) <= 2_000_000_000u64
+            }
+        };
+        if !should_verify_f64 {
+            return Ok(());
+        }
+        match compute_single_true_residual_f64(
+            &mut self.source,
+            padded_n,
+            self.bytes_per_snp,
+            self.m,
+            self.row_flip,
+            self.row_mean,
+            self.row_inv_sd,
+            self.packed_row_indices,
+            self.block_rows,
+            self.sample_idx,
+            &pcg_res.x,
+            b,
+            self.lambda_use,
+            self.pool,
+        ) {
+            Ok(rel_res_f64) => {
+                let prior_res = pcg_res.rel_res;
+                let f64_conv = rel_res_f64.is_finite() && rel_res_f64 <= tol;
+                if pcg_res.converged && !f64_conv {
+                    crate::bed2bit_gpu::emit_native_notice(
+                        "warning",
+                        &format!(
+                            "FP64 reference residual verification failed (verified_fp32={prior_res:.3e} <= tol, verified_fp64={rel_res_f64:.3e} > tol={tol:.3e}); marking converged=false"
+                        ),
+                    );
+                } else if !pcg_res.converged && f64_conv {
+                    crate::bed2bit_gpu::emit_native_notice(
+                        "info",
+                        &format!(
+                            "FP64 reference residual verified convergence (verified_fp32={prior_res:.3e} > tol, verified_fp64={rel_res_f64:.3e} <= tol={tol:.3e}); marking converged=true"
+                        ),
+                    );
+                }
+                pcg_res.converged = f64_conv;
+                pcg_res.rel_res = rel_res_f64;
+                Ok(())
+            }
+            Err(err) => {
+                if verify_mode == PcgVerifyFp64Mode::Always {
+                    crate::bed2bit_gpu::emit_native_notice(
+                        "warning",
+                        &format!(
+                            "FP64 reference residual verification errored under JX_PCG_VERIFY_FP64=always: {err}"
+                        ),
+                    );
+                    return Err(format!(
+                        "FP64 reference residual verification failed: {err}"
+                    ));
+                }
+                crate::bed2bit_gpu::emit_native_notice(
+                    "warning",
+                    &format!(
+                        "FP64 reference residual verification errored ({err}); marking converged=false (unverified)"
+                    ),
+                );
+                pcg_res.converged = false;
+                Ok(())
             }
         }
     }
@@ -9677,7 +9767,7 @@ fn rrblup_pcg_bed_impl<'py>(
                         8usize
                     };
                     let mut precond_tag = "identity".to_string();
-                    let pcg_res = if y_scale == 0.0 {
+                    let mut pcg_res = if y_scale == 0.0 {
                         crate::pcg::PcgResult {
                             x: vec![0.0_f32; n_train],
                             converged: true,
@@ -9732,6 +9822,9 @@ fn rrblup_pcg_bed_impl<'py>(
                             }
                         }
                     };
+                    if let RrblupDualAnyPcgOperator::Fused(op) = &mut dual_op {
+                        op.verify_pcg_result_fp64(&y_center_f32, tol_use, &mut pcg_res)?;
+                    }
                     let converged = pcg_res.converged;
                     let iters_done = pcg_res.iters;
                     let rel_res = pcg_res.rel_res;
@@ -10530,6 +10623,431 @@ fn nystrom_chunk_width(tasks: &[BatchPcgTask], cap_bases: usize) -> usize {
         }
     }
     width
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PcgVerifyFp64Mode {
+    Off,
+    Auto,
+    Always,
+}
+
+impl PcgVerifyFp64Mode {
+    fn from_env() -> Self {
+        let raw = std::env::var("JX_PCG_VERIFY_FP64")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("JX_ASCEND_PCG_VERIFY_FP64").ok());
+        match raw.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+            Some(s) if matches!(s.as_str(), "0" | "false" | "off" | "no") => Self::Off,
+            Some(s) if matches!(s.as_str(), "1" | "true" | "on" | "yes" | "always") => {
+                Self::Always
+            }
+            _ => Self::Auto,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Always => "always",
+        }
+    }
+}
+
+fn resolve_fp64_verify_status(
+    mode: PcgVerifyFp64Mode,
+    executed_any: bool,
+    failed_any: bool,
+) -> &'static str {
+    if failed_any {
+        "failed"
+    } else if executed_any {
+        "verified"
+    } else {
+        match mode {
+            PcgVerifyFp64Mode::Off => "skipped_off",
+            PcgVerifyFp64Mode::Auto => "skipped_auto",
+            PcgVerifyFp64Mode::Always => "not_applicable",
+        }
+    }
+}
+
+fn format_batch_stop_reason(reasons: &[String], converged: &[bool]) -> String {
+    let n_fail = converged.iter().filter(|&&c| !c).count();
+    if n_fail == 0 {
+        return "converged".to_string();
+    }
+    let mut unique: Vec<&str> = Vec::new();
+    for (r, &c) in reasons.iter().zip(converged.iter()) {
+        if !c {
+            let tag = if r.is_empty() || r == "converged" {
+                "max_iter_reached"
+            } else {
+                r.as_str()
+            };
+            if !unique.contains(&tag) {
+                unique.push(tag);
+            }
+        }
+    }
+    if unique.is_empty() {
+        unique.push("max_iter_reached");
+    }
+    format!("{} ({} failed)", unique.join(", "), n_fail)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_ztz_chunk_f64_inner(
+    packed_slice: &[u8],
+    rel_map: Option<&[usize]>,
+    st: usize,
+    cur_rows: usize,
+    bytes_per_snp: usize,
+    n_samples: usize,
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    q_full_f64: &[f64],
+    k: usize,
+    y_full_f64: &mut [f64],
+) {
+    let n_bytes_active = n_samples.div_ceil(4).min(bytes_per_snp);
+    // Precompute per-row f64 LUTs once for both stages (cur_rows * 32 B).
+    let mut row_luts: Vec<[f64; 4]> = Vec::with_capacity(cur_rows);
+    let mut row_active: Vec<bool> = Vec::with_capacity(cur_rows);
+    for local_r in 0..cur_rows {
+        let r = st + local_r;
+        let inv_sd = row_inv_sd[r] as f64;
+        if inv_sd == 0.0 || !inv_sd.is_finite() {
+            row_luts.push([0.0_f64; 4]);
+            row_active.push(false);
+            continue;
+        }
+        let mean_g = row_mean[r] as f64;
+        let v0 = -mean_g * inv_sd;
+        let v1 = (1.0_f64 - mean_g) * inv_sd;
+        let v2 = (2.0_f64 - mean_g) * inv_sd;
+        if row_flip[r] {
+            row_luts.push([v2, 0.0, v1, v0]);
+        } else {
+            row_luts.push([v0, 0.0, v1, v2]);
+        }
+        row_active.push(true);
+    }
+    // Stage 1: T = Z * Q in f64 (parallel over SNP rows; small cur_rows * k buffer).
+    let mut t_chunk = vec![0.0_f64; cur_rows * k];
+    t_chunk
+        .par_chunks_mut(k)
+        .enumerate()
+        .for_each(|(local_r, t_row)| {
+            if !row_active[local_r] {
+                return;
+            }
+            let lut = row_luts[local_r];
+            let src_row = rel_map.map(|m| m[local_r]).unwrap_or(local_r);
+            let row_bytes = &packed_slice
+                [src_row * bytes_per_snp..src_row * bytes_per_snp + n_bytes_active];
+            for (bi, &byte) in row_bytes.iter().enumerate() {
+                let base = bi * 4;
+                let lanes = (n_samples - base).min(4);
+                for lane in 0..lanes {
+                    let code = ((byte >> (lane * 2)) & 0x3) as usize;
+                    let z = lut[code];
+                    if z != 0.0 {
+                        let q_row = &q_full_f64[(base + lane) * k..(base + lane + 1) * k];
+                        for c in 0..k {
+                            t_row[c] += z * q_row[c];
+                        }
+                    }
+                }
+            }
+        });
+    // Stage 2: Y += Z^T * T in f64 over disjoint sample tiles (zero full-sample partials, zero serial reduce).
+    const TILE_BYTES: usize = 1024;
+    let tile_samples = TILE_BYTES * 4;
+    y_full_f64
+        .par_chunks_mut(tile_samples * k)
+        .enumerate()
+        .for_each(|(tile_idx, y_tile)| {
+            let s_start = tile_idx * tile_samples;
+            let tile_n = y_tile.len() / k;
+            let b_lo = tile_idx * TILE_BYTES;
+            let b_hi = (b_lo + tile_n.div_ceil(4)).min(n_bytes_active);
+            for local_r in 0..cur_rows {
+                if !row_active[local_r] {
+                    continue;
+                }
+                let lut = row_luts[local_r];
+                let t_row = &t_chunk[local_r * k..(local_r + 1) * k];
+                let src_row = rel_map.map(|m| m[local_r]).unwrap_or(local_r);
+                let row_off = src_row * bytes_per_snp;
+                let row_slice = &packed_slice[row_off + b_lo..row_off + b_hi];
+                for (bi_rel, &byte) in row_slice.iter().enumerate() {
+                    let s_local_base = bi_rel * 4;
+                    let lanes = (tile_n - s_local_base).min(4);
+                    for lane in 0..lanes {
+                        let code = ((byte >> (lane * 2)) & 0x3) as usize;
+                        let z = lut[code];
+                        if z != 0.0 {
+                            let y_row = &mut y_tile
+                                [(s_local_base + lane) * k..(s_local_base + lane + 1) * k];
+                            for c in 0..k {
+                                y_row[c] += z * t_row[c];
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = s_start;
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_ztz_chunk_f64(
+    packed_slice: &[u8],
+    rel_map: Option<&[usize]>,
+    st: usize,
+    cur_rows: usize,
+    bytes_per_snp: usize,
+    n_samples: usize,
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    q_full_f64: &[f64],
+    k: usize,
+    pool_ref: Option<&Arc<rayon::ThreadPool>>,
+    y_full_f64: &mut [f64],
+) {
+    if cur_rows == 0 || k == 0 || n_samples == 0 {
+        return;
+    }
+    if let Some(pool) = pool_ref {
+        pool.install(|| {
+            accumulate_ztz_chunk_f64_inner(
+                packed_slice,
+                rel_map,
+                st,
+                cur_rows,
+                bytes_per_snp,
+                n_samples,
+                row_flip,
+                row_mean,
+                row_inv_sd,
+                q_full_f64,
+                k,
+                y_full_f64,
+            );
+        });
+    } else {
+        accumulate_ztz_chunk_f64_inner(
+            packed_slice,
+            rel_map,
+            st,
+            cur_rows,
+            bytes_per_snp,
+            n_samples,
+            row_flip,
+            row_mean,
+            row_inv_sd,
+            q_full_f64,
+            k,
+            y_full_f64,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_batch_true_residual_f64(
+    matrix: &mut WindowedBedMatrix,
+    n_samples: usize,
+    bytes_per_snp: usize,
+    m: usize,
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    packed_row_indices: Option<&[usize]>,
+    dual_row_step: usize,
+    chunk_tasks: &[BatchPcgTask],
+    x_list: &[Vec<f32>],
+    denom_b_list: &[f64],
+    pool_ref: Option<&Arc<rayon::ThreadPool>>,
+) -> Result<Vec<f64>, String> {
+    let k = chunk_tasks.len();
+    let mut q_full_f64 = vec![0.0_f64; n_samples * k];
+    for (c, task) in chunk_tasks.iter().enumerate() {
+        let x = &x_list[c];
+        let n_c = task.train_idx.len();
+        if n_c == 0 {
+            continue;
+        }
+        let mean_x = x.iter().map(|&v| v as f64).sum::<f64>() / (n_c as f64);
+        for (i, &sid) in task.train_idx.iter().enumerate() {
+            if sid < n_samples {
+                q_full_f64[sid * k + c] += (x[i] as f64) - mean_x;
+            }
+        }
+    }
+    let mut y_full_f64 = vec![0.0_f64; n_samples * k];
+    let mut rel_buf = Vec::<usize>::new();
+    let mut st = 0usize;
+    while st < m {
+        let ed = fused_2bit_bounded_chunk_end(st, m, dual_row_step, bytes_per_snp, packed_row_indices);
+        let cur_rows = ed - st;
+        let (packed_slice, rel_map): (&[u8], Option<&[usize]>) =
+            if let Some(indices) = packed_row_indices {
+                rel_buf.clear();
+                let slice = matrix.prepare_source_rows(&indices[st..ed], &mut rel_buf)?;
+                (slice, Some(rel_buf.as_slice()))
+            } else {
+                (matrix.read_source_range(st, ed)?, None)
+            };
+        accumulate_ztz_chunk_f64(
+            packed_slice,
+            rel_map,
+            st,
+            cur_rows,
+            bytes_per_snp,
+            n_samples,
+            row_flip,
+            row_mean,
+            row_inv_sd,
+            &q_full_f64,
+            k,
+            pool_ref,
+            &mut y_full_f64,
+        );
+        st = ed;
+    }
+    let mut rel_res_out = vec![0.0_f64; k];
+    for (c, task) in chunk_tasks.iter().enumerate() {
+        let n_c = task.train_idx.len();
+        if n_c == 0 {
+            rel_res_out[c] = 0.0;
+            continue;
+        }
+        let mut sum_u = 0.0_f64;
+        for &sid in &task.train_idx {
+            sum_u += y_full_f64[sid * k + c];
+        }
+        let mean_u = sum_u / (n_c as f64);
+        let lam = task.lambda_use as f64;
+        let mut rr = 0.0_f64;
+        for (i, &sid) in task.train_idx.iter().enumerate() {
+            let ax = (y_full_f64[sid * k + c] - mean_u) + lam * (x_list[c][i] as f64);
+            let diff = (task.y_center_f32[i] as f64) - ax;
+            rr += diff * diff;
+        }
+        rel_res_out[c] = if rr.is_finite() && rr >= 0.0 {
+            (rr.sqrt() / denom_b_list[c]).max(0.0_f64)
+        } else {
+            f64::NAN
+        };
+    }
+    Ok(rel_res_out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_single_true_residual_f64(
+    source: &mut RrblupPcgSource<'_>,
+    n_samples: usize,
+    bytes_per_snp: usize,
+    m: usize,
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    packed_row_indices: Option<&[usize]>,
+    block_rows: usize,
+    sample_idx: &[usize],
+    x: &[f32],
+    b: &[f32],
+    lambda_use: f32,
+    pool_ref: Option<&Arc<rayon::ThreadPool>>,
+) -> Result<f64, String> {
+    let n_c = sample_idx.len();
+    if n_c == 0 {
+        return Ok(0.0);
+    }
+    let bnorm = vec_dot_f32_f64(b, b).sqrt();
+    let denom_b = bnorm.max(1e-12_f64);
+    let mean_x = x.iter().map(|&v| v as f64).sum::<f64>() / (n_c as f64);
+    let mut q_full_f64 = vec![0.0_f64; n_samples];
+    for (i, &sid) in sample_idx.iter().enumerate() {
+        if sid < n_samples {
+            q_full_f64[sid] += (x[i] as f64) - mean_x;
+        }
+    }
+    let mut y_full_f64 = vec![0.0_f64; n_samples];
+    match source {
+        RrblupPcgSource::Resident { packed_flat, .. } => {
+            accumulate_ztz_chunk_f64(
+                packed_flat,
+                packed_row_indices,
+                0,
+                m,
+                bytes_per_snp,
+                n_samples,
+                row_flip,
+                row_mean,
+                row_inv_sd,
+                &q_full_f64,
+                1,
+                pool_ref,
+                &mut y_full_f64,
+            );
+        }
+        RrblupPcgSource::Windowed { matrix, .. } => {
+            let step = block_rows.max(64);
+            let mut rel_buf = Vec::<usize>::new();
+            let mut st = 0usize;
+            while st < m {
+                let ed = (st + step).min(m);
+                let cur_rows = ed - st;
+                let (packed_slice, rel_map): (&[u8], Option<&[usize]>) =
+                    if let Some(indices) = packed_row_indices {
+                        rel_buf.clear();
+                        let slice = matrix.prepare_source_rows(&indices[st..ed], &mut rel_buf)?;
+                        (slice, Some(rel_buf.as_slice()))
+                    } else {
+                        (matrix.read_source_range(st, ed)?, None)
+                    };
+                accumulate_ztz_chunk_f64(
+                    packed_slice,
+                    rel_map,
+                    st,
+                    cur_rows,
+                    bytes_per_snp,
+                    n_samples,
+                    row_flip,
+                    row_mean,
+                    row_inv_sd,
+                    &q_full_f64,
+                    1,
+                    pool_ref,
+                    &mut y_full_f64,
+                );
+                st = ed;
+            }
+        }
+    }
+    let mut sum_u = 0.0_f64;
+    for &sid in sample_idx {
+        sum_u += y_full_f64[sid];
+    }
+    let mean_u = sum_u / (n_c as f64);
+    let lam = lambda_use as f64;
+    let mut rr = 0.0_f64;
+    for (i, &sid) in sample_idx.iter().enumerate() {
+        let ax = (y_full_f64[sid] - mean_u) + lam * (x[i] as f64);
+        let diff = (b[i] as f64) - ax;
+        rr += diff * diff;
+    }
+    Ok(if rr.is_finite() && rr >= 0.0 {
+        (rr.sqrt() / denom_b).max(0.0_f64)
+    } else {
+        f64::NAN
+    })
 }
 
 struct BatchPcgSolveOut {
@@ -11901,6 +12419,33 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
         gpu_completed_tasks: 0,
         cpu_fallback_tasks: 0,
         fallback_count: 0,
+        stop_reasons: all_results
+            .iter()
+            .map(|r| {
+                if r.converged {
+                    "converged".to_string()
+                } else {
+                    "max_iter_reached".to_string()
+                }
+            })
+            .collect(),
+        stop_reason: format_batch_stop_reason(
+            &all_results
+                .iter()
+                .map(|r| {
+                    if r.converged {
+                        "converged".to_string()
+                    } else {
+                        "max_iter_reached".to_string()
+                    }
+                })
+                .collect::<Vec<_>>(),
+            &all_results.iter().map(|r| r.converged).collect::<Vec<_>>(),
+        ),
+        verified_fp32_rel_res: Vec::new(),
+        verified_fp64_rel_res: None,
+        fp64_verify_mode: PcgVerifyFp64Mode::from_env().as_str().to_string(),
+        fp64_verify_status: "not_applicable".to_string(),
     };
     if stage_timing {
         let api_total = t_api.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
@@ -12195,6 +12740,33 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
             gpu_completed_tasks: 0,
             cpu_fallback_tasks: 0,
             fallback_count: 0,
+            stop_reasons: results
+                .iter()
+                .map(|r| {
+                    if r.converged {
+                        "converged".to_string()
+                    } else {
+                        "max_iter_reached".to_string()
+                    }
+                })
+                .collect(),
+            stop_reason: format_batch_stop_reason(
+                &results
+                    .iter()
+                    .map(|r| {
+                        if r.converged {
+                            "converged".to_string()
+                        } else {
+                            "max_iter_reached".to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+                &results.iter().map(|r| r.converged).collect::<Vec<_>>(),
+            ),
+            verified_fp32_rel_res: Vec::new(),
+            verified_fp64_rel_res: None,
+            fp64_verify_mode: PcgVerifyFp64Mode::from_env().as_str().to_string(),
+            fp64_verify_status: "not_applicable".to_string(),
         };
         return Ok((results, meta));
     };
@@ -12600,6 +13172,33 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
             gpu_completed_tasks: 0,
             cpu_fallback_tasks: tasks.len(),
             fallback_count: 1,
+            stop_reasons: results
+                .iter()
+                .map(|r| {
+                    if r.converged {
+                        "converged".to_string()
+                    } else {
+                        "max_iter_reached".to_string()
+                    }
+                })
+                .collect(),
+            stop_reason: format_batch_stop_reason(
+                &results
+                    .iter()
+                    .map(|r| {
+                        if r.converged {
+                            "converged".to_string()
+                        } else {
+                            "max_iter_reached".to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+                &results.iter().map(|r| r.converged).collect::<Vec<_>>(),
+            ),
+            verified_fp32_rel_res: Vec::new(),
+            verified_fp64_rel_res: None,
+            fp64_verify_mode: PcgVerifyFp64Mode::from_env().as_str().to_string(),
+            fp64_verify_status: "not_applicable".to_string(),
         };
         return Ok((results, meta));
     }
@@ -12786,6 +13385,12 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
     let mut need_stream_tail = resident_rows < m;
     let mut stream_rel_buf = Vec::<usize>::new();
     let mut stream_compact_buf = Vec::<u8>::new();
+    let verify_fp64_mode = PcgVerifyFp64Mode::from_env();
+    let mut all_stop_reasons: Vec<String> = Vec::with_capacity(tasks.len());
+    let mut all_verified_fp32_rel_res: Vec<f64> = Vec::with_capacity(tasks.len());
+    let mut all_verified_fp64_rel_res: Vec<f64> = Vec::with_capacity(tasks.len());
+    let mut any_fp64_verified = false;
+    let mut any_fp64_verify_failed = false;
 
     for (chunk_idx, chunk_tasks) in tasks.chunks(planned_k).enumerate() {
         let k = chunk_tasks.len();
@@ -12884,6 +13489,9 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
         let mut rel_res_list: Vec<f64> = vec![0.0_f64; k];
         let mut iters_list: Vec<usize> = vec![0usize; k];
         let mut converged_list: Vec<bool> = vec![false; k];
+        let mut stop_reason_list: Vec<String> = vec!["max_iter_reached".to_string(); k];
+        let mut verified_fp32_chunk: Vec<f64> = vec![f64::NAN; k];
+        let mut verified_fp64_chunk: Vec<f64> = vec![f64::NAN; k];
         let mut active: Vec<usize> = Vec::with_capacity(k);
 
         for (c, task) in chunk_tasks.iter().enumerate() {
@@ -13009,7 +13617,7 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
                         },
                     ) {
                         match res {
-                            Ok((out_x_rm, out_iters, out_conv, out_rel_res)) => {
+                            Ok((out_x_rm, out_iters, out_conv, out_rel_res, out_stop)) => {
                                 for (c, task) in chunk_tasks.iter().enumerate() {
                                     let x = &mut x_list[c];
                                     for (i, &sid) in task.train_idx.iter().enumerate() {
@@ -13018,6 +13626,8 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
                                     iters_list[c] = out_iters[c];
                                     converged_list[c] = out_conv[c];
                                     rel_res_list[c] = out_rel_res[c];
+                                    verified_fp32_chunk[c] = out_rel_res[c];
+                                    stop_reason_list[c] = out_stop[c].as_str().to_string();
                                 }
                                 active.clear();
                                 gpu_loop_done = true;
@@ -13026,6 +13636,12 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
                                 if cb_failed {
                                     return Err(err);
                                 }
+                                crate::bed2bit_gpu::emit_native_notice(
+                                    "warning",
+                                    &format!(
+                                        "GPU resident PCG batch failed ({err}); falling back to host FP32 PCG loop"
+                                    ),
+                                );
                             }
                         }
                     }
@@ -13477,6 +14093,15 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
                 }
                 precond_active_count += cpu_meta.precond_active_tasks;
                 precond_eff_rank_max = precond_eff_rank_max.max(cpu_meta.effective_rank);
+                for r in &cpu_chunk_outs {
+                    all_stop_reasons.push(if r.converged {
+                        "converged".to_string()
+                    } else {
+                        "max_iter_reached".to_string()
+                    });
+                    all_verified_fp32_rel_res.push(f64::NAN);
+                    all_verified_fp64_rel_res.push(f64::NAN);
+                }
                 all_results.extend(cpu_chunk_outs);
             } else {
                 if !fallback_backends.iter().any(|b| b == "cpu_single_fallback") {
@@ -13507,10 +14132,122 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
                         precond_active_count += 1;
                         precond_eff_rank_max = precond_eff_rank_max.max(eff_rank);
                     }
+                    all_stop_reasons.push(if out.converged {
+                        "converged".to_string()
+                    } else {
+                        "max_iter_reached".to_string()
+                    });
+                    all_verified_fp32_rel_res.push(f64::NAN);
+                    all_verified_fp64_rel_res.push(f64::NAN);
                     all_results.push(out);
                 }
             }
             continue;
+        }
+
+        if !gpu_loop_done {
+            for c in 0..k {
+                stop_reason_list[c] = if converged_list[c] {
+                    "converged".to_string()
+                } else {
+                    "max_iter_reached".to_string()
+                };
+            }
+        }
+        let any_unconv = converged_list.iter().any(|&c| !c);
+        let any_iter = iters_list.iter().any(|&it| it > 0);
+        let should_verify_f64 = any_iter
+            && match verify_fp64_mode {
+                PcgVerifyFp64Mode::Always => true,
+                PcgVerifyFp64Mode::Off => false,
+                PcgVerifyFp64Mode::Auto => {
+                    any_unconv
+                        || (n_samples as u64).saturating_mul(m as u64) <= 2_000_000_000u64
+                }
+            };
+        if should_verify_f64 {
+            let t_verify = stage_timing.then(Instant::now);
+            match compute_batch_true_residual_f64(
+                &mut matrix,
+                n_samples,
+                bytes_per_snp,
+                m,
+                row_flip,
+                row_mean,
+                row_inv_sd,
+                packed_row_indices,
+                dual_row_step,
+                chunk_tasks,
+                &x_list,
+                &denom_b_list,
+                pool_ref,
+            ) {
+                Ok(rel_res_f64) => {
+                    any_fp64_verified = true;
+                    for c in 0..k {
+                        if iters_list[c] == 0 {
+                            continue;
+                        }
+                        let r64 = rel_res_f64[c];
+                        let prior_res = if verified_fp32_chunk[c].is_finite() {
+                            verified_fp32_chunk[c]
+                        } else {
+                            rel_res_list[c]
+                        };
+                        verified_fp64_chunk[c] = r64;
+                        let f64_conv = r64.is_finite() && r64 <= tol_use;
+                        if converged_list[c] && !f64_conv {
+                            crate::bed2bit_gpu::emit_native_notice(
+                                "warning",
+                                &format!(
+                                    "FP64 reference residual verification failed for task {c} (prior_rel_res={prior_res:.3e} <= tol, verified_fp64={r64:.3e} > tol={tol_use:.3e}); marking converged=false"
+                                ),
+                            );
+                            converged_list[c] = false;
+                            stop_reason_list[c] = "residual_stagnation".to_string();
+                        } else if !converged_list[c] && f64_conv {
+                            crate::bed2bit_gpu::emit_native_notice(
+                                "info",
+                                &format!(
+                                    "FP64 reference residual verified convergence for task {c} (prior_rel_res={prior_res:.3e} > tol, verified_fp64={r64:.3e} <= tol={tol_use:.3e}); marking converged=true"
+                                ),
+                            );
+                            converged_list[c] = true;
+                            stop_reason_list[c] = "converged".to_string();
+                        }
+                        rel_res_list[c] = r64;
+                    }
+                }
+                Err(err) => {
+                    if verify_fp64_mode == PcgVerifyFp64Mode::Always {
+                        crate::bed2bit_gpu::emit_native_notice(
+                            "warning",
+                            &format!(
+                                "FP64 reference residual verification errored under JX_PCG_VERIFY_FP64=always: {err}"
+                            ),
+                        );
+                        return Err(format!(
+                            "FP64 reference residual verification failed: {err}"
+                        ));
+                    }
+                    any_fp64_verify_failed = true;
+                    crate::bed2bit_gpu::emit_native_notice(
+                        "warning",
+                        &format!(
+                            "FP64 reference residual verification errored ({err}); marking active tasks converged=false (fp64_verify_failed)"
+                        ),
+                    );
+                    for c in 0..k {
+                        if iters_list[c] > 0 {
+                            converged_list[c] = false;
+                            stop_reason_list[c] = "fp64_verify_failed".to_string();
+                        }
+                    }
+                }
+            }
+            if let Some(ts) = t_verify {
+                pcg_solve_secs += ts.elapsed().as_secs_f64();
+            }
         }
 
         // If all tasks converged before iter 0 on a hybrid/streaming matrix, compute tail SS now.
@@ -13818,6 +14555,15 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
                 beta: if task.return_beta { beta } else { Vec::new() },
                 alpha_use: alpha_use as f64,
             });
+            all_stop_reasons.push(if converged_list[c] {
+                "converged".to_string()
+            } else if !stop_reason_list[c].is_empty() {
+                stop_reason_list[c].clone()
+            } else {
+                "max_iter_reached".to_string()
+            });
+            all_verified_fp32_rel_res.push(verified_fp32_chunk[c]);
+            all_verified_fp64_rel_res.push(verified_fp64_chunk[c]);
         }
         precond_active_count += chunk_precond_count;
         precond_eff_rank_max = precond_eff_rank_max.max(chunk_precond_rank);
@@ -13869,6 +14615,24 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
         gpu_completed_tasks,
         cpu_fallback_tasks,
         fallback_count,
+        stop_reason: format_batch_stop_reason(
+            &all_stop_reasons,
+            &all_results.iter().map(|r| r.converged).collect::<Vec<_>>(),
+        ),
+        stop_reasons: all_stop_reasons,
+        verified_fp32_rel_res: all_verified_fp32_rel_res,
+        verified_fp64_rel_res: if any_fp64_verified {
+            Some(all_verified_fp64_rel_res)
+        } else {
+            None
+        },
+        fp64_verify_mode: verify_fp64_mode.as_str().to_string(),
+        fp64_verify_status: resolve_fp64_verify_status(
+            verify_fp64_mode,
+            any_fp64_verified,
+            any_fp64_verify_failed,
+        )
+        .to_string(),
     };
     if stage_timing {
         let api_total = t_api.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
@@ -14516,6 +15280,12 @@ struct RrblupBatchExecMeta {
     gpu_completed_tasks: usize,
     cpu_fallback_tasks: usize,
     fallback_count: usize,
+    stop_reasons: Vec<String>,
+    stop_reason: String,
+    verified_fp32_rel_res: Vec<f64>,
+    verified_fp64_rel_res: Option<Vec<f64>>,
+    fp64_verify_mode: String,
+    fp64_verify_status: String,
 }
 
 impl RrblupBatchExecMeta {
@@ -14532,6 +15302,12 @@ impl RrblupBatchExecMeta {
             gpu_completed_tasks: 0,
             cpu_fallback_tasks: 0,
             fallback_count: 0,
+            stop_reasons: Vec::new(),
+            stop_reason: "converged".to_string(),
+            verified_fp32_rel_res: Vec::new(),
+            verified_fp64_rel_res: None,
+            fp64_verify_mode: PcgVerifyFp64Mode::from_env().as_str().to_string(),
+            fp64_verify_status: "not_applicable".to_string(),
         }
     }
 
@@ -14548,6 +15324,14 @@ impl RrblupBatchExecMeta {
         d.set_item("gpu_completed_tasks", self.gpu_completed_tasks)?;
         d.set_item("cpu_fallback_tasks", self.cpu_fallback_tasks)?;
         d.set_item("fallback_count", self.fallback_count)?;
+        d.set_item("stop_reasons", &self.stop_reasons)?;
+        d.set_item("stop_reason", &self.stop_reason)?;
+        d.set_item("verified_fp32_rel_res", &self.verified_fp32_rel_res)?;
+        if let Some(ref fp64_res) = self.verified_fp64_rel_res {
+            d.set_item("verified_fp64_rel_res", fp64_res)?;
+        }
+        d.set_item("fp64_verify_mode", &self.fp64_verify_mode)?;
+        d.set_item("fp64_verify_status", &self.fp64_verify_status)?;
         Ok(d.unbind())
     }
 }
@@ -19506,5 +20290,41 @@ mod tests {
         // unset + unset => Auto
         let cfg = parse_rrblup_dual_nystrom_env(None, None);
         assert_eq!(cfg, RrblupDualNystromEnvConfig::Auto);
+    }
+
+    #[test]
+    fn test_resolve_fp64_verify_status_rules() {
+        assert_eq!(
+            resolve_fp64_verify_status(PcgVerifyFp64Mode::Off, false, false),
+            "skipped_off"
+        );
+        assert_eq!(
+            resolve_fp64_verify_status(PcgVerifyFp64Mode::Auto, false, false),
+            "skipped_auto"
+        );
+        assert_eq!(
+            resolve_fp64_verify_status(PcgVerifyFp64Mode::Auto, true, false),
+            "verified"
+        );
+        assert_eq!(
+            resolve_fp64_verify_status(PcgVerifyFp64Mode::Auto, false, true),
+            "failed"
+        );
+        assert_eq!(
+            resolve_fp64_verify_status(PcgVerifyFp64Mode::Auto, true, true),
+            "failed"
+        );
+        assert_eq!(
+            resolve_fp64_verify_status(PcgVerifyFp64Mode::Always, true, false),
+            "verified"
+        );
+        assert_eq!(
+            resolve_fp64_verify_status(PcgVerifyFp64Mode::Always, false, false),
+            "not_applicable"
+        );
+        assert_ne!(
+            resolve_fp64_verify_status(PcgVerifyFp64Mode::Always, false, false),
+            "skipped_auto"
+        );
     }
 }

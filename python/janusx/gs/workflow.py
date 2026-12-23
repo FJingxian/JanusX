@@ -13251,9 +13251,14 @@ def _run_method_task(
                     "tol": float(batch_kwargs.get("tol", 1e-6)),
                     "max_iter_limit": int(batch_kwargs.get("max_iter", 200)),
                     "stop_reason": (
-                        "converged"
-                        if _jpcg_n_fail == 0
-                        else f"max_iter_reached ({_jpcg_n_fail} failed)"
+                        str(_jpcg_exec_meta["stop_reason"])
+                        if isinstance(_jpcg_exec_meta, dict)
+                        and _jpcg_exec_meta.get("stop_reason")
+                        else (
+                            "converged"
+                            if _jpcg_n_fail == 0
+                            else f"max_iter_reached ({_jpcg_n_fail} failed)"
+                        )
                     ),
                     "folds": sorted(int(fid) for (kind, fid) in task_keys if kind == "fold"),
                     "includes_final_fit": bool(("final", 0) in rrblup_batch_precomputed),

@@ -754,6 +754,36 @@ pub(crate) fn build_centered_additive_luts_and_sumsq_f32(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GpuPcgStopReason {
+    Converged,
+    MaxIterReached,
+    ResidualStagnation,
+    RestartLimitReached,
+}
+
+impl GpuPcgStopReason {
+    #[inline]
+    pub(crate) fn from_u8(code: u8) -> Self {
+        match code {
+            1 => Self::Converged,
+            2 => Self::ResidualStagnation,
+            3 => Self::RestartLimitReached,
+            _ => Self::MaxIterReached,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Converged => "converged",
+            Self::MaxIterReached => "max_iter_reached",
+            Self::ResidualStagnation => "residual_stagnation",
+            Self::RestartLimitReached => "restart_limit_reached",
+        }
+    }
+}
+
 /// Builds per-SNP standardized LUTs (`rows * 4` floats) matching `he.rs` and `rrblup.rs`:
 /// - `inv_sd == 0.0` (or non-finite) -> `[0.0; 4]`
 /// - `flip == false`: `[(0 - mean)*inv_sd, 0.0, (1 - mean)*inv_sd, (2 - mean)*inv_sd]`
@@ -3747,7 +3777,7 @@ impl Bed2BitGpuContext {
         tiny: f64,
         step_iters: usize,
         mut on_progress: F,
-    ) -> Option<Result<(Vec<f32>, Vec<usize>, Vec<bool>, Vec<f64>), String>>
+    ) -> Option<Result<(Vec<f32>, Vec<usize>, Vec<bool>, Vec<f64>, Vec<GpuPcgStopReason>), String>>
     where
         F: FnMut(usize, f64, bool) -> Result<(), String>,
     {
@@ -3908,8 +3938,12 @@ impl Bed2BitGpuContext {
                 return Some(Err(gpu_ffi::c_err_to_string(&err_buf)));
             }
             let out_iters: Vec<usize> = out_iters_u32.into_iter().map(|v| v as usize).collect();
-            let out_conv: Vec<bool> = out_conv_u8.into_iter().map(|v| v != 0).collect();
-            return Some(Ok((out_x_rm, out_iters, out_conv, out_rel_res)));
+            let out_stop: Vec<GpuPcgStopReason> = out_conv_u8
+                .iter()
+                .map(|&v| GpuPcgStopReason::from_u8(v))
+                .collect();
+            let out_conv: Vec<bool> = out_conv_u8.into_iter().map(|v| v == 1).collect();
+            return Some(Ok((out_x_rm, out_iters, out_conv, out_rel_res, out_stop)));
         }
         #[cfg(not(any(jx_cuda_bed2bit, jx_metal_bed2bit, jx_ascend_bed2bit)))]
         {

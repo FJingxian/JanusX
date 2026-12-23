@@ -921,6 +921,7 @@ bool parse_ascend_pcg_fp16_env() {
     return raw[0] == '1' || raw[0] == 't' || raw[0] == 'T' || raw[0] == 'y' || raw[0] == 'Y';
 }
 
+
 // Fused AI Vector Core Z^T(Z*V) kernels excel when V fits comfortably in L2
 // cache (small-to-medium N). For very wide sample matrices (N > 65,536, e.g.
 // 500k cohorts), unpacking a slab once into HBM and running Cube aclnnMm for
@@ -1419,7 +1420,8 @@ uint32_t choose_adaptive_panel_slab_rows(
     size_t elem_bytes,
     uint32_t panel_copies = 1u,
     size_t max_panel_bytes = 1024u * 1024u * 1024u,
-    size_t extra_reserve_bytes = 0u
+    size_t extra_reserve_bytes = 0u,
+    const char* panel_mib_env_override = nullptr
 ) {
     constexpr size_t MIN_PANEL_BYTES = 128u * 1024u * 1024u;
     constexpr uint64_t HEADROOM_BYTES = 2ull * 1024ull * 1024ull * 1024ull;
@@ -1445,7 +1447,13 @@ uint32_t choose_adaptive_panel_slab_rows(
     const uint64_t avail_with_owned = effective_free + static_cast<uint64_t>(existing_panel_cap);
     const uint64_t reserve_bytes = HEADROOM_BYTES + static_cast<uint64_t>(extra_reserve_bytes);
 
-    if (const char* raw = std::getenv("JX_ASCEND_PANEL_MIB"); raw && raw[0] != '\0') {
+    const char* raw_panel_env = (panel_mib_env_override && panel_mib_env_override[0] != '\0')
+        ? std::getenv(panel_mib_env_override)
+        : nullptr;
+    if (!raw_panel_env || raw_panel_env[0] == '\0') {
+        raw_panel_env = std::getenv("JX_ASCEND_PANEL_MIB");
+    }
+    if (const char* raw = raw_panel_env; raw && raw[0] != '\0') {
         const long mib = std::atol(raw);
         if (mib >= 64L && mib <= 8192L) {
             target_bytes = static_cast<size_t>(mib) * 1024u * 1024u;
@@ -9656,11 +9664,18 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     const uint32_t slab_cap = use_fused
         ? std::min<uint32_t>(m_rows, static_cast<uint32_t>(std::max<size_t>(1024u, MAX_FUSED_T_BYTES / std::max<size_t>(static_cast<size_t>(k) * sizeof(float), 4u))))
         : (use_hbm_unpack
-            ? std::min<uint32_t>(m_rows, choose_adaptive_panel_slab_rows(api, ctx->cap_panel, n, panel_elem_bytes, 1u, default_panel_cap_bytes, pcg_vec_reserve_bytes))
+            ? std::min<uint32_t>(m_rows, choose_adaptive_panel_slab_rows(api, ctx->cap_panel, n, panel_elem_bytes, 1u, default_panel_cap_bytes, pcg_vec_reserve_bytes, "JX_ASCEND_PCG_PANEL_MIB"))
             : std::min<uint32_t>(m_rows, choose_panel_slab_rows(n, sizeof(float))));
-    const size_t t_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * panel_elem_bytes;
+    const uint32_t slab_cap_f32 = use_hbm_unpack_fp16 ? std::max<uint32_t>(1u, slab_cap / 2u) : slab_cap;
+    const size_t t_bytes = std::max<size_t>(
+        static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * panel_elem_bytes,
+        use_hbm_unpack_fp16 ? (static_cast<size_t>(slab_cap_f32) * static_cast<size_t>(k) * sizeof(float)) : 0u
+    );
     const size_t panel_bytes = use_hbm_unpack
-        ? static_cast<size_t>(slab_cap) * static_cast<size_t>(n) * panel_elem_bytes
+        ? std::max<size_t>(
+            static_cast<size_t>(slab_cap) * static_cast<size_t>(n) * panel_elem_bytes,
+            use_hbm_unpack_fp16 ? (static_cast<size_t>(slab_cap_f32) * static_cast<size_t>(n) * sizeof(float)) : 0u
+        )
         : 0u;
 
     if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_v, ctx->cap_v, vec_bytes, err_buf, err_cap) ||
@@ -9690,7 +9705,11 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     void* d_k_out = nullptr;
     void* d_v_f16 = nullptr;
     void* d_y_slab_f16 = nullptr;
+    void* d_t_scaled = nullptr;
+    void* d_t_scale_f32 = nullptr;
+    void* d_t_scale_f16 = nullptr;
     const size_t vec_f16_bytes = std::max<size_t>(vec_elems * sizeof(uint16_t), 64u);
+    const size_t t_scaled_bytes = std::max<size_t>(t_bytes, 64u);
 
     aclTensor* ten_mask = nullptr;
     aclTensor* ten_x = nullptr;
@@ -9703,6 +9722,9 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     aclTensor* ten_y = nullptr;
     aclTensor* ten_v_f16 = nullptr;
     aclTensor* ten_y_slab_f16 = nullptr;
+    aclTensor* ten_t_scaled_full = nullptr;
+    aclTensor* ten_t_scale_f32 = nullptr;
+    aclTensor* ten_t_scale_f16 = nullptr;
     aclTensor* ten_k_lam = nullptr;
     aclTensor* ten_k_scalar = nullptr;
     aclTensor* ten_k_active = nullptr;
@@ -9710,6 +9732,9 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     aclTensor* ten_z_full = nullptr;
     aclTensor* ten_zt_full = nullptr;
     aclTensor* ten_t_full = nullptr;
+    aclTensor* ten_z_f32_full = nullptr;
+    aclTensor* ten_zt_f32_full = nullptr;
+    aclTensor* ten_t_f32_full = nullptr;
     aclScalar* sc_one = nullptr;
     aclScalar* sc_neg_one = nullptr;
     aclIntArray* reduce_dims = nullptr;
@@ -9726,6 +9751,9 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         if (ten_y) api.destroyTensor(ten_y);
         if (ten_v_f16) api.destroyTensor(ten_v_f16);
         if (ten_y_slab_f16) api.destroyTensor(ten_y_slab_f16);
+        if (ten_t_scaled_full) api.destroyTensor(ten_t_scaled_full);
+        if (ten_t_scale_f32) api.destroyTensor(ten_t_scale_f32);
+        if (ten_t_scale_f16) api.destroyTensor(ten_t_scale_f16);
         if (ten_k_lam) api.destroyTensor(ten_k_lam);
         if (ten_k_scalar) api.destroyTensor(ten_k_scalar);
         if (ten_k_active) api.destroyTensor(ten_k_active);
@@ -9733,6 +9761,9 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         if (ten_z_full) api.destroyTensor(ten_z_full);
         if (ten_zt_full) api.destroyTensor(ten_zt_full);
         if (ten_t_full) api.destroyTensor(ten_t_full);
+        if (ten_z_f32_full) api.destroyTensor(ten_z_f32_full);
+        if (ten_zt_f32_full) api.destroyTensor(ten_zt_f32_full);
+        if (ten_t_f32_full) api.destroyTensor(ten_t_f32_full);
         if (sc_one) api.destroyScalar(sc_one);
         if (sc_neg_one) api.destroyScalar(sc_neg_one);
         if (reduce_dims) api.destroyIntArray(reduce_dims);
@@ -9756,6 +9787,9 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         free_dev(d_k_out);
         free_dev(d_v_f16);
         free_dev(d_y_slab_f16);
+        free_dev(d_t_scaled);
+        free_dev(d_t_scale_f32);
+        free_dev(d_t_scale_f16);
     };
 
     auto alloc_dev = [&](void*& ptr, size_t bytes, const char* label) -> bool {
@@ -9774,7 +9808,10 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         !alloc_dev(d_k_active, k_bytes, "aclrtMalloc pcg active") ||
         !alloc_dev(d_k_out, k_bytes, "aclrtMalloc pcg k_out") ||
         (use_hbm_unpack_fp16 && (!alloc_dev(d_v_f16, vec_f16_bytes, "aclrtMalloc pcg v_f16") ||
-                                 !alloc_dev(d_y_slab_f16, vec_f16_bytes, "aclrtMalloc pcg y_slab_f16")))) {
+                                 !alloc_dev(d_y_slab_f16, vec_f16_bytes, "aclrtMalloc pcg y_slab_f16") ||
+                                 !alloc_dev(d_t_scaled, t_scaled_bytes, "aclrtMalloc pcg t_scaled") ||
+                                 !alloc_dev(d_t_scale_f32, 64u, "aclrtMalloc pcg t_scale_f32") ||
+                                 !alloc_dev(d_t_scale_f16, 64u, "aclrtMalloc pcg t_scale_f16")))) {
         cleanup();
         return -4;
     }
@@ -9813,12 +9850,19 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     if (use_hbm_unpack_fp16) {
         ten_v_f16 = make_2d_tensor(api, d_v_f16, dim0, dim1, ACL_FLOAT16, false, dim0, dim1, 0);
         ten_y_slab_f16 = make_2d_tensor(api, d_y_slab_f16, dim0, dim1, ACL_FLOAT16, false, dim0, dim1, 0);
+        ten_t_scaled_full = make_2d_tensor(api, d_t_scaled, slab_cap, k, ACL_FLOAT16, false, slab_cap, k, 0);
+        ten_t_scale_f32 = make_2d_tensor(api, d_t_scale_f32, 1, 1, ACL_FLOAT, false, 1, 1, 0);
+        ten_t_scale_f16 = make_2d_tensor(api, d_t_scale_f16, 1, 1, ACL_FLOAT16, false, 1, 1, 0);
+        ten_z_f32_full = make_2d_tensor(api, ctx->buf_panel, slab_cap_f32, n, ACL_FLOAT, false, slab_cap_f32, n, 0);
+        ten_zt_f32_full = make_2d_tensor(api, ctx->buf_panel, slab_cap_f32, n, ACL_FLOAT, true, slab_cap_f32, n, 0);
+        ten_t_f32_full = make_2d_tensor(api, ctx->buf_t, slab_cap_f32, k, ACL_FLOAT, false, slab_cap_f32, k, 0);
     }
     if (!ten_mask || !ten_x || !ten_r || !ten_p || !ten_ap || !ten_tmp1 || !ten_tmp2 ||
         !ten_v || !ten_y || !ten_k_lam || !ten_k_scalar || !ten_k_active || !ten_k_out ||
         !sc_one || !sc_neg_one || !reduce_dims ||
         (use_hbm_unpack && (!ten_z_full || !ten_zt_full || !ten_t_full)) ||
-        (use_hbm_unpack_fp16 && (!ten_v_f16 || !ten_y_slab_f16))) {
+        (use_hbm_unpack_fp16 && (!ten_v_f16 || !ten_y_slab_f16 || !ten_t_scaled_full || !ten_t_scale_f32 || !ten_t_scale_f16 ||
+                                 !ten_z_f32_full || !ten_zt_f32_full || !ten_t_f32_full))) {
         write_err(err_buf, err_cap, "Ascend aclCreateTensor/Scalar failed in pcg_resident_batch");
         cleanup();
         return -6;
@@ -9878,7 +9922,72 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     std::vector<float> h_fp16_scale(k, 1.0f);
     std::vector<float> h_fp16_inv_scale(k, 0.0f);
     std::vector<float> h_q_norm2(k, 0.0f);
-    auto run_ztz_device = [&](uint32_t cur_iter) -> bool {
+    float h_t_inv_scale = 1.0f;
+    float cached_t_inv_scale = 0.0f;
+    // 0 = unprobed, 1 = aclnnMm(fp16,fp16->fp32) supported, -1 = fallback to scaled fp16 MM2 + cast
+    int fp16_mm2_f32_state = 0;
+    bool active_fp16_mode = use_hbm_unpack_fp16;
+    auto pcg_mode_label = [&](bool force_fp32 = false, bool is_verify = false) -> const char* {
+        if (use_fused) return is_verify ? "fused_verify" : "fused";
+        if (use_dense) return is_verify ? "dense_verify" : "dense";
+        if (!use_hbm_unpack_fp16) return is_verify ? "hbm_unpack_verify" : "hbm_unpack";
+        if (is_verify) return "hbm_unpack_fp32_verify";
+        if (force_fp32 || !active_fp16_mode) return "hbm_unpack_fp32_refine";
+        return (fp16_mm2_f32_state > 0) ? "hbm_unpack_fp16_mm2f32" : "hbm_unpack_fp16_mm2f16";
+    };
+    auto try_mm_f32_probe = [&](const aclTensor* mat_a, const aclTensor* mat_b, aclTensor* mat_c, aclnnStatus& out_st, bool& ws_failed) -> bool {
+        ws_failed = false;
+        uint64_t ws_size = 0u;
+        aclOpExecutor* executor = nullptr;
+        out_st = api.mmGetWs(mat_a, mat_b, mat_c, ctx->cube_math_type, &ws_size, &executor);
+        if (out_st != ACL_SUCCESS && ctx->cube_math_type == CUBE_MATH_USE_HF32) {
+            ws_size = 0u;
+            executor = nullptr;
+            out_st = api.mmGetWs(mat_a, mat_b, mat_c, CUBE_MATH_KEEP_DTYPE, &ws_size, &executor);
+        }
+        if (out_st != ACL_SUCCESS) {
+            return false;
+        }
+        if (!ensure_stream_workspace(api, ctx->device_id, ctx->stream, ctx->stream_poisoned,
+                                     ctx->buf_workspace, ctx->cap_workspace,
+                                     static_cast<size_t>(ws_size), err_buf, err_cap, 0u)) {
+            ws_failed = true;
+            out_st = -1;
+            return false;
+        }
+        out_st = api.mmRun(ws_size > 0u ? ctx->buf_workspace : nullptr, ws_size, executor, ctx->stream);
+        return (out_st == ACL_SUCCESS);
+    };
+    auto compute_t_inv_scale = [&](double cur_q_gain) -> double {
+        // Worst-case |T_i| <= cur_q_gain * sqrt(N), so |Y_slab| <= slab_cap * cur_q_gain * sqrt(N) * max|Z_ij|.
+        // Pick an exact power-of-2 scale <= 1024 / (slab_cap * cur_q_gain * sqrt(N)) so FP16 multiply is
+        // mantissa-lossless and Y_slab stays below FP16 max (65504) for max|Z_ij| <= 64; extreme outliers
+        // beyond that are caught by the non-finite diagnostic and host FP32 fallback.
+        const double worst = static_cast<double>(slab_cap) * cur_q_gain * std::sqrt(static_cast<double>(n));
+        if (!std::isfinite(worst) || worst <= 1024.0) {
+            return 1.0;
+        }
+        const double raw = 1024.0 / worst;
+        const double p2 = std::ldexp(1.0, static_cast<int>(std::floor(std::log2(raw))));
+        return std::max<double>(1.0 / 8192.0, std::min<double>(1.0, p2));
+    };
+    auto ensure_t_scale_f16 = [&](double scale_val) -> bool {
+        if (scale_val >= 1.0) {
+            return true;
+        }
+        const float s_f32 = static_cast<float>(scale_val);
+        if (s_f32 == cached_t_inv_scale) {
+            return true;
+        }
+        h_t_inv_scale = s_f32;
+        if (!check_acl(api.rtMemcpyAsync(d_t_scale_f32, sizeof(float), &h_t_inv_scale, sizeof(float), ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg fp16 t_scale", err_buf, err_cap) ||
+            !run_cast(ten_t_scale_f32, ACL_FLOAT16, ten_t_scale_f16)) {
+            return false;
+        }
+        cached_t_inv_scale = s_f32;
+        return true;
+    };
+    auto run_ztz_device = [&](uint32_t cur_iter, bool force_fp32 = false, bool is_verify = false) -> bool {
         const auto wall_t0 = pcg_ztz_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const bool profile_stages = pcg_ztz_timing && cur_iter == 1u
             && api.rtCreateEvent && api.rtDestroyEvent && api.rtRecordEvent
@@ -9908,7 +10017,10 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         double stage_mm1_ms = 0.0;
         double stage_mm2_ms = 0.0;
         uint32_t timed_slabs = 0u;
-        const uint32_t n_slabs = (m_rows + slab_cap - 1u) / slab_cap;
+        const bool iter_fp16 = use_hbm_unpack_fp16 && !force_fp32;
+        const uint32_t cur_slab_cap = (use_hbm_unpack_fp16 && force_fp32) ? slab_cap_f32 : slab_cap;
+        const aclDataType cur_panel_dtype = iter_fp16 ? ACL_FLOAT16 : ACL_FLOAT;
+        const uint32_t n_slabs = (m_rows + cur_slab_cap - 1u) / cur_slab_cap;
 
         if (use_fused) {
             const uint8_t* d_packed = static_cast<const uint8_t*>(mat->d_packed);
@@ -9960,32 +10072,38 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                     (void)api.rtSynchronizeStream(ctx->stream);
                 }
                 const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
+                const char* mode_str = pcg_mode_label(force_fp32, is_verify);
                 if (stage_complete) {
                     emit_ascend_notice(
                         0,
-                        "[ascend_pcg] iter=%u mode=fused M=%u N=%u k=%u slab_cap=%u slabs=%u ztz_wall=%.2fms (fwd=%.2fms adj=%.2fms)",
-                        cur_iter, m_rows, n, k, slab_cap, n_slabs, wall_ms, stage_mm1_ms, stage_mm2_ms
+                        "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u slab_cap=%u slabs=%u ztz_wall=%.2fms (fwd=%.2fms adj=%.2fms)",
+                        cur_iter, mode_str, m_rows, n, k, slab_cap, n_slabs, wall_ms, stage_mm1_ms, stage_mm2_ms
                     );
                 } else if (has_stage_events) {
                     emit_ascend_notice(
                         0,
-                        "[ascend_pcg] iter=%u mode=fused M=%u N=%u k=%u slab_cap=%u slabs=%u ztz_wall=%.2fms (fwd=%.2fms adj=%.2fms incomplete=%u/%u)",
-                        cur_iter, m_rows, n, k, slab_cap, n_slabs, wall_ms, stage_mm1_ms, stage_mm2_ms, timed_slabs, n_slabs
+                        "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u slab_cap=%u slabs=%u ztz_wall=%.2fms (fwd=%.2fms adj=%.2fms incomplete=%u/%u)",
+                        cur_iter, mode_str, m_rows, n, k, slab_cap, n_slabs, wall_ms, stage_mm1_ms, stage_mm2_ms, timed_slabs, n_slabs
                     );
                 } else {
                     emit_ascend_notice(
                         0,
-                        "[ascend_pcg] iter=%u mode=fused M=%u N=%u k=%u slab_cap=%u slabs=%u ztz_wall=%.2fms",
-                        cur_iter, m_rows, n, k, slab_cap, n_slabs, wall_ms
+                        "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u slab_cap=%u slabs=%u ztz_wall=%.2fms",
+                        cur_iter, mode_str, m_rows, n, k, slab_cap, n_slabs, wall_ms
                     );
                 }
             }
             return true;
         }
         bool y_in_tmp2 = false;
-        if (use_hbm_unpack_fp16) {
+        const double q_gain = (fp16_mm2_f32_state < 0) ? 1.0 : 4.0;
+        double cur_t_inv_scale = (iter_fp16 && fp16_mm2_f32_state < 0)
+            ? compute_t_inv_scale(q_gain)
+            : 1.0;
+        if (iter_fp16) {
             // Per-column L2 normalization of Q before casting to FP16 prevents both
-            // underflow near PCG convergence and overflow in T = Z*Q (|T| <= 4*sqrt(N)).
+            // underflow near PCG convergence and overflow in T = Z*Q (|T| <= q_gain*sqrt(N)).
+            const double inv_q_gain = 1.0 / q_gain;
             if (!run_mul(ten_v, ten_v, ten_tmp1) || !run_reduce_sum_to_host(ten_tmp1, h_q_norm2)) {
                 destroy_stage_events();
                 return false;
@@ -9993,8 +10111,8 @@ int jx_ascend_bed2bit_pcg_resident_batch(
             for (uint32_t c = 0u; c < k; ++c) {
                 const double norm_q = std::sqrt(std::max<double>(0.0, static_cast<double>(h_q_norm2[c])));
                 if (std::isfinite(norm_q) && norm_q > 1e-30) {
-                    h_fp16_scale[c] = static_cast<float>(norm_q * 0.25);
-                    h_fp16_inv_scale[c] = static_cast<float>(4.0 / norm_q);
+                    h_fp16_scale[c] = static_cast<float>((norm_q * inv_q_gain) / cur_t_inv_scale);
+                    h_fp16_inv_scale[c] = static_cast<float>(q_gain / norm_q);
                 } else {
                     h_fp16_scale[c] = 0.0f;
                     h_fp16_inv_scale[c] = 0.0f;
@@ -10002,13 +10120,14 @@ int jx_ascend_bed2bit_pcg_resident_batch(
             }
             if (!check_acl(api.rtMemcpyAsync(d_k_scalar, raw_k_bytes, h_fp16_inv_scale.data(), raw_k_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg fp16 inv_scale", err_buf, err_cap) ||
                 !run_mul(ten_v, ten_k_scalar, ten_tmp1) ||
-                !run_cast(ten_tmp1, ACL_FLOAT16, ten_v_f16)) {
+                !run_cast(ten_tmp1, ACL_FLOAT16, ten_v_f16) ||
+                !ensure_t_scale_f16(cur_t_inv_scale)) {
                 destroy_stage_events();
                 return false;
             }
         }
-        for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_cap) {
-            const uint32_t cur_m = std::min(slab_cap, m_rows - slab_start);
+        for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += cur_slab_cap) {
+            const uint32_t cur_m = std::min(cur_slab_cap, m_rows - slab_start);
             bool ev_ok = has_stage_events && (api.rtRecordEvent(ev0, ctx->stream) == ACL_SUCCESS);
             aclTensor* ten_z = nullptr;
             aclTensor* ten_zt = nullptr;
@@ -10020,7 +10139,7 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                 ten_zt = make_2d_tensor(api, const_cast<void*>(mat->buf_dense_f32), cur_m, n, ACL_FLOAT, true, m_rows, n, off);
                 ten_t = make_2d_tensor(api, ctx->buf_t, cur_m, k, ACL_FLOAT, false, cur_m, k, 0);
             } else {
-                const int urc = use_hbm_unpack_fp16
+                const int urc = iter_fp16
                     ? api.unpackBed2BitF16(
                         ctx->stream,
                         static_cast<const uint8_t*>(mat->d_packed),
@@ -10042,15 +10161,21 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                     write_err(err_buf, err_cap, "Ascend C unpack kernel failed in pcg (rc=" + std::to_string(urc) + ")");
                     return false;
                 }
-                if (cur_m == slab_cap) {
-                    ten_z = ten_z_full;
-                    ten_zt = ten_zt_full;
-                    ten_t = ten_t_full;
+                if (cur_m == cur_slab_cap) {
+                    if (use_hbm_unpack_fp16 && force_fp32) {
+                        ten_z = ten_z_f32_full;
+                        ten_zt = ten_zt_f32_full;
+                        ten_t = ten_t_f32_full;
+                    } else {
+                        ten_z = ten_z_full;
+                        ten_zt = ten_zt_full;
+                        ten_t = ten_t_full;
+                    }
                     own_tensors = false;
                 } else {
-                    ten_z = make_2d_tensor(api, ctx->buf_panel, cur_m, n, panel_dtype, false, cur_m, n, 0);
-                    ten_zt = make_2d_tensor(api, ctx->buf_panel, cur_m, n, panel_dtype, true, cur_m, n, 0);
-                    ten_t = make_2d_tensor(api, ctx->buf_t, cur_m, k, panel_dtype, false, cur_m, k, 0);
+                    ten_z = make_2d_tensor(api, ctx->buf_panel, cur_m, n, cur_panel_dtype, false, cur_m, n, 0);
+                    ten_zt = make_2d_tensor(api, ctx->buf_panel, cur_m, n, cur_panel_dtype, true, cur_m, n, 0);
+                    ten_t = make_2d_tensor(api, ctx->buf_t, cur_m, k, cur_panel_dtype, false, cur_m, k, 0);
                 }
             }
             if (ev_ok) ev_ok = (api.rtRecordEvent(ev1, ctx->stream) == ACL_SUCCESS);
@@ -10066,23 +10191,90 @@ int jx_ascend_bed2bit_pcg_resident_batch(
             }
             const bool ok1 = run_mm_op(
                 api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
-                ten_z, use_hbm_unpack_fp16 ? ten_v_f16 : ten_v, ten_t, false, ctx->cube_math_type, err_buf, err_cap, 0u
+                ten_z, iter_fp16 ? ten_v_f16 : ten_v, ten_t, false, ctx->cube_math_type, err_buf, err_cap, 0u
             );
             if (ok1 && ev_ok) ev_ok = (api.rtRecordEvent(ev2, ctx->stream) == ACL_SUCCESS);
             bool ok2 = false;
-            if (use_hbm_unpack_fp16) {
-                ok2 = ok1 && run_mm_op(
-                    api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
-                    ten_zt, ten_t, ten_y_slab_f16, false, ctx->cube_math_type, err_buf, err_cap, 0u
-                );
-                if (ok2) {
-                    if (slab_start == 0u) {
-                        ok2 = run_cast(ten_y_slab_f16, ACL_FLOAT, ten_y);
+            if (iter_fp16) {
+                bool mm2_done = false;
+                if (ok1 && fp16_mm2_f32_state == 0) {
+                    aclnnStatus probe_st = ACL_SUCCESS;
+                    bool ws_failed = false;
+                    if (try_mm_f32_probe(ten_zt, ten_t, ten_y, probe_st, ws_failed)) {
+                        fp16_mm2_f32_state = 1;
                         y_in_tmp2 = false;
+                        ok2 = true;
+                        mm2_done = true;
+                    } else if (ws_failed || ctx->stream_poisoned) {
+                        ok2 = false;
+                        mm2_done = true;
                     } else {
-                        ok2 = run_cast(ten_y_slab_f16, ACL_FLOAT, ten_tmp1)
-                            && run_add(y_in_tmp2 ? ten_tmp2 : ten_y, ten_tmp1, sc_one, y_in_tmp2 ? ten_y : ten_tmp2);
-                        y_in_tmp2 = !y_in_tmp2;
+                        fp16_mm2_f32_state = -1;
+                        emit_ascend_notice(
+                            0,
+                            "[ascend_pcg] aclnnMm(fp16,fp16->fp32) unavailable (status=%d); using scaled fp16 MM2 with per-slab fp32 accumulation",
+                            static_cast<int>(probe_st)
+                        );
+                        cur_t_inv_scale = compute_t_inv_scale(q_gain);
+                        if (cur_t_inv_scale < 1.0) {
+                            for (uint32_t c = 0u; c < k; ++c) {
+                                h_fp16_scale[c] = static_cast<float>(static_cast<double>(h_fp16_scale[c]) / cur_t_inv_scale);
+                            }
+                        }
+                        if (!ensure_t_scale_f16(cur_t_inv_scale)) {
+                            ok2 = false;
+                            mm2_done = true;
+                        }
+                    }
+                }
+                if (!mm2_done && ok1) {
+                    if (fp16_mm2_f32_state > 0) {
+                        if (slab_start == 0u) {
+                            ok2 = run_mm_op(
+                                api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
+                                ten_zt, ten_t, ten_y, false, ctx->cube_math_type, err_buf, err_cap, 0u
+                            );
+                            y_in_tmp2 = false;
+                        } else {
+                            ok2 = run_mm_op(
+                                api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
+                                ten_zt, ten_t, ten_tmp1, false, ctx->cube_math_type, err_buf, err_cap, 0u
+                            ) && run_add(y_in_tmp2 ? ten_tmp2 : ten_y, ten_tmp1, sc_one, y_in_tmp2 ? ten_y : ten_tmp2);
+                            y_in_tmp2 = !y_in_tmp2;
+                        }
+                    } else {
+                        const aclTensor* mm2_t = ten_t;
+                        aclTensor* temp_t_scaled = nullptr;
+                        bool scale_ok = true;
+                        if (cur_t_inv_scale < 1.0) {
+                            aclTensor* dst_t_scaled = (cur_m == slab_cap)
+                                ? ten_t_scaled_full
+                                : (temp_t_scaled = make_2d_tensor(api, d_t_scaled, cur_m, k, ACL_FLOAT16, false, cur_m, k, 0));
+                            if (!dst_t_scaled) {
+                                write_err(err_buf, err_cap, "Ascend aclCreateTensor failed for scaled slab T in pcg");
+                                scale_ok = false;
+                            } else {
+                                scale_ok = run_mul(ten_t, ten_t_scale_f16, dst_t_scaled);
+                                mm2_t = dst_t_scaled;
+                            }
+                        }
+                        ok2 = scale_ok && run_mm_op(
+                            api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace,
+                            ten_zt, mm2_t, ten_y_slab_f16, false, ctx->cube_math_type, err_buf, err_cap, 0u
+                        );
+                        if (temp_t_scaled) {
+                            api.destroyTensor(temp_t_scaled);
+                        }
+                        if (ok2) {
+                            if (slab_start == 0u) {
+                                ok2 = run_cast(ten_y_slab_f16, ACL_FLOAT, ten_y);
+                                y_in_tmp2 = false;
+                            } else {
+                                ok2 = run_cast(ten_y_slab_f16, ACL_FLOAT, ten_tmp1)
+                                    && run_add(y_in_tmp2 ? ten_tmp2 : ten_y, ten_tmp1, sc_one, y_in_tmp2 ? ten_y : ten_tmp2);
+                                y_in_tmp2 = !y_in_tmp2;
+                            }
+                        }
                     }
                 }
             } else {
@@ -10114,7 +10306,7 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                 return false;
             }
         }
-        if (use_hbm_unpack_fp16) {
+        if (iter_fp16) {
             if (!check_acl(api.rtMemcpyAsync(d_k_scalar, raw_k_bytes, h_fp16_scale.data(), raw_k_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg fp16 scale", err_buf, err_cap)) {
                 destroy_stage_events();
                 return false;
@@ -10140,24 +10332,24 @@ int jx_ascend_bed2bit_pcg_resident_batch(
             }
             const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
             const double panel_mib = static_cast<double>(panel_bytes) / (1024.0 * 1024.0);
-            const char* mode_str = use_dense ? "dense" : (use_hbm_unpack_fp16 ? "hbm_unpack_fp16" : "hbm_unpack");
+            const char* mode_str = pcg_mode_label(force_fp32, is_verify);
             if (stage_complete) {
                 emit_ascend_notice(
                     0,
                     "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u slab_cap=%u panel=%.1fMiB slabs=%u ztz_wall=%.2fms (unpack=%.2fms mm1=%.2fms mm2=%.2fms)",
-                    cur_iter, mode_str, m_rows, n, k, slab_cap, panel_mib, n_slabs, wall_ms, stage_unpack_ms, stage_mm1_ms, stage_mm2_ms
+                    cur_iter, mode_str, m_rows, n, k, cur_slab_cap, panel_mib, n_slabs, wall_ms, stage_unpack_ms, stage_mm1_ms, stage_mm2_ms
                 );
             } else if (has_stage_events) {
                 emit_ascend_notice(
                     0,
                     "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u slab_cap=%u panel=%.1fMiB slabs=%u ztz_wall=%.2fms (unpack=%.2fms mm1=%.2fms mm2=%.2fms incomplete=%u/%u)",
-                    cur_iter, mode_str, m_rows, n, k, slab_cap, panel_mib, n_slabs, wall_ms, stage_unpack_ms, stage_mm1_ms, stage_mm2_ms, timed_slabs, n_slabs
+                    cur_iter, mode_str, m_rows, n, k, cur_slab_cap, panel_mib, n_slabs, wall_ms, stage_unpack_ms, stage_mm1_ms, stage_mm2_ms, timed_slabs, n_slabs
                 );
             } else {
                 emit_ascend_notice(
                     0,
                     "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u slab_cap=%u panel=%.1fMiB slabs=%u ztz_wall=%.2fms",
-                    cur_iter, mode_str, m_rows, n, k, slab_cap, panel_mib, n_slabs, wall_ms
+                    cur_iter, mode_str, m_rows, n, k, cur_slab_cap, panel_mib, n_slabs, wall_ms
                 );
             }
         }
@@ -10168,6 +10360,11 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     std::vector<float> h_k_scalar(k, 0.0f);
     std::vector<float> h_k_active(k, 0.0f);
     std::vector<uint8_t> h_step_ok(k, 0u);
+    // Encoded in out_converged[c]: 0=max_iter_reached, 1=converged, 2=residual_stagnation, 3=restart_limit_reached
+    std::vector<uint8_t> h_stop_code(k, 0u);
+    std::vector<double> h_prev_verify_res(k, std::numeric_limits<double>::infinity());
+    constexpr uint32_t MAX_FP32_RESIDUAL_RESTARTS = 3u;
+    uint32_t fp32_restarts = 0u;
     const uint32_t report_every = std::max<uint32_t>(1u, step_iters);
 
     for (uint32_t it = 0u; it < max_iter; ++it) {
@@ -10190,7 +10387,7 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         }
 
         // 2. y = Z^T (Z * q) completely on NPU HBM
-        if (!run_ztz_device(cur_iter)) return fail_drain(-7);
+        if (!run_ztz_device(cur_iter, !active_fp16_mode)) return fail_drain(-7);
 
         // 3. u = y * mask, sum_u = sum(u)
         if (!run_mul(ten_y, ten_mask, ten_tmp1) ||
@@ -10198,9 +10395,25 @@ int jx_ascend_bed2bit_pcg_resident_batch(
             return fail_drain(-7);
         }
         for (uint32_t c = 0u; c < k; ++c) {
-            h_k_scalar[c] = (h_active[c] != 0u)
-                ? static_cast<float>(-static_cast<double>(h_k_out[c]) * h_inv_n[c])
-                : 0.0f;
+            if (h_active[c] != 0u) {
+                const double sum_u = static_cast<double>(h_k_out[c]);
+                if (!std::isfinite(sum_u)) {
+                    emit_ascend_notice(
+                        1,
+                        "[ascend_pcg] non-finite sum_u at iter=%u col=%u (mode=%s); aborting device PCG for host FP32 fallback",
+                        cur_iter, c, pcg_mode_label()
+                    );
+                    write_err(
+                        err_buf, err_cap,
+                        "Ascend resident PCG numerical overflow (non-finite sum_u at iter=" + std::to_string(cur_iter) +
+                        ", col=" + std::to_string(c) + ")"
+                    );
+                    return fail_drain(-8);
+                }
+                h_k_scalar[c] = static_cast<float>(-sum_u * h_inv_n[c]);
+            } else {
+                h_k_scalar[c] = 0.0f;
+            }
         }
 
         // 4. ap = (u - mean_u) * mask + lam * p, denom = <p, ap>
@@ -10223,9 +10436,23 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                 continue;
             }
             const double denom = static_cast<double>(h_k_out[c]);
-            if (!std::isfinite(denom) || denom <= tiny) {
+            if (!std::isfinite(denom)) {
+                emit_ascend_notice(
+                    1,
+                    "[ascend_pcg] non-finite denom at iter=%u col=%u (mode=%s); aborting device PCG for host FP32 fallback",
+                    cur_iter, c, pcg_mode_label()
+                );
+                write_err(
+                    err_buf, err_cap,
+                    "Ascend resident PCG numerical overflow (non-finite denom at iter=" + std::to_string(cur_iter) +
+                    ", col=" + std::to_string(c) + ")"
+                );
+                return fail_drain(-8);
+            }
+            if (denom <= tiny) {
                 h_active[c] = 0u;
                 h_step_ok[c] = 0u;
+                h_stop_code[c] = 2u;
                 h_k_scalar[c] = 0.0f;
             } else {
                 h_k_scalar[c] = static_cast<float>(h_rz_old[c] / denom);
@@ -10261,17 +10488,32 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                     continue;
                 }
                 const double rz_new = static_cast<double>(h_k_out[c]);
-                const double rel_res = (std::isfinite(rz_new) && rz_new >= 0.0)
+                if (!std::isfinite(rz_new)) {
+                    emit_ascend_notice(
+                        1,
+                        "[ascend_pcg] non-finite rz_new at iter=%u col=%u (mode=%s); aborting device PCG for host FP32 fallback",
+                        cur_iter, c, pcg_mode_label()
+                    );
+                    write_err(
+                        err_buf, err_cap,
+                        "Ascend resident PCG numerical overflow (non-finite rz_new at iter=" + std::to_string(cur_iter) +
+                        ", col=" + std::to_string(c) + ")"
+                    );
+                    return fail_drain(-8);
+                }
+                const double rel_res = (rz_new >= 0.0)
                     ? std::max(std::sqrt(rz_new) / h_denom_b[c], 0.0)
                     : std::nan("");
                 h_rel_res[c] = rel_res;
                 h_iters[c] = cur_iter;
                 if (std::isfinite(rel_res) && rel_res <= tol) {
                     h_converged[c] = 1u;
+                    h_stop_code[c] = 1u;
                     h_active[c] = 0u;
                     h_k_scalar[c] = 0.0f;
-                } else if (!std::isfinite(rz_new) || rz_new <= tiny) {
+                } else if (rz_new <= tiny) {
                     h_active[c] = 0u;
+                    h_stop_code[c] = 2u;
                     h_k_scalar[c] = 0.0f;
                 } else {
                     const double old_safe = (h_rz_old[c] > tiny) ? h_rz_old[c] : tiny;
@@ -10287,6 +10529,179 @@ int jx_ascend_bed2bit_pcg_resident_batch(
             if (h_active[c] != 0u) {
                 still_active = 1u;
                 if (h_rel_res[c] > cur_max_res) cur_max_res = h_rel_res[c];
+            }
+        }
+        bool restarted_from_verify = false;
+        if (still_active == 0u || cur_iter == max_iter) {
+            // Verify true FP32 residual r_true = b - A_fp32(x) for all Ascend PCG paths
+            // (FP16, FP32 refinement, and pure FP32) before accepting convergence, because
+            // recursive PCG residuals can drift below tol on ill-conditioned systems.
+            bool any_to_verify = false;
+            for (uint32_t c = 0u; c < k; ++c) {
+                if (h_iters[c] > 0u) {
+                    any_to_verify = true;
+                    break;
+                }
+            }
+            if (any_to_verify) {
+                if (!run_reduce_sum_to_host(ten_x, h_k_out)) return fail_drain(-7);
+                for (uint32_t c = 0u; c < k; ++c) {
+                    const bool vcol = (h_iters[c] > 0u);
+                    h_k_active[c] = vcol ? 1.0f : 0.0f;
+                    h_k_scalar[c] = vcol
+                        ? static_cast<float>(-static_cast<double>(h_k_out[c]) * h_inv_n[c])
+                        : 0.0f;
+                }
+                if (!check_acl(api.rtMemcpyAsync(d_k_scalar, raw_k_bytes, h_k_scalar.data(), raw_k_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg verify mean_x", err_buf, err_cap) ||
+                    !check_acl(api.rtMemcpyAsync(d_k_active, raw_k_bytes, h_k_active.data(), raw_k_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg verify active", err_buf, err_cap) ||
+                    !run_add(ten_x, ten_k_scalar, sc_one, ten_tmp1) ||
+                    !run_mul(ten_tmp1, ten_mask, ten_tmp2) ||
+                    !run_mul(ten_tmp2, ten_k_active, ten_v) ||
+                    !run_ztz_device(cur_iter, /*force_fp32=*/true, /*is_verify=*/true) ||
+                    !run_mul(ten_y, ten_mask, ten_tmp1) ||
+                    !run_reduce_sum_to_host(ten_tmp1, h_k_out)) {
+                    return fail_drain(-7);
+                }
+                for (uint32_t c = 0u; c < k; ++c) {
+                    if (h_iters[c] > 0u) {
+                        const double sum_u = static_cast<double>(h_k_out[c]);
+                        if (!std::isfinite(sum_u)) {
+                            emit_ascend_notice(
+                                1,
+                                "[ascend_pcg] non-finite FP32 verify sum_u at iter=%u col=%u; aborting for host FP32 fallback",
+                                cur_iter, c
+                            );
+                            write_err(
+                                err_buf, err_cap,
+                                "Ascend resident PCG FP32 true-residual check non-finite sum_u at iter=" + std::to_string(cur_iter) +
+                                ", col=" + std::to_string(c)
+                            );
+                            return fail_drain(-8);
+                        }
+                        h_k_scalar[c] = static_cast<float>(-sum_u * h_inv_n[c]);
+                    } else {
+                        h_k_scalar[c] = 0.0f;
+                    }
+                }
+                if (!check_acl(api.rtMemcpyAsync(d_k_scalar, raw_k_bytes, h_k_scalar.data(), raw_k_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg verify mean_u", err_buf, err_cap) ||
+                    !run_add(ten_tmp1, ten_k_scalar, sc_one, ten_tmp2) ||
+                    !run_mul(ten_tmp2, ten_mask, ten_tmp1) ||
+                    !run_mul(ten_x, ten_k_lam, ten_tmp2) ||
+                    !run_add(ten_tmp1, ten_tmp2, sc_one, ten_ap) ||
+                    !check_acl(api.rtMemcpyAsync(d_tmp2, raw_vec_bytes, h_b.data(), raw_vec_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg verify b", err_buf, err_cap) ||
+                    !run_add(ten_tmp2, ten_ap, sc_neg_one, ten_tmp1) ||
+                    !run_mul(ten_tmp1, ten_mask, ten_tmp2)) {
+                    return fail_drain(-7);
+                }
+                std::swap(d_r, d_tmp2);
+                std::swap(ten_r, ten_tmp2);
+                if (!run_mul(ten_r, ten_r, ten_tmp1) ||
+                    !run_reduce_sum_to_host(ten_tmp1, h_k_out)) {
+                    return fail_drain(-7);
+                }
+                bool any_unconverged = false;
+                bool any_stagnated = false;
+                double max_unconv_res = 0.0;
+                still_active = 0u;
+                cur_max_res = 0.0;
+                for (uint32_t c = 0u; c < k; ++c) {
+                    if (h_iters[c] == 0u) {
+                        continue;
+                    }
+                    const double rz_true = static_cast<double>(h_k_out[c]);
+                    if (!std::isfinite(rz_true) || rz_true < 0.0) {
+                        emit_ascend_notice(
+                            1,
+                            "[ascend_pcg] non-finite FP32 true residual at iter=%u col=%u; aborting for host FP32 fallback",
+                            cur_iter, c
+                        );
+                        write_err(
+                            err_buf, err_cap,
+                            "Ascend resident PCG FP32 true-residual check non-finite rz_true at iter=" + std::to_string(cur_iter) +
+                            ", col=" + std::to_string(c)
+                        );
+                        return fail_drain(-8);
+                    }
+                    const double rel_res_true = std::max(std::sqrt(rz_true) / h_denom_b[c], 0.0);
+                    h_rel_res[c] = rel_res_true;
+                    if (rel_res_true <= tol) {
+                        h_converged[c] = 1u;
+                        h_stop_code[c] = 1u;
+                        h_active[c] = 0u;
+                        h_prev_verify_res[c] = rel_res_true;
+                    } else {
+                        any_unconverged = true;
+                        if (rel_res_true > max_unconv_res) max_unconv_res = rel_res_true;
+                        h_converged[c] = 0u;
+                        const bool stagnated = !active_fp16_mode
+                            && std::isfinite(h_prev_verify_res[c])
+                            && (rel_res_true >= h_prev_verify_res[c] * 0.98);
+                        if (stagnated || rz_true <= tiny) {
+                            if (stagnated) any_stagnated = true;
+                            h_stop_code[c] = 2u;
+                            h_active[c] = 0u;
+                        } else {
+                            h_prev_verify_res[c] = rel_res_true;
+                            h_active[c] = 1u;
+                            h_rz_old[c] = rz_true;
+                            still_active = 1u;
+                        }
+                    }
+                    if (h_active[c] != 0u && rel_res_true > cur_max_res) {
+                        cur_max_res = rel_res_true;
+                    }
+                }
+                if (still_active != 0u && cur_iter < max_iter) {
+                    if (active_fp16_mode) {
+                        active_fp16_mode = false;
+                        restarted_from_verify = true;
+                        if (!check_acl(api.rtMemcpyAsync(d_p, raw_vec_bytes, d_r, raw_vec_bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, ctx->stream), "D2D pcg refine p=r", err_buf, err_cap)) {
+                            return fail_drain(-7);
+                        }
+                        emit_ascend_notice(
+                            1,
+                            "[ascend_pcg] FP16 true-residual check exceeded tol at iter=%u (max_true_rel_res=%.3e > tol=%.3e); switching to exact FP32 device PCG refinement",
+                            cur_iter, cur_max_res, tol
+                        );
+                    } else if (fp32_restarts < MAX_FP32_RESIDUAL_RESTARTS) {
+                        ++fp32_restarts;
+                        restarted_from_verify = true;
+                        if (!check_acl(api.rtMemcpyAsync(d_p, raw_vec_bytes, d_r, raw_vec_bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, ctx->stream), "D2D pcg restart p=r", err_buf, err_cap)) {
+                            return fail_drain(-7);
+                        }
+                        emit_ascend_notice(
+                            1,
+                            "[ascend_pcg] FP32 true-residual check exceeded tol at iter=%u (max_true_rel_res=%.3e > tol=%.3e); restarting with exact residual (%u/%u)",
+                            cur_iter, cur_max_res, tol, fp32_restarts, MAX_FP32_RESIDUAL_RESTARTS
+                        );
+                    } else {
+                        for (uint32_t c = 0u; c < k; ++c) {
+                            if (h_converged[c] == 0u && h_active[c] != 0u) {
+                                h_stop_code[c] = 3u;
+                            }
+                            h_active[c] = 0u;
+                        }
+                        still_active = 0u;
+                        emit_ascend_notice(
+                            1,
+                            "[ascend_pcg] FP32 true-residual check still above tol after %u restarts at iter=%u (max_true_rel_res=%.3e > tol=%.3e); stopping with converged=false",
+                            fp32_restarts, cur_iter, max_unconv_res, tol
+                        );
+                    }
+                } else if (any_unconverged) {
+                    for (uint32_t c = 0u; c < k; ++c) {
+                        if (h_converged[c] == 0u && h_stop_code[c] != 2u && h_stop_code[c] != 3u) {
+                            h_stop_code[c] = 0u;
+                        }
+                        h_active[c] = 0u;
+                    }
+                    still_active = 0u;
+                    emit_ascend_notice(
+                        1,
+                        "[ascend_pcg] true-residual check did not reach tol at iter=%u/%u (max_true_rel_res=%.3e > tol=%.3e, stagnated=%u, restarts=%u/%u); stopping with converged=false",
+                        cur_iter, max_iter, max_unconv_res, tol, any_stagnated ? 1u : 0u, fp32_restarts, MAX_FP32_RESIDUAL_RESTARTS
+                    );
+                }
             }
         }
         if (still_active == 0u) {
@@ -10305,7 +10720,7 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         if (still_active == 0u) {
             break;
         }
-        if (cur_iter < max_iter) {
+        if (cur_iter < max_iter && !restarted_from_verify) {
             // 8. Update p = r + beta * p
             if (!check_acl(api.rtMemcpyAsync(d_k_scalar, raw_k_bytes, h_k_scalar.data(), raw_k_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream), "H2D pcg beta", err_buf, err_cap) ||
                 !run_mul(ten_p, ten_k_scalar, ten_tmp1) ||
@@ -10335,7 +10750,7 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     }
     for (uint32_t c = 0u; c < k; ++c) {
         out_iters[c] = h_iters[c];
-        out_converged[c] = h_converged[c];
+        out_converged[c] = (h_converged[c] != 0u) ? 1u : h_stop_code[c];
         out_rel_res[c] = h_rel_res[c];
     }
     cleanup();

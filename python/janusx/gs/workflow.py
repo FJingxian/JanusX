@@ -19861,32 +19861,15 @@ def _load_plink_packed_for_lmm(
 
 
 def _estimate_pgen_resident_bytes(pgen_prefix: str) -> int | None:
-    pgen_prefix = normalize_plink_prefix(str(pgen_prefix))
-    pgen_path = f"{pgen_prefix}.pgen"
-    if not os.path.isfile(pgen_path):
-        return None
-    est_packed_bytes: int | None = None
-    try:
-        with open(pgen_path, "rb") as fh:
-            hdr = fh.read(11)
-        if len(hdr) >= 3 and hdr[0:2] == b"\x6c\x1b":
-            if hdr[2] == 0x01:
-                est_packed_bytes = max(0, int(os.path.getsize(pgen_path)) - 3)
-            elif hdr[2] in (0x02, 0x10):
-                est_packed_bytes = int(os.path.getsize(pgen_path))
-    except OSError:
-        return None
-    if est_packed_bytes is None:
-        return None
-    est_meta_bytes = 0
-    for cand in (f"{pgen_prefix}.pvar.zst", f"{pgen_prefix}.pvar"):
-        if os.path.isfile(cand):
-            try:
-                est_meta_bytes = int(os.path.getsize(cand))
-            except OSError:
-                est_meta_bytes = 0
-            break
-    return int(est_packed_bytes) + int(est_meta_bytes)
+    from janusx.script._common.preload import estimate_resident_genotype_bytes
+
+    norm_prefix = normalize_plink_prefix(str(pgen_prefix))
+    _src_path, est_bytes = estimate_resident_genotype_bytes(
+        norm_prefix,
+        kind="pfile",
+        prefix=norm_prefix,
+    )
+    return est_bytes
 
 
 def _standardize_dense_geno_inplace(geno: np.ndarray) -> np.ndarray:
@@ -19923,14 +19906,13 @@ def _maybe_preload_gs_pgen_resident(
     packed_meta_only: bool = True,
     use_spinner: bool = False,
 ) -> int | None:
-    explicit_pg = bool(preload_genotypes)
+    if not bool(preload_genotypes):
+        return None
     if not bool(packed_meta_only):
-        if explicit_pg and debug_mode:
+        if debug_mode:
             logger.info(
                 "[GS-DEBUG] Skipping -pg/--preload-genotypes: current path loads packed genotype directly into memory."
             )
-        return None
-    if (not explicit_pg) and (not _cfg_truthy(os.environ.get("JX_GS_PGEN_PRELOAD", "1"), default=True)):
         return None
     if _jxrs is None or not hasattr(_jxrs, "gwas_memload_register"):
         return None
@@ -19938,91 +19920,33 @@ def _maybe_preload_gs_pgen_resident(
     if resolved is None:
         return None
     kind, plink_prefix = str(resolved[0]), str(resolved[1])
-    if explicit_pg:
-        if kind not in {"bfile", "pfile"}:
-            return None
-    elif kind != "pfile":
+    if kind not in {"bfile", "pfile"}:
         return None
+
+    from janusx.script._common.preload import (
+        estimate_resident_genotype_bytes,
+        evaluate_resident_preload_budget,
+    )
 
     if kind == "pfile":
         src_path = f"{plink_prefix}.pgen"
         est_bytes = _estimate_pgen_resident_bytes(plink_prefix)
     else:
-        src_path = f"{plink_prefix}.bed"
-        if not os.path.isfile(src_path):
-            return None
-        try:
-            est_packed = max(0, int(os.path.getsize(src_path)) - 3)
-        except OSError:
-            return None
-        est_meta = 0
-        bim_path = f"{plink_prefix}.bim"
-        if os.path.isfile(bim_path):
-            try:
-                est_meta = int(os.path.getsize(bim_path))
-            except OSError:
-                est_meta = 0
-        est_bytes = int(est_packed) + int(est_meta)
-    if est_bytes is None or est_bytes <= 0:
-        return None
-
-    from janusx.script._common.memory import detect_available_host_memory_bytes
-
-    avail_ram_bytes, eff_limit_bytes, _rss_bytes = detect_available_host_memory_bytes()
-    total_bytes: int | None = None
-    try:
-        from janusx.script._common import sysinfo as psutil
-
-        total_bytes = int(psutil.virtual_memory().total)
-    except Exception:
-        total_bytes = None
-    limit_bytes = _detect_gs_memory_limit_bytes()
-    # Strictly distinguish None (undetectable) from 0 (explicitly exhausted).
-    if avail_ram_bytes is not None:
-        budget_base_bytes: int | None = max(0, int(avail_ram_bytes))
-    elif total_bytes is not None and int(total_bytes) > 0:
-        budget_base_bytes = int(total_bytes)
-    else:
-        budget_base_bytes = None
-    if limit_bytes is not None and int(limit_bytes) > 0:
-        budget_base_bytes = (
-            int(limit_bytes)
-            if budget_base_bytes is None
-            else min(int(budget_base_bytes), int(limit_bytes))
+        src_path, est_bytes = estimate_resident_genotype_bytes(
+            plink_prefix,
+            kind="bfile",
+            prefix=plink_prefix,
         )
-    if budget_base_bytes is None:
-        if explicit_pg:
-            logger.warning(
-                "Skipping -pg/--preload-genotypes: host memory budget could not be determined; falling back to streaming from disk."
-            )
-        elif debug_mode:
-            logger.info(
-                "[GS-DEBUG] Skipping PGEN resident preload: host memory budget could not be determined; streaming directly."
-            )
+    if src_path is None:
         return None
-    preload_ratio_pct = 95
-    max_preload_bytes = max(0, (int(budget_base_bytes) * preload_ratio_pct) // 100)
-    if max_preload_bytes <= 0 or est_bytes > max_preload_bytes:
-        if explicit_pg:
-            budget_label = (
-                "available/limited host memory"
-                if (eff_limit_bytes is not None or avail_ram_bytes is not None or limit_bytes is not None)
-                else "physical memory"
-            )
-            logger.warning(
-                "Skipping -pg/--preload-genotypes: estimated RAM (%.2f GiB) exceeds 95%% of %s (%.2f / %.2f GiB); falling back to streaming from disk.",
-                float(est_bytes) / float(1024**3),
-                budget_label,
-                float(max_preload_bytes) / float(1024**3),
-                float(budget_base_bytes) / float(1024**3),
-            )
-        elif debug_mode:
-            logger.info(
-                "[GS-DEBUG] Skipping PGEN resident preload: est=%s exceeds %d%% budget (%s); streaming directly.",
-                _format_debug_bytes(est_bytes),
-                preload_ratio_pct,
-                _format_debug_bytes(max_preload_bytes),
-            )
+
+    decision = evaluate_resident_preload_budget(
+        est_bytes,
+        detect_limit_fn=_detect_gs_memory_limit_bytes,
+    )
+    if not decision.allowed:
+        if decision.skip_reason:
+            logger.warning("%s", decision.skip_reason)
         return None
 
     src_label = os.path.basename(src_path)
@@ -20030,79 +19954,47 @@ def _maybe_preload_gs_pgen_resident(
     _use_prep_stage = bool(_pre_rep is not None and not getattr(_pre_rep, "_task_phase_active", False))
     preload_stage_label = f"Preloading genotype from {src_label}"
     preload_open = f"{preload_stage_label}..."
-    if explicit_pg:
-        t_pre = time.monotonic()
-        with (
-            _pre_rep.prep_stage(preload_stage_label, kind="indeterminate")
-            if _use_prep_stage
-            else contextlib.nullcontext()
-        ), CliStatus(
-            preload_open,
-            enabled=bool(use_spinner and (not _use_prep_stage)),
-            use_process=True,
-        ) as preload_task:
-            try:
-                reg = _jxrs.gwas_memload_register(src_path, int(max(1, int(threads))))
-            except Exception as exc:
-                preload_task.clear()
-                logger.warning(
-                    "[GS] Resident genotype preload failed (%s); falling back to streaming from disk.",
-                    exc,
-                )
-                return None
-            preload_elapsed = preload_task.clear()
-        if preload_elapsed is None:
-            preload_elapsed = max(0.0, time.monotonic() - t_pre)
-        preload_done = (
-            f"Preloaded genotype: {src_label} "
-            f"(n={int(reg[0]):,}, SNPs={format_compact_snp_count(int(reg[1]))}, {_format_debug_bytes(int(reg[2]))})"
-        )
-        if preload_elapsed is not None:
-            preload_done = f"{preload_done} [{format_elapsed(preload_elapsed)}]"
-        if _use_prep_stage:
-            _pre_rep.prep(preload_done)
-        else:
-            logger.info(preload_done)
-    else:
-        with (
-            _pre_rep.prep_stage(preload_stage_label, kind="indeterminate")
-            if _use_prep_stage
-            else contextlib.nullcontext()
-        ), CliStatus(
-            preload_open,
-            enabled=bool(use_spinner and (not _use_prep_stage)),
-            use_process=True,
-        ) as preload_task:
-            try:
-                reg = _jxrs.gwas_memload_register(src_path, int(max(1, int(threads))))
-            except Exception as exc:
-                preload_task.clear()
-                if debug_mode:
-                    logger.warning(
-                        "[GS] Resident genotype preload failed (%s); falling back to streaming from disk.",
-                        exc,
-                    )
-                return None
+    t_pre = time.monotonic()
+    with (
+        _pre_rep.prep_stage(preload_stage_label, kind="indeterminate")
+        if _use_prep_stage
+        else contextlib.nullcontext()
+    ), CliStatus(
+        preload_open,
+        enabled=bool(use_spinner and (not _use_prep_stage)),
+        use_process=True,
+    ) as preload_task:
+        try:
+            reg = _jxrs.gwas_memload_register(src_path, int(max(1, int(threads))))
+        except Exception as exc:
             preload_task.clear()
-        if debug_mode:
-            logger.info(
-                "[GS-DEBUG] Preloaded %s into resident cache: n=%d nSNP=%d bytes=%s",
-                src_label,
-                int(reg[0]),
-                int(reg[1]),
-                _format_debug_bytes(int(reg[2])),
+            logger.warning(
+                "[GS] Resident genotype preload failed (%s); falling back to streaming from disk.",
+                exc,
             )
+            return None
+        preload_elapsed = preload_task.clear()
+    if preload_elapsed is None:
+        preload_elapsed = max(0.0, time.monotonic() - t_pre)
+    preload_done = (
+        f"Preloaded genotype: {src_label} "
+        f"(n={int(reg[0]):,}, SNPs={format_compact_snp_count(int(reg[1]))}, {_format_debug_bytes(int(reg[2]))})"
+    )
+    if preload_elapsed is not None:
+        preload_done = f"{preload_done} [{format_elapsed(preload_elapsed)}]"
+    if _use_prep_stage:
+        _pre_rep.prep(preload_done)
+    else:
+        logger.info(preload_done)
     token = int(reg[3]) if len(reg) >= 4 else None
     return token
 
 
 def _release_gs_pgen_resident(token: int | None) -> None:
-    if token is None or _jxrs is None or not hasattr(_jxrs, "gwas_memload_clear"):
-        return
-    try:
-        _jxrs.gwas_memload_clear(int(token))
-    except Exception:
-        pass
+    from janusx.script._common.preload import release_resident_genotypes
+
+    clear_fn = getattr(_jxrs, "gwas_memload_clear", None) if _jxrs is not None else None
+    release_resident_genotypes(token, clear_fn=clear_fn)
 
 
 def _load_plink_stats_for_lmm(

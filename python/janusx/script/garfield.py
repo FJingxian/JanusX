@@ -1800,49 +1800,9 @@ def _estimate_garfield_preload_bytes(
     genotype_input: str,
 ) -> tuple[Optional[str], Optional[int]]:
     """Return ``(memload_src_path, estimated_resident_bytes)`` for PLINK BED/PGEN."""
-    resolved = detect_existing_plink_kind(str(genotype_input))
-    if resolved is None:
-        return None, None
-    ml_kind, ml_prefix = str(resolved[0]), str(resolved[1])
-    if ml_kind not in {"bfile", "pfile"}:
-        return None, None
-    memload_src = f"{ml_prefix}.pgen" if ml_kind == "pfile" else f"{ml_prefix}.bed"
-    if not os.path.isfile(memload_src):
-        return memload_src, None
+    from janusx.script._common.preload import estimate_resident_genotype_bytes
 
-    est_packed_bytes: Optional[int] = None
-    try:
-        if ml_kind == "pfile":
-            with open(memload_src, "rb") as fh:
-                hdr = fh.read(3)
-            if len(hdr) >= 3 and hdr[0:2] == b"\x6c\x1b":
-                if hdr[2] == 0x01:
-                    est_packed_bytes = max(0, int(os.path.getsize(memload_src)) - 3)
-                elif hdr[2] in (0x02, 0x10):
-                    est_packed_bytes = int(os.path.getsize(memload_src))
-        else:
-            est_packed_bytes = max(0, int(os.path.getsize(memload_src)) - 3)
-    except OSError:
-        est_packed_bytes = None
-
-    if est_packed_bytes is None:
-        return memload_src, None
-
-    est_meta_bytes = 0
-    if ml_kind == "pfile":
-        for cand in (f"{ml_prefix}.pvar.zst", f"{ml_prefix}.pvar"):
-            if os.path.isfile(cand):
-                try:
-                    est_meta_bytes = int(os.path.getsize(cand))
-                except OSError:
-                    est_meta_bytes = 0
-                break
-    elif os.path.isfile(f"{ml_prefix}.bim"):
-        try:
-            est_meta_bytes = int(os.path.getsize(f"{ml_prefix}.bim"))
-        except OSError:
-            est_meta_bytes = 0
-    return memload_src, int(est_packed_bytes) + int(est_meta_bytes)
+    return estimate_resident_genotype_bytes(str(genotype_input))
 
 
 def _try_preload_garfield_genotypes(
@@ -1860,51 +1820,21 @@ def _try_preload_garfield_genotypes(
     if memload_src is None:
         return None
 
-    avail_ram_bytes, eff_limit_bytes, _rss_bytes = detect_available_host_memory_bytes()
-    try:
-        total_ram_bytes: Optional[int] = int(psutil.virtual_memory().total)
-    except Exception:
-        total_ram_bytes = None
-    if avail_ram_bytes is not None:
-        budget_base_bytes: Optional[int] = max(0, int(avail_ram_bytes))
-    elif total_ram_bytes is not None and int(total_ram_bytes) > 0:
-        budget_base_bytes = int(total_ram_bytes)
-    else:
-        budget_base_bytes = None
-    max_preload_bytes = (
-        max(0, (int(budget_base_bytes) * 95) // 100)
-        if budget_base_bytes is not None
-        else 0
+    from janusx.script._common.preload import evaluate_resident_preload_budget
+
+    decision = evaluate_resident_preload_budget(
+        est_total_bytes,
+        detect_available_fn=detect_available_host_memory_bytes,
+        get_total_ram_fn=lambda: int(psutil.virtual_memory().total),
     )
-    if budget_base_bytes is None or (
-        est_total_bytes is not None
-        and (max_preload_bytes <= 0 or est_total_bytes > max_preload_bytes)
-    ):
-        if budget_base_bytes is None:
-            msg = (
-                "Skipping -pg/--preload-genotypes: host memory budget could not be determined; "
-                "falling back to streaming from disk."
-            )
-            if reporter is not None:
-                reporter.warn(msg)
-            else:
-                logger.warning(msg)
+    if not decision.allowed:
+        msg = decision.skip_reason or (
+            "Skipping -pg/--preload-genotypes: falling back to streaming from disk."
+        )
+        if reporter is not None:
+            reporter.warn(msg)
         else:
-            budget_label = (
-                "available/limited host memory"
-                if (eff_limit_bytes is not None or avail_ram_bytes is not None)
-                else "physical memory"
-            )
-            msg = (
-                f"Skipping -pg/--preload-genotypes: estimated RAM ({float(est_total_bytes) / float(1024**3):.2f} GiB) "
-                f"exceeds 95% of {budget_label} "
-                f"({float(max_preload_bytes) / float(1024**3):.2f} / {float(budget_base_bytes) / float(1024**3):.2f} GiB); "
-                "falling back to streaming from disk."
-            )
-            if reporter is not None:
-                reporter.warn(msg)
-            else:
-                logger.warning(msg)
+            logger.warning(msg)
         return None
 
     src_label = os.path.basename(memload_src)
@@ -1942,12 +1872,9 @@ def _try_preload_garfield_genotypes(
 
 
 def _release_garfield_preload_token(token: Optional[int]) -> None:
-    if token is None or gwas_memload_clear is None:
-        return
-    try:
-        gwas_memload_clear(int(token))
-    except Exception:
-        pass
+    from janusx.script._common.preload import release_resident_genotypes
+
+    release_resident_genotypes(token, clear_fn=gwas_memload_clear)
 
 
 def main() -> None:

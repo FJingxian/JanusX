@@ -1048,87 +1048,233 @@ pub fn gwas_memload_clear(token: Option<u64>) -> PyResult<()> {
     Ok(())
 }
 
-pub(crate) struct PackedBedSourceReader {
-    source: PackedBedSource,
-    /// Keeps the parent `ResidentPackedBed` Arc alive while an in-memory
-    /// `PgenReader` borrows its compressed bytes, preserving single-slot
-    /// strong-count guards in `load_resident_packed_bed`.
-    _resident: Option<Arc<ResidentPackedBed>>,
+enum GenotypeBackend {
+    Bed {
+        file: File,
+    },
+    Pgen {
+        reader: crate::pgen::PgenReader,
+        path: std::path::PathBuf,
+    },
+    ResidentPacked {
+        resident: Arc<ResidentPackedBed>,
+    },
+    ResidentPgen {
+        reader: crate::pgen::PgenReader,
+        /// Keeps the parent `ResidentPackedBed` Arc alive while the in-memory
+        /// `PgenReader` borrows its compressed bytes, preserving single-slot
+        /// strong-count guards in `load_resident_packed_bed`.
+        resident: Arc<ResidentPackedBed>,
+    },
+}
+
+impl GenotypeBackend {
+    fn read_source_rows_sparse(
+        &mut self,
+        n_snps: usize,
+        bytes_per_snp: usize,
+        source_rows: &[usize],
+        out: &mut [u8],
+    ) -> Result<(), String> {
+        let expected_len = source_rows
+            .len()
+            .checked_mul(bytes_per_snp)
+            .ok_or_else(|| "sparse BED source output size overflow".to_string())?;
+        if out.len() < expected_len {
+            return Err(format!(
+                "sparse BED source destination is too small: got {}, need {expected_len}",
+                out.len()
+            ));
+        }
+        if let Some(&source_row) = source_rows.iter().find(|&&row| row >= n_snps) {
+            return Err(format!(
+                "BED source row {source_row} exceeds marker count {n_snps}"
+            ));
+        }
+        match self {
+            GenotypeBackend::Bed { file } => {
+                for (output_row, &source_row) in source_rows.iter().enumerate() {
+                    let offset = (BED_HEADER_LEN as u64)
+                        .checked_add(
+                            (source_row as u64)
+                                .checked_mul(bytes_per_snp as u64)
+                                .ok_or_else(|| "BED sparse row offset overflow".to_string())?,
+                        )
+                        .ok_or_else(|| "BED sparse row offset overflow".to_string())?;
+                    let output_start = output_row * bytes_per_snp;
+                    read_file_exact_at(
+                        file,
+                        &mut out[output_start..output_start + bytes_per_snp],
+                        offset,
+                    )
+                    .map_err(|e| format!("read BED source row {source_row}: {e}"))?;
+                }
+            }
+            GenotypeBackend::Pgen { reader, .. }
+            | GenotypeBackend::ResidentPgen { reader, .. } => {
+                reader.read_source_rows_sparse(source_rows, &mut out[..expected_len])?;
+            }
+            GenotypeBackend::ResidentPacked { resident } => {
+                let packed = resident
+                    .packed_bed_bytes()
+                    .expect("GenotypeBackend::ResidentPacked requires PackedBed");
+                for (output_row, &source_row) in source_rows.iter().enumerate() {
+                    let src_start = source_row.saturating_mul(bytes_per_snp);
+                    let dst_start = output_row.saturating_mul(bytes_per_snp);
+                    out[dst_start..dst_start + bytes_per_snp]
+                        .copy_from_slice(&packed[src_start..src_start + bytes_per_snp]);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Single unified genotype reader backing both [`PackedBedSourceReader`] and
+/// [`WindowedBedMatrix`] across disk BED (`pread`), disk PGEN, `-pg` resident
+/// 2-bit packed BED, and `-pg` resident compressed PGEN.
+pub(crate) struct GenotypeSource {
+    backend: GenotypeBackend,
+    source_fingerprint: Option<String>,
     n_samples_full: usize,
     bytes_per_snp: usize,
     n_snps: usize,
-    qc_scratch: Vec<u8>,
+    scratch: Vec<u8>,
+    pread_buffer: Vec<u8>,
 }
 
-enum PackedBedSource {
-    Bed(File),
-    Pgen(crate::pgen::PgenReader),
-    Memory(Arc<ResidentPackedBed>),
-}
-
-impl PackedBedSourceReader {
-    pub(crate) fn open(prefix: &str, n_samples_full: usize) -> Result<Self, String> {
+#[allow(dead_code)]
+impl GenotypeSource {
+    pub(crate) fn open(
+        prefix: &str,
+        expected_samples: Option<usize>,
+        require_non_empty: bool,
+    ) -> Result<Self, String> {
         if let Some(resident) = lookup_resident_packed_bed(prefix) {
-            if resident.n_samples_full == n_samples_full {
+            if expected_samples.map_or(true, |n| resident.n_samples_full == n) {
+                let n_samples_full = resident.n_samples_full;
                 let bytes_per_snp = resident.bytes_per_snp;
                 let n_snps = resident.n_snps;
-                let (source, resident_guard) = if resident.packed_bed_bytes().is_some() {
-                    (PackedBedSource::Memory(resident), None)
+                if require_non_empty && n_snps == 0 {
+                    return Err("no SNP sites found in resident genotype input".to_string());
+                }
+                let source_fingerprint = Some(format!(
+                    "resident:{}|gen={}|len={}",
+                    resident.key,
+                    resident.generation,
+                    resident.resident_bytes_len()
+                ));
+                let backend = if resident.packed_bed_bytes().is_some() {
+                    GenotypeBackend::ResidentPacked { resident }
                 } else {
                     let reader = resident
                         .open_pgen_reader()?
                         .ok_or_else(|| "resident compressed PGEN reader unavailable".to_string())?;
-                    (PackedBedSource::Pgen(reader), Some(resident))
+                    GenotypeBackend::ResidentPgen { reader, resident }
                 };
                 return Ok(Self {
-                    source,
-                    _resident: resident_guard,
+                    backend,
+                    source_fingerprint,
                     n_samples_full,
                     bytes_per_snp,
                     n_snps,
-                    qc_scratch: Vec::new(),
+                    scratch: Vec::new(),
+                    pread_buffer: Vec::new(),
                 });
             }
         }
-        let pgen_source = crate::pgen::path_uses_pgen(prefix);
-        let bed_prefix = normalize_plink_prefix(prefix);
-        if pgen_source {
+        if crate::pgen::path_uses_pgen(prefix) {
             let pgen_prefix = crate::pgen::normalize_pgen_prefix(prefix);
             let psam_samples = crate::pgen::count_psam_samples(&pgen_prefix)?;
-            if psam_samples != n_samples_full {
-                return Err(format!(
-                    "PGEN/PSAM sample count mismatch: reader was given {n_samples_full}, PSAM has {psam_samples}"
-                ));
+            if let Some(exp) = expected_samples {
+                if psam_samples != exp {
+                    return Err(format!(
+                        "PGEN/PSAM sample count mismatch: reader was given {exp}, PSAM has {psam_samples}"
+                    ));
+                }
+            }
+            if psam_samples == 0 {
+                return Err("no samples found in PGEN".to_string());
             }
             // The PGEN header already contains the authoritative variant
             // count.  Counting PVAR rows here turns opening a large PGEN
             // into a full scan of the companion text file before any
             // progress callback can be emitted.
-            let n_snps = crate::pgen::count_pgen_variants(&pgen_prefix, n_samples_full)?;
+            let n_snps = crate::pgen::count_pgen_variants(&pgen_prefix, psam_samples)?;
             let pgen_path = Path::new(&format!("{pgen_prefix}.pgen")).to_path_buf();
-            let reader = crate::pgen::PgenReader::open(&pgen_path, n_samples_full, n_snps)?;
+            let reader = crate::pgen::PgenReader::open(&pgen_path, psam_samples, n_snps)?;
+            let source_fingerprint = pgen_file_fingerprint(&pgen_path);
             return Ok(Self {
-                source: PackedBedSource::Pgen(reader),
-                _resident: None,
-                n_samples_full,
-                bytes_per_snp: n_samples_full.div_ceil(4),
+                backend: GenotypeBackend::Pgen {
+                    reader,
+                    path: pgen_path,
+                },
+                source_fingerprint,
+                n_samples_full: psam_samples,
+                bytes_per_snp: psam_samples.div_ceil(4),
                 n_snps,
-                qc_scratch: Vec::new(),
+                scratch: Vec::new(),
+                pread_buffer: Vec::new(),
             });
         }
+        let bed_prefix = normalize_plink_prefix(prefix);
+        let n_samples_full = match expected_samples {
+            Some(n) => n,
+            None => gfcore::read_fam(&bed_prefix)
+                .map_err(|e| e.to_string())?
+                .len(),
+        };
         let bed_path = format!("{bed_prefix}.bed");
         let info = read_plink_bed_header_info(Path::new(&bed_path), n_samples_full)?;
-        if info.n_snps_total == 0 {
+        if require_non_empty && info.n_snps_total == 0 {
             return Err("no SNP sites found in PLINK BED input".to_string());
         }
         let file = File::open(&bed_path).map_err(|e| format!("open {bed_path}: {e}"))?;
+        let source_fingerprint = file_fingerprint("bed", &file, Path::new(&bed_path), info.file_size as u64);
         Ok(Self {
-            source: PackedBedSource::Bed(file),
-            _resident: None,
+            backend: GenotypeBackend::Bed { file },
+            source_fingerprint,
             n_samples_full,
             bytes_per_snp: info.bytes_per_snp,
             n_snps: info.n_snps_total,
-            qc_scratch: Vec::new(),
+            scratch: Vec::new(),
+            pread_buffer: Vec::new(),
+        })
+    }
+
+    pub(crate) fn duplicate(&self) -> Result<Self, String> {
+        let backend = match &self.backend {
+            GenotypeBackend::ResidentPacked { resident } => GenotypeBackend::ResidentPacked {
+                resident: Arc::clone(resident),
+            },
+            GenotypeBackend::ResidentPgen { resident, .. } => {
+                let reader = resident
+                    .open_pgen_reader()?
+                    .ok_or_else(|| "resident compressed PGEN reader unavailable".to_string())?;
+                GenotypeBackend::ResidentPgen {
+                    reader,
+                    resident: Arc::clone(resident),
+                }
+            }
+            GenotypeBackend::Pgen { path, .. } => {
+                let reader = crate::pgen::PgenReader::open(path, self.n_samples_full, self.n_snps)?;
+                GenotypeBackend::Pgen {
+                    reader,
+                    path: path.clone(),
+                }
+            }
+            GenotypeBackend::Bed { file } => GenotypeBackend::Bed {
+                file: file.try_clone().map_err(|e| e.to_string())?,
+            },
+        };
+        Ok(Self {
+            backend,
+            source_fingerprint: self.source_fingerprint.clone(),
+            n_samples_full: self.n_samples_full,
+            bytes_per_snp: self.bytes_per_snp,
+            n_snps: self.n_snps,
+            scratch: Vec::new(),
+            pread_buffer: Vec::new(),
         })
     }
 
@@ -1148,11 +1294,62 @@ impl PackedBedSourceReader {
     }
 
     #[inline]
-    pub(crate) fn resident_packed_bed(&self) -> Option<Arc<ResidentPackedBed>> {
-        match &self.source {
-            PackedBedSource::Memory(res) => Some(Arc::clone(res)),
+    pub(crate) fn source_fingerprint(&self) -> Option<&str> {
+        self.source_fingerprint.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_source_fingerprint_for_test(&mut self) {
+        self.source_fingerprint = None;
+    }
+
+    /// Returns the resident entry for *either* `ResidentPacked` (2-bit BED) or
+    /// `ResidentPgen` (compressed PGEN). Prefer this when callers only need the
+    /// shared resident lifecycle/metadata; use [`Self::resident_packed_bed`]
+    /// when a contiguous 2-bit packed BED buffer is strictly required.
+    #[inline]
+    pub(crate) fn resident_entry(&self) -> Option<Arc<ResidentPackedBed>> {
+        match &self.backend {
+            GenotypeBackend::ResidentPacked { resident }
+            | GenotypeBackend::ResidentPgen { resident, .. } => Some(Arc::clone(resident)),
             _ => None,
         }
+    }
+
+    /// Returns the resident entry *only* when backed by `ResidentPacked` (2-bit
+    /// packed BED); returns `None` for `ResidentPgen`.
+    #[inline]
+    pub(crate) fn resident_packed_bed(&self) -> Option<Arc<ResidentPackedBed>> {
+        match &self.backend {
+            GenotypeBackend::ResidentPacked { resident } => Some(Arc::clone(resident)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_resident_packed_bed(&self) -> bool {
+        matches!(&self.backend, GenotypeBackend::ResidentPacked { .. })
+    }
+
+    #[inline]
+    pub(crate) fn packed_flat(&self) -> &[u8] {
+        match &self.backend {
+            GenotypeBackend::ResidentPacked { resident } => {
+                resident.packed_bed_bytes().unwrap_or(&[])
+            }
+            _ => &[],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn source_row_bytes(&self, source_idx: usize) -> &[u8] {
+        let packed = self.packed_flat();
+        if packed.is_empty() {
+            return &[];
+        }
+        let start = source_idx.saturating_mul(self.bytes_per_snp);
+        let end = start.saturating_add(self.bytes_per_snp);
+        packed.get(start..end).unwrap_or(&[])
     }
 
     pub(crate) fn read_source_block(
@@ -1176,14 +1373,15 @@ impl PackedBedSourceReader {
             ));
         }
         if rows > 0 {
-            match &mut self.source {
-                PackedBedSource::Bed(file) => {
+            match &mut self.backend {
+                GenotypeBackend::Bed { file } => {
                     let offset = (BED_HEADER_LEN as u64)
                         .saturating_add((source_start.saturating_mul(self.bytes_per_snp)) as u64);
                     read_file_exact_at(file, &mut out[..byte_len], offset)
                         .map_err(|e| format!("read BED source rows [{source_start}..): {e}"))?;
                 }
-                PackedBedSource::Pgen(reader) => {
+                GenotypeBackend::Pgen { reader, .. }
+                | GenotypeBackend::ResidentPgen { reader, .. } => {
                     let rows_read =
                         reader.read_source_block(source_start, rows, &mut out[..byte_len])?;
                     if rows_read != rows {
@@ -1192,10 +1390,10 @@ impl PackedBedSourceReader {
                         ));
                     }
                 }
-                PackedBedSource::Memory(resident) => {
+                GenotypeBackend::ResidentPacked { resident } => {
                     let packed = resident
                         .packed_bed_bytes()
-                        .expect("PackedBedSource::Memory requires PackedBed");
+                        .expect("GenotypeBackend::ResidentPacked requires PackedBed");
                     let src_start = source_start.saturating_mul(self.bytes_per_snp);
                     let src_end = src_start.saturating_add(byte_len);
                     out[..byte_len].copy_from_slice(&packed[src_start..src_end]);
@@ -1205,163 +1403,87 @@ impl PackedBedSourceReader {
         Ok(rows)
     }
 
-    /// Read a small, arbitrarily ordered set of source rows. PGEN uses direct
-    /// reads from the nearest LD-compression anchor so sampling does not load
-    /// a complete 65k-variant block for every candidate.
     pub(crate) fn read_source_rows_sparse(
         &mut self,
         source_rows: &[usize],
         out: &mut [u8],
     ) -> Result<(), String> {
-        let expected_len = source_rows
-            .len()
-            .checked_mul(self.bytes_per_snp)
-            .ok_or_else(|| "sparse BED source output size overflow".to_string())?;
-        if out.len() < expected_len {
-            return Err(format!(
-                "sparse BED source destination is too small: got {}, need {expected_len}",
-                out.len()
-            ));
-        }
-        if let Some(&source_row) = source_rows.iter().find(|&&row| row >= self.n_snps) {
-            return Err(format!(
-                "BED source row {source_row} exceeds marker count {}",
-                self.n_snps
-            ));
-        }
-        match &mut self.source {
-            PackedBedSource::Bed(file) => {
-                for (output_row, &source_row) in source_rows.iter().enumerate() {
-                    let offset = (BED_HEADER_LEN as u64)
-                        .checked_add(
-                            (source_row as u64)
-                                .checked_mul(self.bytes_per_snp as u64)
-                                .ok_or_else(|| "BED sparse row offset overflow".to_string())?,
-                        )
-                        .ok_or_else(|| "BED sparse row offset overflow".to_string())?;
-                    let output_start = output_row * self.bytes_per_snp;
-                    read_file_exact_at(
-                        file,
-                        &mut out[output_start..output_start + self.bytes_per_snp],
-                        offset,
-                    )
-                    .map_err(|e| format!("read BED source row {source_row}: {e}"))?;
-                }
-            }
-            PackedBedSource::Pgen(reader) => {
-                reader.read_source_rows_sparse(source_rows, out)?;
-            }
-            PackedBedSource::Memory(resident) => {
-                let packed = resident
-                    .packed_bed_bytes()
-                    .expect("PackedBedSource::Memory requires PackedBed");
-                for (output_row, &source_row) in source_rows.iter().enumerate() {
-                    let src_start = source_row.saturating_mul(self.bytes_per_snp);
-                    let dst_start = output_row.saturating_mul(self.bytes_per_snp);
-                    out[dst_start..dst_start + self.bytes_per_snp]
-                        .copy_from_slice(&packed[src_start..src_start + self.bytes_per_snp]);
-                }
-            }
-        }
-        Ok(())
+        self.backend
+            .read_source_rows_sparse(self.n_snps, self.bytes_per_snp, source_rows, out)
     }
 
-    /// Reads a row-major f32 hard-call matrix, decoding PGEN category bytes
-    /// directly to dosages instead of passing through BED-packed rows.
-    #[allow(dead_code)] // Shared Rust streaming API for future genotype consumers.
     pub(crate) fn read_source_block_f32(
         &mut self,
         source_start: usize,
         requested_rows: usize,
         out: &mut [f32],
     ) -> Result<usize, String> {
-        self.read_source_block_values_f32(source_start, requested_rows, out)
+        if source_start > self.n_snps {
+            return Err(format!(
+                "genotype source row {source_start} exceeds marker count {}",
+                self.n_snps
+            ));
+        }
+        match &mut self.backend {
+            GenotypeBackend::Pgen { reader, .. }
+            | GenotypeBackend::ResidentPgen { reader, .. } => {
+                reader.read_source_block_f32(source_start, requested_rows, out)
+            }
+            GenotypeBackend::Bed { file } => read_bed_source_block_values(
+                file,
+                self.n_samples_full,
+                self.bytes_per_snp,
+                self.n_snps,
+                &mut self.scratch,
+                source_start,
+                requested_rows,
+                out,
+            ),
+            GenotypeBackend::ResidentPacked { resident } => read_packed_slice_block_values(
+                resident
+                    .packed_bed_bytes()
+                    .expect("GenotypeBackend::ResidentPacked requires PackedBed"),
+                self.n_samples_full,
+                self.bytes_per_snp,
+                self.n_snps,
+                source_start,
+                requested_rows,
+                out,
+            ),
+        }
     }
 
-    /// f64 counterpart for streaming consumers that need double-precision
-    /// genotype rows.
-    #[allow(dead_code)] // Shared Rust streaming API for future genotype consumers.
     pub(crate) fn read_source_block_f64(
         &mut self,
         source_start: usize,
         requested_rows: usize,
         out: &mut [f64],
     ) -> Result<usize, String> {
-        self.read_source_block_values_f64(source_start, requested_rows, out)
-    }
-
-    #[allow(dead_code)]
-    fn read_source_block_values_f32(
-        &mut self,
-        source_start: usize,
-        requested_rows: usize,
-        out: &mut [f32],
-    ) -> Result<usize, String> {
         if source_start > self.n_snps {
             return Err(format!(
                 "genotype source row {source_start} exceeds marker count {}",
                 self.n_snps
             ));
         }
-        match &mut self.source {
-            PackedBedSource::Pgen(reader) => {
-                reader.read_source_block_f32(source_start, requested_rows, out)
-            }
-            PackedBedSource::Bed(file) => read_bed_source_block_values(
-                file,
-                self.n_samples_full,
-                self.bytes_per_snp,
-                self.n_snps,
-                &mut self.qc_scratch,
-                source_start,
-                requested_rows,
-                out,
-            ),
-            PackedBedSource::Memory(resident) => read_packed_slice_block_values(
-                resident
-                    .packed_bed_bytes()
-                    .expect("PackedBedSource::Memory requires PackedBed"),
-                self.n_samples_full,
-                self.bytes_per_snp,
-                self.n_snps,
-                source_start,
-                requested_rows,
-                out,
-            ),
-        }
-    }
-
-    #[allow(dead_code)]
-    fn read_source_block_values_f64(
-        &mut self,
-        source_start: usize,
-        requested_rows: usize,
-        out: &mut [f64],
-    ) -> Result<usize, String> {
-        if source_start > self.n_snps {
-            return Err(format!(
-                "genotype source row {source_start} exceeds marker count {}",
-                self.n_snps
-            ));
-        }
-        match &mut self.source {
-            PackedBedSource::Pgen(reader) => {
+        match &mut self.backend {
+            GenotypeBackend::Pgen { reader, .. }
+            | GenotypeBackend::ResidentPgen { reader, .. } => {
                 reader.read_source_block_f64(source_start, requested_rows, out)
             }
-            PackedBedSource::Bed(file) => read_bed_source_block_values(
+            GenotypeBackend::Bed { file } => read_bed_source_block_values(
                 file,
                 self.n_samples_full,
                 self.bytes_per_snp,
                 self.n_snps,
-                &mut self.qc_scratch,
+                &mut self.scratch,
                 source_start,
                 requested_rows,
                 out,
             ),
-            PackedBedSource::Memory(resident) => read_packed_slice_block_values(
+            GenotypeBackend::ResidentPacked { resident } => read_packed_slice_block_values(
                 resident
                     .packed_bed_bytes()
-                    .expect("PackedBedSource::Memory requires PackedBed"),
+                    .expect("GenotypeBackend::ResidentPacked requires PackedBed"),
                 self.n_samples_full,
                 self.bytes_per_snp,
                 self.n_snps,
@@ -1372,11 +1494,6 @@ impl PackedBedSourceReader {
         }
     }
 
-    /// Shared QC-aware read contract for BED and PGEN consumers. `stats_out`
-    /// and `keep_out` are indexed by source row; rejected packed rows are
-    /// zeroed and must be ignored by callers. The predicate is intentionally
-    /// caller-defined so GWAS, GS, and GARFIELD can share decode/QC mechanics
-    /// while retaining their own filtering rules.
     pub(crate) fn read_source_block_with_qc<F>(
         &mut self,
         source_start: usize,
@@ -1417,8 +1534,9 @@ impl PackedBedSourceReader {
             return Ok(0);
         }
 
-        match &mut self.source {
-            PackedBedSource::Pgen(reader) => reader.read_source_block_with_qc(
+        match &mut self.backend {
+            GenotypeBackend::Pgen { reader, .. }
+            | GenotypeBackend::ResidentPgen { reader, .. } => reader.read_source_block_with_qc(
                 source_start,
                 rows,
                 sample_selection,
@@ -1427,7 +1545,7 @@ impl PackedBedSourceReader {
                 &mut keep_out[..rows],
                 keep_variant,
             ),
-            PackedBedSource::Bed(file) => {
+            GenotypeBackend::Bed { file } => {
                 sample_selection.validate(self.n_samples_full)?;
                 let offset = (BED_HEADER_LEN as u64)
                     .saturating_add((source_start.saturating_mul(self.bytes_per_snp)) as u64);
@@ -1450,11 +1568,11 @@ impl PackedBedSourceReader {
                 }
                 Ok(rows)
             }
-            PackedBedSource::Memory(resident) => {
+            GenotypeBackend::ResidentPacked { resident } => {
                 sample_selection.validate(self.n_samples_full)?;
                 let packed = resident
                     .packed_bed_bytes()
-                    .expect("PackedBedSource::Memory requires PackedBed");
+                    .expect("GenotypeBackend::ResidentPacked requires PackedBed");
                 let src_offset = source_start.saturating_mul(self.bytes_per_snp);
                 out_packed[..byte_len].copy_from_slice(&packed[src_offset..src_offset + byte_len]);
                 for row_idx in 0..rows {
@@ -1477,10 +1595,6 @@ impl PackedBedSourceReader {
         }
     }
 
-    /// Shared QC-only read contract. PGEN rows are counted while decoding and
-    /// are not converted to packed BED; BED input is scanned through a reusable
-    /// packed scratch block. Consumers receive per-source-row statistics and a
-    /// keep mask without allocating a packed output matrix.
     pub(crate) fn read_source_block_qc_only<F>(
         &mut self,
         source_start: usize,
@@ -1511,8 +1625,9 @@ impl PackedBedSourceReader {
             return Ok(0);
         }
 
-        match &mut self.source {
-            PackedBedSource::Pgen(reader) => reader.read_source_block_qc_only(
+        match &mut self.backend {
+            GenotypeBackend::Pgen { reader, .. }
+            | GenotypeBackend::ResidentPgen { reader, .. } => reader.read_source_block_qc_only(
                 source_start,
                 rows,
                 sample_selection,
@@ -1520,21 +1635,21 @@ impl PackedBedSourceReader {
                 &mut keep_out[..rows],
                 keep_variant,
             ),
-            PackedBedSource::Bed(file) => {
+            GenotypeBackend::Bed { file } => {
                 sample_selection.validate(self.n_samples_full)?;
                 let byte_len = rows
                     .checked_mul(self.bytes_per_snp)
                     .ok_or_else(|| "packed genotype QC scratch size overflow".to_string())?;
-                self.qc_scratch.resize(byte_len, 0);
+                self.scratch.resize(byte_len, 0);
                 let offset = (BED_HEADER_LEN as u64)
                     .saturating_add((source_start.saturating_mul(self.bytes_per_snp)) as u64);
-                read_file_exact_at(file, &mut self.qc_scratch, offset)
+                read_file_exact_at(file, &mut self.scratch, offset)
                     .map_err(|e| format!("read BED source rows [{source_start}..): {e}"))?;
                 for row_idx in 0..rows {
                     let row_start = row_idx * self.bytes_per_snp;
                     let row_end = row_start + self.bytes_per_snp;
                     let stats = crate::pgen::count_bed_genotype_row(
-                        &self.qc_scratch[row_start..row_end],
+                        &self.scratch[row_start..row_end],
                         self.n_samples_full,
                         sample_selection,
                     );
@@ -1543,11 +1658,11 @@ impl PackedBedSourceReader {
                 }
                 Ok(rows)
             }
-            PackedBedSource::Memory(resident) => {
+            GenotypeBackend::ResidentPacked { resident } => {
                 sample_selection.validate(self.n_samples_full)?;
                 let packed = resident
                     .packed_bed_bytes()
-                    .expect("PackedBedSource::Memory requires PackedBed");
+                    .expect("GenotypeBackend::ResidentPacked requires PackedBed");
                 let bps = self.bytes_per_snp;
                 let n_samples = self.n_samples_full;
                 stats_out[..rows]
@@ -1568,6 +1683,245 @@ impl PackedBedSourceReader {
                 Ok(rows)
             }
         }
+    }
+
+    pub(crate) fn read_source_range(&mut self, start: usize, end: usize) -> Result<&[u8], String> {
+        if end <= start {
+            return Ok(&[]);
+        }
+        if end > self.n_snps {
+            return Err(format!(
+                "genotype source range out of bounds: start={start}, end={end}, n_snps={}",
+                self.n_snps
+            ));
+        }
+        match &mut self.backend {
+            GenotypeBackend::ResidentPacked { resident } => {
+                let packed = resident
+                    .packed_bed_bytes()
+                    .expect("GenotypeBackend::ResidentPacked requires PackedBed");
+                let byte_start = start.saturating_mul(self.bytes_per_snp);
+                let byte_end = end.saturating_mul(self.bytes_per_snp);
+                Ok(&packed[byte_start..byte_end])
+            }
+            GenotypeBackend::Pgen { reader, .. }
+            | GenotypeBackend::ResidentPgen { reader, .. } => {
+                let rows = end - start;
+                let len = rows.saturating_mul(self.bytes_per_snp);
+                self.pread_buffer.resize(len, 0);
+                let got = reader.read_source_block(start, rows, &mut self.pread_buffer)?;
+                if got != rows {
+                    return Err(format!(
+                        "PGEN read returned {got} rows; requested {rows} starting at {start}"
+                    ));
+                }
+                Ok(&self.pread_buffer)
+            }
+            GenotypeBackend::Bed { file } => {
+                let len = (end - start).saturating_mul(self.bytes_per_snp);
+                self.pread_buffer.resize(len, 0);
+                let offset =
+                    BED_HEADER_LEN.saturating_add(start.saturating_mul(self.bytes_per_snp)) as u64;
+                read_file_exact_at(file, &mut self.pread_buffer, offset)?;
+                Ok(&self.pread_buffer)
+            }
+        }
+    }
+
+    pub(crate) fn prepare_source_rows(
+        &mut self,
+        source_indices: &[usize],
+        rel_indices_out: &mut Vec<usize>,
+    ) -> Result<&[u8], String> {
+        if source_indices.is_empty() {
+            rel_indices_out.clear();
+            return Ok(&[]);
+        }
+        let monotonic = source_indices.windows(2).all(|w| w[0] <= w[1]);
+        let src_start = source_indices[0];
+        let src_end = source_indices[source_indices.len() - 1].saturating_add(1);
+        let source_span = src_end.saturating_sub(src_start);
+        let max_span = source_indices.len().saturating_mul(8).max(1);
+        let zero_copy_ok = monotonic && src_end > src_start && source_span <= max_span;
+        if zero_copy_ok {
+            rel_indices_out.clear();
+            rel_indices_out.extend(source_indices.iter().map(|&src_idx| src_idx - src_start));
+            self.read_source_range(src_start, src_end)
+        } else {
+            let rows_here = source_indices.len();
+            let need = rows_here.saturating_mul(self.bytes_per_snp);
+            if self.scratch.len() < need {
+                self.scratch.resize(need, 0);
+            }
+            self.backend.read_source_rows_sparse(
+                self.n_snps,
+                self.bytes_per_snp,
+                source_indices,
+                &mut self.scratch[..need],
+            )?;
+            rel_indices_out.clear();
+            rel_indices_out.extend(0..rows_here);
+            Ok(&self.scratch[..need])
+        }
+    }
+
+    pub(crate) fn read_packed_rows_contiguous<'a>(
+        &'a mut self,
+        source_indices: &[usize],
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8], String> {
+        if source_indices.is_empty() {
+            return Ok(&[]);
+        }
+        let strictly_contiguous =
+            source_indices.windows(2).all(|w| w[1] == w[0].saturating_add(1));
+        if strictly_contiguous {
+            let src_start = source_indices[0];
+            let src_end = source_indices[source_indices.len() - 1].saturating_add(1);
+            return self.read_source_range(src_start, src_end);
+        }
+        let bps = self.bytes_per_snp;
+        let need = source_indices.len().saturating_mul(bps);
+        if scratch.len() < need {
+            scratch.resize(need, 0);
+        }
+        let mut rel_indices = Vec::with_capacity(source_indices.len());
+        let src_buf = self.prepare_source_rows(source_indices, &mut rel_indices)?;
+        for (dst_idx, &rel) in rel_indices.iter().enumerate() {
+            let src_off = rel.saturating_mul(bps);
+            let dst_off = dst_idx.saturating_mul(bps);
+            scratch[dst_off..dst_off + bps].copy_from_slice(&src_buf[src_off..src_off + bps]);
+        }
+        Ok(&scratch[..need])
+    }
+}
+
+pub(crate) struct PackedBedSourceReader {
+    inner: GenotypeSource,
+}
+
+impl PackedBedSourceReader {
+    pub(crate) fn open(prefix: &str, n_samples_full: usize) -> Result<Self, String> {
+        Ok(Self {
+            inner: GenotypeSource::open(prefix, Some(n_samples_full), true)?,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn n_samples_full(&self) -> usize {
+        self.inner.n_samples_full()
+    }
+
+    #[inline]
+    pub(crate) fn bytes_per_snp(&self) -> usize {
+        self.inner.bytes_per_snp()
+    }
+
+    #[inline]
+    pub(crate) fn n_snps(&self) -> usize {
+        self.inner.n_snps()
+    }
+
+    /// Returns `Some` only for `ResidentPacked` (2-bit BED); returns `None` for
+    /// `ResidentPgen` (unlike `WindowedBedMatrix::resident_packed_bed`, which
+    /// returns any resident entry).
+    #[inline]
+    pub(crate) fn resident_packed_bed(&self) -> Option<Arc<ResidentPackedBed>> {
+        self.inner.resident_packed_bed()
+    }
+
+    pub(crate) fn read_source_block(
+        &mut self,
+        source_start: usize,
+        requested_rows: usize,
+        out: &mut [u8],
+    ) -> Result<usize, String> {
+        self.inner.read_source_block(source_start, requested_rows, out)
+    }
+
+    /// Read a small, arbitrarily ordered set of source rows. PGEN uses direct
+    /// reads from the nearest LD-compression anchor so sampling does not load
+    /// a complete 65k-variant block for every candidate.
+    pub(crate) fn read_source_rows_sparse(
+        &mut self,
+        source_rows: &[usize],
+        out: &mut [u8],
+    ) -> Result<(), String> {
+        self.inner.read_source_rows_sparse(source_rows, out)
+    }
+
+    /// Reads a row-major f32 hard-call matrix, decoding PGEN category bytes
+    /// directly to dosages instead of passing through BED-packed rows.
+    #[allow(dead_code)]
+    pub(crate) fn read_source_block_f32(
+        &mut self,
+        source_start: usize,
+        requested_rows: usize,
+        out: &mut [f32],
+    ) -> Result<usize, String> {
+        self.inner
+            .read_source_block_f32(source_start, requested_rows, out)
+    }
+
+    /// f64 counterpart for streaming consumers that need double-precision
+    /// genotype rows.
+    #[allow(dead_code)]
+    pub(crate) fn read_source_block_f64(
+        &mut self,
+        source_start: usize,
+        requested_rows: usize,
+        out: &mut [f64],
+    ) -> Result<usize, String> {
+        self.inner
+            .read_source_block_f64(source_start, requested_rows, out)
+    }
+
+    /// Shared QC-aware read contract for BED and PGEN consumers.
+    pub(crate) fn read_source_block_with_qc<F>(
+        &mut self,
+        source_start: usize,
+        requested_rows: usize,
+        sample_selection: crate::pgen::GenotypeSampleSelection<'_>,
+        out_packed: &mut [u8],
+        stats_out: &mut [crate::pgen::GenotypeRowStats],
+        keep_out: &mut [bool],
+        keep_variant: &F,
+    ) -> Result<usize, String>
+    where
+        F: Fn(usize, crate::pgen::GenotypeRowStats) -> bool + Sync,
+    {
+        self.inner.read_source_block_with_qc(
+            source_start,
+            requested_rows,
+            sample_selection,
+            out_packed,
+            stats_out,
+            keep_out,
+            keep_variant,
+        )
+    }
+
+    /// Shared QC-only read contract for BED and PGEN consumers.
+    pub(crate) fn read_source_block_qc_only<F>(
+        &mut self,
+        source_start: usize,
+        requested_rows: usize,
+        sample_selection: crate::pgen::GenotypeSampleSelection<'_>,
+        stats_out: &mut [crate::pgen::GenotypeRowStats],
+        keep_out: &mut [bool],
+        keep_variant: &F,
+    ) -> Result<usize, String>
+    where
+        F: Fn(usize, crate::pgen::GenotypeRowStats) -> bool + Sync,
+    {
+        self.inner.read_source_block_qc_only(
+            source_start,
+            requested_rows,
+            sample_selection,
+            stats_out,
+            keep_out,
+            keep_variant,
+        )
     }
 }
 
@@ -1652,150 +2006,6 @@ fn read_bed_source_block_values<T: crate::pgen::PgenDosageValue>(
         );
     }
     Ok(rows)
-}
-
-// StreamingBedMatrix — chunked file I/O, no mmap
-// ---------------------------------------------------------------------------
-
-/// Reads BED rows on-demand via `pread` (or `seek`+`read`) instead of
-/// mmap-ing the whole file.  Dramatically reduces RSS for large BEDs
-/// when only sequential access is needed (e.g. GWAS scan).
-#[allow(dead_code)]
-pub struct StreamingBedMatrix {
-    file: std::fs::File,
-    n_samples_full: usize,
-    bytes_per_snp: usize,
-    /// Reusable read buffer sized for one block's worth of packed rows.
-    buf: Vec<u8>,
-    /// Byte range currently held in `buf` (start, end) in source-index units.
-    buf_range: (usize, usize),
-}
-
-#[allow(dead_code)]
-impl StreamingBedMatrix {
-    /// Open a BED prefix for streaming reads.
-    pub fn open(prefix: &str, block_rows: usize) -> Result<Self, String> {
-        let bed_prefix = normalize_plink_prefix(prefix);
-        let n_samples_full = crate::gfcore::read_fam(&bed_prefix)
-            .map_err(|e| e.to_string())?
-            .len();
-        if n_samples_full == 0 {
-            return Err("no samples found in BED".to_string());
-        }
-        let bytes_per_snp = n_samples_full.div_ceil(4);
-        let bed_path = format!("{bed_prefix}.bed");
-        let file = std::fs::File::open(&bed_path).map_err(|e| format!("open {bed_path}: {e}"))?;
-        // 3-byte BED header is skipped via offset in read_rows.
-        let buf = vec![0u8; block_rows.saturating_mul(bytes_per_snp).max(1)];
-        Ok(Self {
-            file,
-            n_samples_full,
-            bytes_per_snp,
-            buf,
-            buf_range: (usize::MAX, 0),
-        })
-    }
-
-    /// Ensure `buf` contains the packed bytes for source rows `[start .. end)`.
-    /// Returns a slice covering the requested range.
-    pub fn read_source_range(&mut self, start: usize, end: usize) -> Result<&[u8], String> {
-        let bps = self.bytes_per_snp;
-        let need = end.saturating_sub(start).saturating_mul(bps);
-        if need > self.buf.len() {
-            self.buf.resize(need, 0);
-        }
-        if start == self.buf_range.0 && end == self.buf_range.1 {
-            return Ok(&self.buf[..need]);
-        }
-        let offset = 3u64.saturating_add((start.saturating_mul(bps)) as u64);
-        read_file_exact_at(&self.file, &mut self.buf[..need], offset)
-            .map_err(|e| format!("read BED rows [{start}..{end}): {e}"))?;
-        self.buf_range = (start, end);
-        Ok(&self.buf[..need])
-    }
-}
-
-#[allow(dead_code)]
-impl StreamingBedMatrix {
-    /// Pre-fetch the byte range for a block of kept markers and return a
-    /// contiguous packed slice + relative row-source indices ready for
-    /// `decode_mean_imputed_additive_packed_block_rows_f32`.
-    pub fn prepare_block(
-        &mut self,
-        stats: &GlobalStats,
-        row_start: usize,
-        rows_here: usize,
-        rel_indices_out: &mut Vec<usize>,
-    ) -> Result<&[u8], String> {
-        let src_start = stats.row_source_indices[row_start];
-        let src_end = stats.row_source_indices[row_start + rows_here - 1] + 1;
-        let window = self.read_source_range(src_start, src_end)?;
-        rel_indices_out.clear();
-        rel_indices_out.extend(
-            (row_start..row_start + rows_here)
-                .map(|i| stats.row_source_indices[i].saturating_sub(src_start)),
-        );
-        if rel_indices_out.len() != rows_here {
-            return Err("prepare_block: rel_indices mismatch".to_string());
-        }
-        Ok(window)
-    }
-}
-
-impl GenotypeMatrix for StreamingBedMatrix {
-    fn n_samples_full(&self) -> usize {
-        self.n_samples_full
-    }
-    fn bytes_per_snp(&self) -> usize {
-        self.bytes_per_snp
-    }
-    fn packed_flat(&self) -> &[u8] {
-        &self.buf[..(self
-            .buf_range
-            .1
-            .saturating_sub(self.buf_range.0)
-            .saturating_mul(self.bytes_per_snp))]
-    }
-    fn source_row_bytes(&self, _source_idx: usize) -> &[u8] {
-        &[]
-    }
-
-    fn decode_additive_block(
-        &mut self,
-        stats: &GlobalStats,
-        row_start: usize,
-        out: &mut [f32],
-        sample_idx: &[usize],
-        sample_identity: bool,
-        pool: Option<&Arc<rayon::ThreadPool>>,
-    ) -> Result<(), String> {
-        let cols = if sample_identity {
-            stats.n_samples_full
-        } else {
-            sample_idx.len()
-        };
-        let rows_here = out.len().saturating_div(cols.max(1));
-        if rows_here == 0 {
-            return Ok(());
-        }
-        let mut rel_indices = Vec::with_capacity(rows_here);
-        let packed_slice = self.prepare_block(stats, row_start, rows_here, &mut rel_indices)?;
-        let code4_lut = &packed_byte_lut().code4;
-        decode_mean_imputed_additive_packed_block_rows_f32(
-            packed_slice,
-            stats.bytes_per_snp,
-            stats.n_samples_full,
-            stats.row_flip_slice(row_start, rows_here),
-            stats.row_maf_slice(row_start, rows_here),
-            sample_idx,
-            sample_identity,
-            Some(&rel_indices),
-            0,
-            out,
-            code4_lut,
-            pool,
-        )
-    }
 }
 
 #[cfg(test)]
@@ -2151,11 +2361,9 @@ fn windows_file_identity(file: &std::fs::File) -> Result<(u32, u64, u64, u64), S
     windows_file_identity_raw(file.as_raw_handle())
 }
 
-fn pgen_file_fingerprint(pgen_path: &Path) -> Option<String> {
-    let file = std::fs::File::open(pgen_path).ok()?;
+fn file_fingerprint(kind: &str, file: &File, path: &Path, file_len: u64) -> Option<String> {
     let meta = file.metadata().ok()?;
-    let pgen_len = meta.len();
-    let canon = std::fs::canonicalize(pgen_path)
+    let canon = std::fs::canonicalize(path)
         .ok()?
         .to_string_lossy()
         .into_owned();
@@ -2168,9 +2376,9 @@ fn pgen_file_fingerprint(pgen_path: &Path) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let _ = &file;
+        let _ = file;
         Some(format!(
-            "pgen:{canon}|dev={}|ino={}|len={pgen_len}|mod={mtime_ns}|chg={}:{}",
+            "{kind}:{canon}|dev={}|ino={}|len={file_len}|mod={mtime_ns}|chg={}:{}",
             meta.dev(),
             meta.ino(),
             meta.ctime(),
@@ -2179,32 +2387,29 @@ fn pgen_file_fingerprint(pgen_path: &Path) -> Option<String> {
     }
     #[cfg(windows)]
     {
-        let (vol, idx, crt, wrt) = windows_file_identity(&file).ok()?;
+        let (vol, idx, crt, wrt) = windows_file_identity(file).ok()?;
         if vol == 0 && idx == 0 {
             return None;
         }
         Some(format!(
-            "pgen:{canon}|vol={vol}|idx={idx}|len={pgen_len}|mod={mtime_ns}|crt={crt}|wrt={wrt}"
+            "{kind}:{canon}|vol={vol}|idx={idx}|len={file_len}|mod={mtime_ns}|crt={crt}|wrt={wrt}"
         ))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (file, canon, pgen_len, mtime_ns);
+        let _ = (kind, file, canon, file_len, mtime_ns);
         None
     }
 }
 
+fn pgen_file_fingerprint(pgen_path: &Path) -> Option<String> {
+    let file = std::fs::File::open(pgen_path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    file_fingerprint("pgen", &file, pgen_path, file_len)
+}
+
 pub struct WindowedBedMatrix {
-    file: Option<std::fs::File>,
-    pgen: Option<crate::pgen::PgenReader>,
-    pgen_path: Option<std::path::PathBuf>,
-    resident: Option<Arc<ResidentPackedBed>>,
-    source_fingerprint: Option<String>,
-    n_samples_full: usize,
-    bytes_per_snp: usize,
-    bed_len: usize,
-    scratch: Vec<u8>,
-    pread_buffer: Vec<u8>,
+    inner: GenotypeSource,
 }
 
 #[allow(dead_code)]
@@ -2221,334 +2426,67 @@ impl WindowedBedMatrix {
         Self::open_inner(prefix, window_mb)
     }
 
+    /// Returns `Some` for *any* resident entry (`ResidentPacked` or
+    /// `ResidentPgen`), delegating to `GenotypeSource::resident_entry`. Note:
+    /// differs from `PackedBedSourceReader::resident_packed_bed`, which returns
+    /// `Some` only for `ResidentPacked`.
     #[inline]
     pub(crate) fn resident_packed_bed(&self) -> Option<Arc<ResidentPackedBed>> {
-        self.resident.as_ref().map(Arc::clone)
+        self.inner.resident_entry()
     }
 
     fn open_inner(prefix: &str, mmap_window_mb: usize) -> Result<Self, String> {
         if mmap_window_mb == 0 {
             return Err("mmap_window_mb must be > 0".to_string());
         }
-        if let Some(resident) = lookup_resident_packed_bed(prefix) {
-            let n_samples_full = resident.n_samples_full;
-            let bytes_per_snp = resident.bytes_per_snp;
-            let n_snps = resident.n_snps;
-            let payload_len = n_snps
-                .checked_mul(bytes_per_snp)
-                .ok_or_else(|| "resident packed length overflow".to_string())?;
-            let bed_len = BED_HEADER_LEN
-                .checked_add(payload_len)
-                .ok_or_else(|| "resident BED length overflow".to_string())?;
-            let pgen = resident.open_pgen_reader()?;
-            let source_fingerprint = Some(format!(
-                "resident:{}|gen={}|len={}",
-                resident.key,
-                resident.generation,
-                resident.resident_bytes_len()
-            ));
-            return Ok(Self {
-                file: None,
-                pgen,
-                pgen_path: None,
-                resident: Some(resident),
-                source_fingerprint,
-                n_samples_full,
-                bytes_per_snp,
-                bed_len,
-                scratch: Vec::new(),
-                pread_buffer: Vec::new(),
-            });
-        }
-        if crate::pgen::path_uses_pgen(prefix) {
-            let pgen_prefix = crate::pgen::normalize_pgen_prefix(prefix);
-            let n_samples_full = crate::pgen::count_psam_samples(&pgen_prefix)?;
-            if n_samples_full == 0 {
-                return Err("no samples found in PGEN".to_string());
-            }
-            let bytes_per_snp = n_samples_full.div_ceil(4);
-            let n_snps = crate::pgen::count_pgen_variants(&pgen_prefix, n_samples_full)?;
-            let pgen_path = Path::new(&format!("{pgen_prefix}.pgen")).to_path_buf();
-            let reader = crate::pgen::PgenReader::open(&pgen_path, n_samples_full, n_snps)?;
-            let source_fingerprint = pgen_file_fingerprint(&pgen_path);
-            let payload_len = n_snps
-                .checked_mul(bytes_per_snp)
-                .ok_or_else(|| "PGEN packed payload size overflow".to_string())?;
-            let bed_len = BED_HEADER_LEN
-                .checked_add(payload_len)
-                .ok_or_else(|| "PGEN packed length overflow".to_string())?;
-            return Ok(Self {
-                file: None,
-                pgen: Some(reader),
-                pgen_path: Some(pgen_path),
-                resident: None,
-                source_fingerprint,
-                n_samples_full,
-                bytes_per_snp,
-                bed_len,
-                scratch: Vec::new(),
-                pread_buffer: Vec::new(),
-            });
-        }
-        let bed_prefix = normalize_plink_prefix(prefix);
-        let n_samples_full = gfcore::read_fam(&bed_prefix)
-            .map_err(|e| e.to_string())?
-            .len();
-        if n_samples_full == 0 {
-            return Err("no samples found in BED".to_string());
-        }
-        let bytes_per_snp = n_samples_full.div_ceil(4);
-        let bed_path = format!("{bed_prefix}.bed");
-        let file = std::fs::File::open(&bed_path).map_err(|e| format!("open {bed_path}: {e}"))?;
-        let mut header = [0u8; BED_HEADER_LEN];
-        read_file_exact_at(&file, &mut header, 0)
-            .map_err(|e| format!("read BED header {bed_path}: {e}"))?;
-        if header != [0x6C, 0x1B, 0x01] {
-            return Err("only SNP-major BED supported".to_string());
-        }
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("metadata {bed_path}: {e}"))?;
-        let bed_len = meta.len() as usize;
-        if bed_len < BED_HEADER_LEN {
-            return Err("BED too small".to_string());
-        }
-        let source_fingerprint = {
-            let base = std::fs::canonicalize(&bed_path)
-                .ok()
-                .and_then(|canon_path| {
-                    let mtime_ns = meta
-                        .modified()
-                        .ok()?
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .ok()?
-                        .as_nanos();
-                    Some((canon_path.to_string_lossy().into_owned(), mtime_ns))
-                });
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                base.map(|(canon, mtime_ns)| {
-                    format!(
-                        "bed:{canon}|dev={}|ino={}|len={bed_len}|mod={mtime_ns}|chg={}:{}",
-                        meta.dev(),
-                        meta.ino(),
-                        meta.ctime(),
-                        meta.ctime_nsec()
-                    )
-                })
-            }
-            #[cfg(windows)]
-            {
-                base.and_then(|(canon, mtime_ns)| {
-                    let (vol, idx, crt, wrt) = windows_file_identity(&file).ok()?;
-                    Some(format!(
-                        "bed:{canon}|vol={vol}|idx={idx}|len={bed_len}|mod={mtime_ns}|crt={crt}|wrt={wrt}"
-                    ))
-                })
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                let _ = base;
-                None
-            }
-        };
-        let payload_len = bed_len - BED_HEADER_LEN;
-        if bytes_per_snp == 0 || payload_len % bytes_per_snp != 0 {
-            return Err(format!(
-                "invalid BED payload length: data_len={payload_len}, bytes_per_snp={bytes_per_snp}"
-            ));
-        }
         Ok(Self {
-            file: Some(file),
-            pgen: None,
-            pgen_path: None,
-            resident: None,
-            source_fingerprint,
-            n_samples_full,
-            bytes_per_snp,
-            bed_len,
-            scratch: Vec::new(),
-            pread_buffer: Vec::new(),
+            inner: GenotypeSource::open(prefix, None, false)?,
         })
     }
 
     #[inline]
     pub(crate) fn source_fingerprint(&self) -> Option<&str> {
-        self.source_fingerprint.as_deref()
+        self.inner.source_fingerprint()
     }
 
     #[cfg(test)]
     pub(crate) fn clear_source_fingerprint_for_test(&mut self) {
-        self.source_fingerprint = None;
+        self.inner.clear_source_fingerprint_for_test();
     }
 
-    /// Create an independent positioned-read cursor over the same BED payload.
+    /// Create an independent positioned-read cursor over the same genotype source.
     ///
     /// The duplicate is used by streamed Bayesian double buffering: one
     /// cursor belongs to the decode worker while the caller consumes the
     /// previously decoded block.
     pub fn duplicate(&self) -> Result<Self, String> {
-        if let Some(resident) = self.resident.as_ref() {
-            let pgen = resident.open_pgen_reader()?;
-            return Ok(Self {
-                file: None,
-                pgen,
-                pgen_path: None,
-                resident: Some(Arc::clone(resident)),
-                source_fingerprint: self.source_fingerprint.clone(),
-                n_samples_full: self.n_samples_full,
-                bytes_per_snp: self.bytes_per_snp,
-                bed_len: self.bed_len,
-                scratch: Vec::new(),
-                pread_buffer: Vec::new(),
-            });
-        }
-        if let Some(pgen_path) = self.pgen_path.as_ref() {
-            let reader = crate::pgen::PgenReader::open(
-                pgen_path,
-                self.n_samples_full,
-                self.n_source_snps(),
-            )?;
-            return Ok(Self {
-                file: None,
-                pgen: Some(reader),
-                pgen_path: Some(pgen_path.clone()),
-                resident: None,
-                source_fingerprint: self.source_fingerprint.clone(),
-                n_samples_full: self.n_samples_full,
-                bytes_per_snp: self.bytes_per_snp,
-                bed_len: self.bed_len,
-                scratch: Vec::new(),
-                pread_buffer: Vec::new(),
-            });
-        }
-        let file = self
-            .file
-            .as_ref()
-            .ok_or_else(|| "internal error: missing BED file handle".to_string())?
-            .try_clone()
-            .map_err(|e| e.to_string())?;
         Ok(Self {
-            file: Some(file),
-            pgen: None,
-            pgen_path: None,
-            resident: None,
-            source_fingerprint: self.source_fingerprint.clone(),
-            n_samples_full: self.n_samples_full,
-            bytes_per_snp: self.bytes_per_snp,
-            bed_len: self.bed_len,
-            scratch: Vec::new(),
-            pread_buffer: Vec::new(),
+            inner: self.inner.duplicate()?,
         })
     }
 
     #[inline]
     pub fn n_samples_full(&self) -> usize {
-        self.n_samples_full
+        self.inner.n_samples_full()
     }
 
     #[inline]
     pub fn bytes_per_snp(&self) -> usize {
-        self.bytes_per_snp
+        self.inner.bytes_per_snp()
     }
 
     #[inline]
     pub fn n_source_snps(&self) -> usize {
-        self.bed_len
-            .saturating_sub(BED_HEADER_LEN)
-            .saturating_div(self.bytes_per_snp.max(1))
+        self.inner.n_snps()
     }
 
     #[inline]
     pub fn has_resident_packed_bed(&self) -> bool {
-        self.resident
-            .as_deref()
-            .and_then(ResidentPackedBed::packed_bed_bytes)
-            .is_some()
+        self.inner.has_resident_packed_bed()
     }
 
     pub fn read_source_range(&mut self, start: usize, end: usize) -> Result<&[u8], String> {
-        if end <= start {
-            return Ok(&[]);
-        }
-        if let Some(packed) = self
-            .resident
-            .as_deref()
-            .and_then(ResidentPackedBed::packed_bed_bytes)
-        {
-            let n_snps = self.resident.as_ref().map_or(0, |r| r.n_snps);
-            if end > n_snps {
-                return Err(format!(
-                    "resident BED range out of bounds: start={start}, end={end}, n_snps={n_snps}"
-                ));
-            }
-            let byte_start = start.saturating_mul(self.bytes_per_snp);
-            let byte_end = end.saturating_mul(self.bytes_per_snp);
-            return Ok(&packed[byte_start..byte_end]);
-        }
-        if let Some(pgen) = self.pgen.as_mut() {
-            let n_snps = self
-                .bed_len
-                .saturating_sub(BED_HEADER_LEN)
-                .saturating_div(self.bytes_per_snp.max(1));
-            if end > n_snps {
-                return Err(format!(
-                    "PGEN range out of bounds: start={start}, end={end}, n_snps={n_snps}"
-                ));
-            }
-            let rows = end - start;
-            let len = rows.saturating_mul(self.bytes_per_snp);
-            self.pread_buffer.resize(len, 0);
-            let got = pgen.read_source_block(start, rows, &mut self.pread_buffer)?;
-            if got != rows {
-                return Err(format!(
-                    "PGEN read returned {got} rows; requested {rows} starting at {start}"
-                ));
-            }
-            return Ok(&self.pread_buffer);
-        }
-        if end > self.n_source_snps() {
-            return Err(format!(
-                "BED positioned-read range out of bounds: start={start}, end={end}, n_snps={}",
-                self.n_source_snps()
-            ));
-        }
-        let file = self
-            .file
-            .as_ref()
-            .ok_or_else(|| "internal error: missing BED file handle".to_string())?;
-        let len = (end - start).saturating_mul(self.bytes_per_snp);
-        self.pread_buffer.resize(len, 0);
-        let offset = BED_HEADER_LEN.saturating_add(start.saturating_mul(self.bytes_per_snp)) as u64;
-        read_file_exact_at(file, &mut self.pread_buffer, offset)?;
-        Ok(&self.pread_buffer)
-    }
-
-    fn decode_sparse_rows_to_scratch(
-        &mut self,
-        source_indices: &[usize],
-        rel_indices_out: &mut Vec<usize>,
-    ) -> Result<&[u8], String> {
-        let rows_here = source_indices.len();
-        let bps = self.bytes_per_snp;
-        let need = rows_here.saturating_mul(self.bytes_per_snp);
-        if self.scratch.len() < need {
-            self.scratch.resize(need, 0);
-        }
-        rel_indices_out.clear();
-        if let Some(pgen) = self.pgen.as_mut() {
-            pgen.read_source_rows_sparse(source_indices, &mut self.scratch[..need])?;
-            rel_indices_out.extend(0..rows_here);
-            return Ok(&self.scratch[..need]);
-        }
-        for (local_idx, &src_idx) in source_indices.iter().enumerate() {
-            let row_bytes = self.read_source_range(src_idx, src_idx + 1)?.to_vec();
-            let dst = &mut self.scratch[local_idx * bps..(local_idx + 1) * bps];
-            dst.copy_from_slice(row_bytes.as_slice());
-            rel_indices_out.push(local_idx);
-        }
-        Ok(&self.scratch[..need])
+        self.inner.read_source_range(start, end)
     }
 
     pub fn prepare_source_rows(
@@ -2556,23 +2494,8 @@ impl WindowedBedMatrix {
         source_indices: &[usize],
         rel_indices_out: &mut Vec<usize>,
     ) -> Result<&[u8], String> {
-        if source_indices.is_empty() {
-            rel_indices_out.clear();
-            return Ok(&[]);
-        }
-        let monotonic = source_indices.windows(2).all(|w| w[0] <= w[1]);
-        let src_start = source_indices[0];
-        let src_end = source_indices[source_indices.len() - 1].saturating_add(1);
-        let source_span = src_end.saturating_sub(src_start);
-        let max_span = source_indices.len().saturating_mul(8).max(1);
-        let zero_copy_ok = monotonic && src_end > src_start && source_span <= max_span;
-        if zero_copy_ok {
-            rel_indices_out.clear();
-            rel_indices_out.extend(source_indices.iter().map(|&src_idx| src_idx - src_start));
-            self.read_source_range(src_start, src_end)
-        } else {
-            self.decode_sparse_rows_to_scratch(source_indices, rel_indices_out)
-        }
+        self.inner
+            .prepare_source_rows(source_indices, rel_indices_out)
     }
 
     pub fn prepare_block(
@@ -2583,7 +2506,8 @@ impl WindowedBedMatrix {
         rel_indices_out: &mut Vec<usize>,
     ) -> Result<&[u8], String> {
         let source_indices = stats.row_source_slice(row_start, rows_here);
-        self.prepare_source_rows(source_indices, rel_indices_out)
+        self.inner
+            .prepare_source_rows(source_indices, rel_indices_out)
     }
 
     /// Return a contiguous `[source_indices.len() * bytes_per_snp]` 2-bit packed slice.
@@ -2595,56 +2519,23 @@ impl WindowedBedMatrix {
         source_indices: &[usize],
         scratch: &'a mut Vec<u8>,
     ) -> Result<&'a [u8], String> {
-        if source_indices.is_empty() {
-            return Ok(&[]);
-        }
-        let strictly_contiguous = source_indices.windows(2).all(|w| w[1] == w[0].saturating_add(1));
-        if strictly_contiguous {
-            let src_start = source_indices[0];
-            let src_end = source_indices[source_indices.len() - 1].saturating_add(1);
-            return self.read_source_range(src_start, src_end);
-        }
-        let bps = self.bytes_per_snp;
-        let need = source_indices.len().saturating_mul(bps);
-        if scratch.len() < need {
-            scratch.resize(need, 0);
-        }
-        let mut rel_indices = Vec::with_capacity(source_indices.len());
-        let src_buf = self.prepare_source_rows(source_indices, &mut rel_indices)?;
-        for (dst_idx, &rel) in rel_indices.iter().enumerate() {
-            let src_off = rel.saturating_mul(bps);
-            let dst_off = dst_idx.saturating_mul(bps);
-            scratch[dst_off..dst_off + bps].copy_from_slice(&src_buf[src_off..src_off + bps]);
-        }
-        Ok(&scratch[..need])
+        self.inner
+            .read_packed_rows_contiguous(source_indices, scratch)
     }
 }
 
 impl GenotypeMatrix for WindowedBedMatrix {
     fn n_samples_full(&self) -> usize {
-        self.n_samples_full
+        self.inner.n_samples_full()
     }
     fn bytes_per_snp(&self) -> usize {
-        self.bytes_per_snp
+        self.inner.bytes_per_snp()
     }
     fn packed_flat(&self) -> &[u8] {
-        self.resident
-            .as_deref()
-            .and_then(ResidentPackedBed::packed_bed_bytes)
-            .unwrap_or(&[])
+        self.inner.packed_flat()
     }
     fn source_row_bytes(&self, source_idx: usize) -> &[u8] {
-        if let Some(packed) = self
-            .resident
-            .as_deref()
-            .and_then(ResidentPackedBed::packed_bed_bytes)
-        {
-            let start = source_idx.saturating_mul(self.bytes_per_snp);
-            let end = start.saturating_add(self.bytes_per_snp);
-            packed.get(start..end).unwrap_or(&[])
-        } else {
-            &[]
-        }
+        self.inner.source_row_bytes(source_idx)
     }
 
     fn decode_additive_block(

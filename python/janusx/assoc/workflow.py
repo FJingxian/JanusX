@@ -8229,12 +8229,12 @@ def _run_gwas_pipeline(
                 jxrs.clear_rrblup_gpu_resident_cache()
             except Exception:
                 pass
-        preload_token = context.get("preload_genotypes_token")
-        if preload_token is not None and hasattr(jxrs, "gwas_memload_clear"):
-            try:
-                jxrs.gwas_memload_clear(int(preload_token))
-            except Exception:
-                pass
+        from janusx.script._common.preload import release_resident_genotypes
+
+        release_resident_genotypes(
+            context.get("preload_genotypes_token"),
+            clear_fn=getattr(jxrs, "gwas_memload_clear", None),
+        )
 
     published_log_path = _finish_gwas_runlog(context)
     if isinstance(result, dict):
@@ -9252,83 +9252,27 @@ def _run_gwas_pipeline_impl(
                     memload_resolved = detect_existing_plink_kind(str(genofile_stream))
                     if memload_resolved is not None and memload_resolved[0] in {"bfile", "pfile"}:
                         ml_kind, ml_prefix = memload_resolved[0], str(memload_resolved[1])
-                        memload_src = (
-                            f"{ml_prefix}.pgen"
-                            if ml_kind == "pfile"
-                            else f"{ml_prefix}.bed"
+                        from janusx.script._common.preload import (
+                            estimate_resident_genotype_bytes,
+                            evaluate_resident_preload_budget,
                         )
-                        est_packed_bytes: Optional[int] = None
-                        if ml_kind == "pfile" and os.path.isfile(memload_src):
-                            try:
-                                with open(memload_src, "rb") as _pg_fh:
-                                    _pg_hdr = _pg_fh.read(3)
-                                if len(_pg_hdr) >= 3 and _pg_hdr[0:2] == b"\x6c\x1b":
-                                    if _pg_hdr[2] == 0x01:
-                                        est_packed_bytes = max(0, int(os.path.getsize(memload_src)) - 3)
-                                    elif _pg_hdr[2] in (0x02, 0x10):
-                                        est_packed_bytes = int(os.path.getsize(memload_src))
-                            except OSError:
-                                est_packed_bytes = None
-                        elif preinspect_ids is not None and preinspect_n_snps is not None:
-                            est_packed_bytes = ((int(len(preinspect_ids)) + 3) // 4) * int(preinspect_n_snps)
-                        elif ml_kind == "bfile" and os.path.isfile(memload_src):
-                            est_packed_bytes = max(0, int(os.path.getsize(memload_src)) - 3)
-                        est_meta_bytes = 0
-                        if ml_kind == "pfile":
-                            for _meta_cand in (f"{ml_prefix}.pvar.zst", f"{ml_prefix}.pvar"):
-                                if os.path.isfile(_meta_cand):
-                                    est_meta_bytes = int(os.path.getsize(_meta_cand))
-                                    break
-                        elif os.path.isfile(f"{ml_prefix}.bim"):
-                            est_meta_bytes = int(os.path.getsize(f"{ml_prefix}.bim"))
-                        from janusx.script._common.memory import detect_available_host_memory_bytes
 
-                        avail_ram_bytes, eff_limit_bytes, _rss_bytes = detect_available_host_memory_bytes()
-                        try:
-                            total_ram_bytes: Optional[int] = int(psutil.virtual_memory().total)
-                        except Exception:
-                            total_ram_bytes = None
-                        if avail_ram_bytes is not None:
-                            budget_base_bytes: Optional[int] = max(0, int(avail_ram_bytes))
-                        elif total_ram_bytes is not None and int(total_ram_bytes) > 0:
-                            budget_base_bytes = int(total_ram_bytes)
-                        else:
-                            budget_base_bytes = None
-                        max_preload_bytes = (
-                            max(0, (int(budget_base_bytes) * 95) // 100)
-                            if budget_base_bytes is not None
-                            else 0
+                        memload_src, est_total_bytes = estimate_resident_genotype_bytes(
+                            str(genofile_stream),
+                            kind=ml_kind,
+                            prefix=ml_prefix,
+                            n_samples=(len(preinspect_ids) if preinspect_ids is not None else None),
+                            n_snps=(int(preinspect_n_snps) if preinspect_n_snps is not None else None),
                         )
-                        est_total_bytes = (
-                            int(est_packed_bytes) + int(est_meta_bytes)
-                            if est_packed_bytes is not None
-                            else None
+                        decision = evaluate_resident_preload_budget(
+                            est_total_bytes,
+                            get_total_ram_fn=lambda: int(psutil.virtual_memory().total),
                         )
-                        if budget_base_bytes is None or (
-                            est_total_bytes is not None
-                            and (max_preload_bytes <= 0 or est_total_bytes > max_preload_bytes)
-                        ):
-                            if budget_base_bytes is None:
+                        if memload_src is None or not decision.allowed:
+                            if decision.skip_reason:
                                 _emit_warning_line(
                                     logger,
-                                    "Skipping -pg/--preload-genotypes: host memory budget could not be determined; falling back to streaming from disk.",
-                                    use_spinner=bool(use_spinner),
-                                )
-                            else:
-                                budget_label = (
-                                    "available/limited host memory"
-                                    if eff_limit_bytes is not None or avail_ram_bytes is not None
-                                    else "physical memory"
-                                )
-                                _emit_warning_line(
-                                    logger,
-                                    (
-                                        f"Skipping -pg/--preload-genotypes: estimated RAM "
-                                        f"({est_total_bytes / (1024 ** 3):.2f} GiB) exceeds 95% of "
-                                        f"{budget_label} ({max_preload_bytes / (1024 ** 3):.2f} / "
-                                        f"{budget_base_bytes / (1024 ** 3):.2f} GiB); falling back to "
-                                        "streaming from disk."
-                                    ),
+                                    decision.skip_reason,
                                     use_spinner=bool(use_spinner),
                                 )
                             if (

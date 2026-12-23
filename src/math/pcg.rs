@@ -344,7 +344,7 @@ impl<'a> PcgGrmBedOperator<'a> {
     where
         F: FnMut(usize, usize) -> Result<(), String>,
     {
-        let bed_prefix = pcg_normalize_plink_prefix(prefix);
+        let bed_prefix = crate::gload::normalize_plink_prefix(prefix);
         if bed_prefix.is_empty() {
             return Err("PCG BED mmap prefix must not be empty".to_string());
         }
@@ -797,16 +797,6 @@ fn pcg_validate_variance_components(sigma_g2: f64, sigma_e2: f64) -> Result<(), 
         return Err("PCG requires sigma_g2 > 0 or sigma_e2 > 0.".to_string());
     }
     Ok(())
-}
-
-#[inline]
-fn pcg_normalize_plink_prefix(prefix: &str) -> String {
-    let mut out = prefix.trim().to_string();
-    let lower = out.to_ascii_lowercase();
-    if lower.ends_with(".bed") || lower.ends_with(".bim") || lower.ends_with(".fam") {
-        out.truncate(out.len().saturating_sub(4));
-    }
-    out
 }
 
 #[inline]

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Sequence
 import os
 import numpy as np
-from janusx._plink import detect_existing_plink_kind
+from janusx._plink import detect_existing_plink_kind, resolve_existing_plink_prefix
 from janusx.script._common.cli_args import MEM_DECODE_FLAG
 
 
@@ -14,8 +14,7 @@ def _normalize_path_text(path: str) -> str:
 
 
 def _as_plink_prefix(path_or_prefix: str) -> Optional[str]:
-    resolved = detect_existing_plink_kind(_normalize_path_text(path_or_prefix))
-    return resolved[1] if resolved is not None else None
+    return resolve_existing_plink_prefix(path_or_prefix, normpath=True)
 
 
 def _detect_genotype_cli_flag(path_or_prefix: str) -> tuple[str, str]:

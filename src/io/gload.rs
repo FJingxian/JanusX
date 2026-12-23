@@ -2782,6 +2782,27 @@ pub(crate) fn normalize_plink_prefix(prefix: &str) -> String {
     out
 }
 
+/// Canonicalize a PLINK source path/prefix for PGEN-capable readers.
+///
+/// Preserves the PGEN format family as `<prefix>.pgen` whenever the input
+/// targets PGEN (explicit `.pgen`/`.pvar`/`.pvar.zst`/`.psam` suffix or
+/// existing PGEN trio without a coexisting BED), while stripping `.bed`,
+/// `.bim`, or `.fam` suffixes (case-insensitive) to a bare BED prefix.
+#[inline]
+pub(crate) fn canonicalize_plink_source(path_or_prefix: &str) -> String {
+    let trimmed = path_or_prefix.trim();
+    if crate::pgen::path_uses_pgen(trimmed) {
+        return format!("{}.pgen", crate::pgen::normalize_pgen_prefix(trimmed));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in [".bed", ".bim", ".fam"] {
+        if lower.ends_with(suffix) {
+            return trimmed[..trimmed.len() - suffix.len()].to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 // ---------------------------------------------------------------------------
 // Centered decode (zero-mean, used by LMM / FastLMM / FvLMM)
 // ---------------------------------------------------------------------------
@@ -3080,5 +3101,26 @@ mod tests {
         clear_resident_packed_bed(Some(token));
 
         std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn canonicalize_plink_source_preserves_pgen_and_strips_bed_suffixes() {
+        assert_eq!(normalize_plink_prefix(" /tmp/panel.BED "), "/tmp/panel");
+        assert_eq!(normalize_plink_prefix("/tmp/panel.pvar.zst"), "/tmp/panel");
+        assert_eq!(canonicalize_plink_source(" /tmp/panel.BED "), "/tmp/panel");
+        assert_eq!(canonicalize_plink_source("/tmp/panel.bim"), "/tmp/panel");
+        assert_eq!(canonicalize_plink_source("/tmp/panel.FAM"), "/tmp/panel");
+        assert_eq!(
+            canonicalize_plink_source("/tmp/panel.pgen"),
+            "/tmp/panel.pgen"
+        );
+        assert_eq!(
+            canonicalize_plink_source("/tmp/panel.pvar.zst"),
+            "/tmp/panel.pgen"
+        );
+        assert_eq!(
+            canonicalize_plink_source("/tmp/panel.PSAM"),
+            "/tmp/panel.pgen"
+        );
     }
 }

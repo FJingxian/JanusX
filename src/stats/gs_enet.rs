@@ -90,20 +90,6 @@ fn run_with_pool<T: Send, F: FnOnce() -> T + Send>(
 }
 
 #[inline]
-fn normalize_plink_prefix_enet(prefix: &str) -> String {
-    let trimmed = prefix.trim();
-    if crate::pgen::path_uses_pgen(trimmed) {
-        return format!("{}.pgen", crate::pgen::normalize_pgen_prefix(trimmed));
-    }
-    for ext in [".bed", ".bim", ".fam"] {
-        if let Some(stem) = trimmed.strip_suffix(ext) {
-            return stem.to_string();
-        }
-    }
-    trimmed.to_string()
-}
-
-#[inline]
 fn enet_slab_rows(m: usize, bytes_per_snp: usize) -> usize {
     if m == 0 {
         return 1;
@@ -1306,7 +1292,7 @@ pub fn gs_enet_cv_tune_bed_f64<'py>(
     tol: f64,
     threads: usize,
 ) -> PyResult<(f64, f64, f64, f64, f64)> {
-    let bed_prefix = normalize_plink_prefix_enet(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();
@@ -1543,7 +1529,7 @@ pub fn gs_enet_fit_predict_bed_f64<'py>(
     usize,
     f64,
 )> {
-    let bed_prefix = normalize_plink_prefix_enet(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();
@@ -2043,7 +2029,7 @@ pub fn gs_enet_tune_and_fit_predict_bed_f64<'py>(
     f64,
     f64,
 )> {
-    let bed_prefix = normalize_plink_prefix_enet(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();

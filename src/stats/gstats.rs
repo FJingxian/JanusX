@@ -94,16 +94,6 @@ pub(crate) enum BedFilterMetaMode {
 }
 
 #[inline]
-fn normalize_plink_prefix(p: &str) -> String {
-    let s = p.trim();
-    let low = s.to_ascii_lowercase();
-    if low.ends_with(".bed") || low.ends_with(".bim") || low.ends_with(".fam") {
-        return s[..s.len() - 4].to_string();
-    }
-    s.to_string()
-}
-
-#[inline]
 fn normalize_chr_token(s: &str) -> String {
     let t = s.trim();
     if t.len() >= 3 && t[..3].eq_ignore_ascii_case("chr") {
@@ -376,7 +366,7 @@ pub(crate) fn compute_bed_filter_meta(
     mode: BedFilterMetaMode,
     threads: usize,
 ) -> Result<BedFilterMeta, String> {
-    let bed_prefix = normalize_plink_prefix(prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(prefix);
     let n_samples_full = gfcore::read_fam(&bed_prefix)?.len();
     if n_samples_full == 0 {
         return Err("no samples found in PLINK input".to_string());
@@ -384,7 +374,7 @@ pub(crate) fn compute_bed_filter_meta(
     let mut reader = PackedBedSourceReader::open(&bed_prefix, n_samples_full)?;
     let n_markers_total = reader.n_snps();
     if n_markers_total == 0 {
-        return Err(format!("{bed_prefix}.bed: no variant rows found"));
+        return Err(format!("{bed_prefix}: no variant rows found"));
     }
     let bytes_per_snp = reader.bytes_per_snp();
     let sites_all = if snps_only {
@@ -991,11 +981,7 @@ fn compute_packed_stats_core(
     site_indices: Option<&[usize]>,
     threads: usize,
 ) -> Result<(GstatsCombinedOutput, usize, usize), String> {
-    let norm_prefix = if crate::pgen::path_uses_pgen(prefix) {
-        prefix.to_string()
-    } else {
-        normalize_plink_prefix(prefix)
-    };
+    let norm_prefix = crate::gload::canonicalize_plink_source(prefix);
     let sample_count = gfcore::read_fam(&norm_prefix)?.len();
     if sample_count == 0 {
         return Err("no samples found in genotype input".to_string());
@@ -1350,11 +1336,7 @@ fn compute_packed_ldscore(
     threads: usize,
 ) -> Result<(Vec<i64>, Vec<f64>, usize), String> {
     let use_pgen = crate::pgen::path_uses_pgen(prefix);
-    let norm_prefix = if use_pgen {
-        prefix.to_string()
-    } else {
-        normalize_plink_prefix(prefix)
-    };
+    let norm_prefix = crate::gload::canonicalize_plink_source(prefix);
     let n_samples_full = gfcore::read_fam(&norm_prefix)?.len();
     if n_samples_full == 0 {
         return Err("no samples found in genotype input".to_string());
@@ -1899,7 +1881,7 @@ pub fn gstats_bed_joint_stats<'py>(
 )> {
     let sample_indices = readonly_indices_to_usize(sample_indices, "sample")?;
     let site_indices = readonly_indices_to_usize(site_indices, "site")?;
-    let bed_prefix = normalize_plink_prefix(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let request = GstatsRequest {
         site_maf,
         site_miss,

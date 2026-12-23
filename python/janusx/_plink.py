@@ -96,6 +96,76 @@ def pvar_path_for_prefix(prefix: str) -> str:
     return f"{normalized}.pvar"
 
 
+def is_existing_bed_prefix(path_or_prefix: str) -> bool:
+    """Return True when path_or_prefix resolves to a complete on-disk BED trio."""
+    resolved = detect_existing_plink_kind(str(path_or_prefix))
+    if resolved is None or resolved[0] != "bfile":
+        return False
+    prefix = resolved[1]
+    return all(os.path.isfile(f"{prefix}{suffix}") for suffix in _BFILE_SUFFIXES)
+
+
+def is_existing_pgen_prefix(path_or_prefix: str) -> bool:
+    """Return True when path_or_prefix resolves to a complete on-disk PGEN trio."""
+    resolved = detect_existing_plink_kind(str(path_or_prefix))
+    if resolved is None or resolved[0] != "pfile":
+        return False
+    prefix = resolved[1]
+    return (
+        os.path.isfile(f"{prefix}.pgen")
+        and (os.path.isfile(f"{prefix}.pvar") or os.path.isfile(f"{prefix}.pvar.zst"))
+        and os.path.isfile(f"{prefix}.psam")
+    )
+
+
+def is_existing_plink_prefix(path_or_prefix: str) -> bool:
+    """Return True when path_or_prefix resolves to a complete on-disk BED or PGEN trio."""
+    resolved = detect_existing_plink_kind(str(path_or_prefix))
+    if resolved is None:
+        return False
+    kind, prefix = resolved
+    if kind == "pfile":
+        return (
+            os.path.isfile(f"{prefix}.pgen")
+            and (os.path.isfile(f"{prefix}.pvar") or os.path.isfile(f"{prefix}.pvar.zst"))
+            and os.path.isfile(f"{prefix}.psam")
+        )
+    return all(os.path.isfile(f"{prefix}{suffix}") for suffix in _BFILE_SUFFIXES)
+
+
+def is_pgen_source(path_or_prefix: str) -> bool:
+    """Return True when path_or_prefix explicitly names or resolves to a PGEN source."""
+    explicit_kind = explicit_plink_kind(str(path_or_prefix))
+    if explicit_kind is not None:
+        return explicit_kind == "pfile"
+    resolved = detect_existing_plink_kind(str(path_or_prefix))
+    return resolved is not None and resolved[0] == "pfile"
+
+
+def resolve_existing_plink_prefix(
+    path_or_prefix: str, *, normpath: bool = False
+) -> str | None:
+    """Resolve an existing/explicit PLINK source to its bare prefix, or None."""
+    text = str(path_or_prefix).strip()
+    if text == "":
+        return None
+    if normpath:
+        text = os.path.normpath(text)
+    resolved = detect_existing_plink_kind(text)
+    return resolved[1] if resolved is not None else None
+
+
+def resolve_existing_plink_input_path(path_or_prefix: str) -> str | None:
+    """Resolve a PLINK source while retaining its BED/PGEN family explicitly."""
+    text = str(path_or_prefix).strip()
+    if text == "":
+        return None
+    resolved = detect_existing_plink_kind(text)
+    if resolved is None:
+        return None
+    return canonical_plink_input_path(text, resolved[0])
+
+
 class _RustZstdRawIO(io.RawIOBase):
     """RawIOBase adapter over Rust's streaming `ZstdFileReader`."""
 

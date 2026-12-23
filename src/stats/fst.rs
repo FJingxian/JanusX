@@ -308,9 +308,9 @@ impl FstVariantReader {
         if crate::pgen::path_uses_pgen(prefix) {
             Ok(Self::Pgen(BimChunkReader::open(prefix)?))
         } else {
-            Ok(Self::Bed(FstBimReader::open(&normalize_plink_prefix(
-                prefix,
-            ))?))
+            Ok(Self::Bed(FstBimReader::open(
+                &crate::gload::normalize_plink_prefix(prefix),
+            )?))
         }
     }
 
@@ -520,7 +520,7 @@ fn read_sample_keys(prefix: &str) -> Result<Vec<(String, String)>, String> {
         }
         Ok(psam_ids)
     } else {
-        let bed_prefix = normalize_plink_prefix(prefix);
+        let bed_prefix = crate::gload::normalize_plink_prefix(prefix);
         read_fam_keys(&format!("{bed_prefix}.fam"))
     }
 }
@@ -750,16 +750,6 @@ fn hudson_components(lhs: &GroupStats, rhs: &GroupStats) -> Option<(f64, f64)> {
     Some((numerator, between))
 }
 
-fn normalize_plink_prefix(prefix: &str) -> String {
-    let trimmed = prefix.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.ends_with(".bed") || lower.ends_with(".bim") || lower.ends_with(".fam") {
-        trimmed[..trimmed.len() - 4].to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
 #[cfg(test)]
 fn pair_names(masks: &[GroupMask], method: FstMethod) -> Vec<(String, String)> {
     match method {
@@ -779,7 +769,7 @@ fn pair_names(masks: &[GroupMask], method: FstMethod) -> Vec<(String, String)> {
 #[cfg(test)]
 fn open_fst_input(prefix: &str, within_path: &str, method_name: &str) -> Result<FstInput, String> {
     let method = FstMethod::parse(method_name)?;
-    let bed_prefix = normalize_plink_prefix(prefix);
+    let bed_prefix = crate::gload::normalize_plink_prefix(prefix);
     let fam_ids = read_fam_keys(&format!("{bed_prefix}.fam"))?;
     let n_samples = fam_ids.len();
     let groups_by_sample = read_within_groups(within_path, &fam_ids)?;
@@ -995,7 +985,7 @@ fn write_fst_tsv_streaming(
     threads: usize,
 ) -> Result<(usize, usize), String> {
     let input = open_fst_input(prefix, within_path, method_name)?;
-    let mut bim_reader = FstBimReader::open(&normalize_plink_prefix(prefix))?;
+    let mut bim_reader = FstBimReader::open(&crate::gload::normalize_plink_prefix(prefix))?;
     let method = input.method;
     let temporary_path = temporary_fst_output_path(output_path);
     let mut temporary_created = false;

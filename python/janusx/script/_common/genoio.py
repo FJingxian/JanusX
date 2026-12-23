@@ -15,6 +15,7 @@ from janusx._plink import (
     canonical_plink_input_path,
     detect_existing_plink_kind,
     explicit_plink_kind,
+    is_pgen_source as _is_pgen_prefix,
     normalize_plink_prefix as _normalize_plink_prefix,
     open_text_auto,
     pvar_path_for_prefix,
@@ -417,13 +418,6 @@ def packed_no_snps_after_filter_message() -> str:
 def normalize_plink_prefix(path_or_prefix: str) -> str:
     return _normalize_plink_prefix(path_or_prefix)
 
-
-def _is_pgen_prefix(prefix: str) -> bool:
-    explicit_kind = explicit_plink_kind(prefix)
-    if explicit_kind is not None:
-        return explicit_kind == "pfile"
-    resolved = detect_existing_plink_kind(prefix)
-    return resolved is not None and resolved[0] == "pfile"
 
 
 def _is_simple_snp_allele(allele: str) -> bool:

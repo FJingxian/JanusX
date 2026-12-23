@@ -82,6 +82,8 @@ from janusx._plink import (
     explicit_plink_kind,
     open_text_auto,
     pvar_path_for_prefix,
+    resolve_existing_plink_input_path,
+    resolve_existing_plink_prefix,
 )
 import pandas as pd
 from janusx.script._common import sysinfo as psutil
@@ -5119,22 +5121,12 @@ def prepare_streaming_context(
 
 
 def _as_plink_prefix(path_or_prefix: str) -> Union[str, None]:
-    p = str(path_or_prefix).strip()
-    if p == "":
-        return None
-    resolved = detect_existing_plink_kind(p)
-    return resolved[1] if resolved is not None else None
+    return resolve_existing_plink_prefix(path_or_prefix)
 
 
 def _as_plink_input_path(path_or_prefix: str) -> Union[str, None]:
     """Resolve a PLINK source while retaining its BED/PGEN family explicitly."""
-    p = str(path_or_prefix).strip()
-    if p == "":
-        return None
-    resolved = detect_existing_plink_kind(p)
-    if resolved is None:
-        return None
-    return canonical_plink_input_path(p, resolved[0])
+    return resolve_existing_plink_input_path(path_or_prefix)
 
 
 def _stream_model_pve(model_key: object, model: object) -> Optional[float]:

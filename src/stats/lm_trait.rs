@@ -19,8 +19,7 @@ use crate::decode::AdditiveDecodePlan;
 use crate::gfcore;
 use crate::gfcore::{BimChunkReader, SiteInfo};
 use crate::glm::{
-    lm_stream_bed_additive_prepared_unified, normalize_plink_prefix_local, student_t_p_two_sided,
-    LmQrProjection,
+    lm_stream_bed_additive_prepared_unified, student_t_p_two_sided, LmQrProjection,
 };
 use crate::gload::WindowedBedMatrix;
 use crate::he::row_major_block_mul_mat_f32;
@@ -902,7 +901,7 @@ pub fn lm_trait_assoc_bed_matrix_to_tsv(
         )));
     }
 
-    let norm_prefix = normalize_plink_prefix_local(&prefix);
+    let norm_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let fam_ids = gfcore::read_fam(&norm_prefix).map_err(PyValueError::new_err)?;
     if fam_ids.is_empty() {
         return Err(PyValueError::new_err("no samples in PLINK FAM"));
@@ -993,7 +992,7 @@ pub fn lm_trait_assoc_bed_to_tsv(
         return Ok(Vec::new());
     }
 
-    let norm_prefix = normalize_plink_prefix_local(&prefix);
+    let norm_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let fam_ids = gfcore::read_fam(&norm_prefix).map_err(PyValueError::new_err)?;
     if fam_ids.is_empty() {
         return Err(PyValueError::new_err("no samples in PLINK FAM"));

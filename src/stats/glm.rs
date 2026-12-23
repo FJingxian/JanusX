@@ -309,17 +309,6 @@ pub(crate) fn lm_plrt_from_t2(t2: f64, n_obs: usize, df: i32) -> f64 {
 }
 
 #[inline]
-pub(crate) fn normalize_plink_prefix_local(prefix: &str) -> String {
-    let s = prefix.trim();
-    let low = s.to_ascii_lowercase();
-    if low.ends_with(".bed") || low.ends_with(".bim") || low.ends_with(".fam") {
-        s[..s.len() - 4].to_string()
-    } else {
-        s.to_string()
-    }
-}
-
-#[inline]
 pub(crate) fn is_simple_snp_allele(a: &str) -> bool {
     let t = a.trim().to_ascii_uppercase();
     if t.len() != 1 {
@@ -3350,7 +3339,7 @@ pub fn lm_stream_bed_to_tsv(
         ));
     }
 
-    let norm_prefix = normalize_plink_prefix_local(&prefix);
+    let norm_prefix = crate::gload::normalize_plink_prefix(&prefix);
     let bed_source_path = format!("{norm_prefix}.bed");
     if let Some(prepared_meta_input) = prepared_meta_input {
         let samples = gfcore::read_fam(&bed_source_path).map_err(PyRuntimeError::new_err)?;
@@ -4535,7 +4524,7 @@ pub fn lm_stream_bed_segments_compact_to_tsv<'py>(
         ));
     }
 
-    let norm_prefix = normalize_plink_prefix_local(&prefix);
+    let norm_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let samples = gfcore::read_fam(&norm_prefix).map_err(PyRuntimeError::new_err)?;
     let (sample_indices, _sample_ids_ordered) =
         build_sample_selection(&samples, sample_ids, None).map_err(PyRuntimeError::new_err)?;

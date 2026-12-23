@@ -472,16 +472,6 @@ pub struct SparseGrmCsc {
 }
 
 #[inline]
-fn normalize_plink_prefix_local(prefix: &str) -> String {
-    let mut out = prefix.trim().to_string();
-    let lower = out.to_ascii_lowercase();
-    if lower.ends_with(".bed") || lower.ends_with(".bim") || lower.ends_with(".fam") {
-        out.truncate(out.len().saturating_sub(4));
-    }
-    out
-}
-
-#[inline]
 fn normalize_spgrm_path(prefix: &str) -> String {
     let trimmed = prefix.trim();
     if trimmed.is_empty() {
@@ -5365,7 +5355,7 @@ fn spgrm_bed_to_jxgrm_core_with_gpu(
     progress_every: usize,
     gpu_ctx: Option<&crate::bed2bit_gpu::Bed2BitGpuContext>,
 ) -> Result<(String, usize, usize), String> {
-    let bed_prefix = normalize_plink_prefix_local(prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(prefix);
     if bed_prefix.is_empty() {
         return Err("Sparse GRM BED prefix must not be empty".to_string());
     }
@@ -5691,7 +5681,7 @@ pub fn spgrm_bed_to_jxgrm<'py>(
     progress_callback: Option<Py<PyAny>>,
     progress_every: usize,
 ) -> PyResult<(String, usize, usize)> {
-    let bed_prefix = normalize_plink_prefix_local(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();
@@ -5775,7 +5765,7 @@ pub fn spgrm_bed_to_jxgrm_from_meta<'py>(
     progress_callback: Option<Py<PyAny>>,
     progress_every: usize,
 ) -> PyResult<(String, usize, usize)> {
-    let bed_prefix = normalize_plink_prefix_local(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();
@@ -5917,7 +5907,7 @@ pub fn grm_bed_f32_row_band_from_meta<'py>(
     progress_callback: Option<Py<PyAny>>,
     progress_every: usize,
 ) -> PyResult<(Bound<'py, PyArray2<f32>>, usize, usize)> {
-    let bed_prefix = normalize_plink_prefix_local(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();
@@ -6066,7 +6056,7 @@ pub fn grm_bed_f32_row_band_from_meta_to_npy<'py>(
     progress_callback: Option<Py<PyAny>>,
     progress_every: usize,
 ) -> PyResult<(usize, usize)> {
-    let bed_prefix = normalize_plink_prefix_local(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();
@@ -6207,7 +6197,7 @@ pub fn grm_bed_f32_tiled_from_meta_to_npy<'py>(
     progress_callback: Option<Py<PyAny>>,
     progress_every: usize,
 ) -> PyResult<(usize, usize)> {
-    let bed_prefix = normalize_plink_prefix_local(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();

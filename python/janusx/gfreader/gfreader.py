@@ -10,6 +10,9 @@ import numpy as np
 from janusx._plink import (
     detect_existing_plink_kind,
     explicit_plink_kind,
+    is_existing_bed_prefix as _is_bed_prefix,
+    is_existing_pgen_prefix as _is_pgen_prefix,
+    is_existing_plink_prefix as _is_plink_prefix,
     normalize_plink_prefix,
     open_text_auto,
     pvar_path_for_prefix,
@@ -472,39 +475,6 @@ def _cache_lock(lock_key: str, timeout_s: float = 7200.0, poll_s: float = 0.2):
         label="genotype cache",
     )
 
-
-def _is_bed_prefix(path_or_prefix: str) -> bool:
-    resolved = detect_existing_plink_kind(str(path_or_prefix))
-    if resolved is None or resolved[0] != "bfile":
-        return False
-    prefix = resolved[1]
-    return all(os.path.isfile(f"{prefix}.{ext}") for ext in ("bed", "bim", "fam"))
-
-
-def _is_pgen_prefix(path_or_prefix: str) -> bool:
-    resolved = detect_existing_plink_kind(str(path_or_prefix))
-    if resolved is None or resolved[0] != "pfile":
-        return False
-    prefix = resolved[1]
-    return (
-        os.path.isfile(f"{prefix}.pgen")
-        and (os.path.isfile(f"{prefix}.pvar") or os.path.isfile(f"{prefix}.pvar.zst"))
-        and os.path.isfile(f"{prefix}.psam")
-    )
-
-
-def _is_plink_prefix(path_or_prefix: str) -> bool:
-    resolved = detect_existing_plink_kind(str(path_or_prefix))
-    if resolved is None:
-        return False
-    kind, prefix = resolved
-    if kind == "pfile":
-        return (
-            os.path.isfile(f"{prefix}.pgen")
-            and (os.path.isfile(f"{prefix}.pvar") or os.path.isfile(f"{prefix}.pvar.zst"))
-            and os.path.isfile(f"{prefix}.psam")
-        )
-    return all(os.path.isfile(f"{prefix}.{ext}") for ext in ("bed", "bim", "fam"))
 
 
 def _strip_known_suffix(path_or_prefix: str) -> str:

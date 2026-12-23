@@ -256,26 +256,6 @@ pub(crate) fn build_snp_indices(
 }
 
 #[inline]
-fn normalize_plink_prefix_local(p: &str) -> String {
-    let s = p.trim();
-    let low = s.to_ascii_lowercase();
-    for suffix in [
-        ".bed",
-        ".bim",
-        ".fam",
-        ".pgen",
-        ".pvar.zst",
-        ".pvar",
-        ".psam",
-    ] {
-        if low.ends_with(suffix) {
-            return s[..s.len() - suffix.len()].to_string();
-        }
-    }
-    s.to_string()
-}
-
-#[inline]
 fn is_plink_path_or_prefix_local(path_or_prefix: &str) -> bool {
     let p = path_or_prefix.trim();
     let lower = p.to_ascii_lowercase();
@@ -293,7 +273,7 @@ fn is_plink_path_or_prefix_local(path_or_prefix: &str) -> bool {
     {
         return true;
     }
-    let prefix = normalize_plink_prefix_local(p);
+    let prefix = crate::gload::normalize_plink_prefix(p);
     let bed_exists = [".bed", ".bim", ".fam"]
         .iter()
         .all(|suffix| Path::new(&format!("{prefix}{suffix}")).is_file());
@@ -2815,8 +2795,8 @@ pub fn bed_mmap_filter_to_plink_rust(
     block_rows: usize,
     parallel: bool,
 ) -> PyResult<(usize, usize, usize, usize)> {
-    let src = normalize_plink_prefix_local(&src_prefix);
-    let out = normalize_plink_prefix_local(&out_prefix);
+    let src = crate::gload::normalize_plink_prefix(&src_prefix);
+    let out = crate::gload::normalize_plink_prefix(&out_prefix);
     if src.is_empty() || out.is_empty() {
         return Err(PyValueError::new_err(
             "src_prefix/out_prefix must not be empty",
@@ -3073,8 +3053,8 @@ pub fn bed_filter_to_plink_rust(
     progress_every: usize,
     max_output_sites: Option<usize>,
 ) -> PyResult<(usize, usize, usize)> {
-    let src = normalize_plink_prefix_local(&src_prefix);
-    let out = normalize_plink_prefix_local(&out_prefix);
+    let src = crate::gload::normalize_plink_prefix(&src_prefix);
+    let out = crate::gload::normalize_plink_prefix(&out_prefix);
     if src.is_empty() || out.is_empty() {
         return Err(PyValueError::new_err(
             "src_prefix/out_prefix must not be empty",
@@ -5098,7 +5078,7 @@ pub(crate) fn read_compact_max6_bim_rows(
         ));
     }
 
-    let bed_prefix = normalize_plink_prefix_local(prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(prefix);
     let mut bim = core::BimChunkReader::open(&bed_prefix)?;
     let chunk_rows = 131_072usize;
     let mut builder = CompactMax6SiteMetadata::builder(row_source_indices.len());
@@ -5151,7 +5131,7 @@ pub(crate) fn prepare_bed_logic_meta_owned_for_precomputed_site_keep(
     site_keep: Vec<bool>,
 ) -> Result<PreparedBedLogicMetaOwned, String> {
     let total_t0 = Instant::now();
-    let bed_prefix = normalize_plink_prefix_local(prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(prefix);
 
     let read_fam_t0 = Instant::now();
     let samples = core::read_fam(&bed_prefix).map_err(|e| e.to_string())?;
@@ -6343,7 +6323,7 @@ pub(crate) fn prepare_bed_logic_meta_and_packed_owned_for_stats_samples(
     snps_only: bool,
     stats_sample_indices: Option<&[usize]>,
 ) -> Result<PreparedBedLogicMetaAndPackedOwned, String> {
-    let normalized_prefix = normalize_plink_prefix_local(prefix);
+    let normalized_prefix = crate::gload::canonicalize_plink_source(prefix);
     if crate::pgen::path_uses_pgen(&normalized_prefix) {
         return prepare_pgen_fused_qc_packed_owned_for_stats_samples(
             &normalized_prefix,
@@ -6395,9 +6375,9 @@ fn prepare_pgen_fused_qc_packed_owned_for_stats_samples(
     }
 
     let total_t0 = Instant::now();
-    let prefix = normalize_plink_prefix_local(prefix);
+    let pgen_source = crate::gload::canonicalize_plink_source(prefix);
     let read_fam_t0 = Instant::now();
-    let n_samples = core::read_fam(&prefix)?.len();
+    let n_samples = core::read_fam(&pgen_source)?.len();
     let read_fam_secs = read_fam_t0.elapsed().as_secs_f64();
     if n_samples == 0 {
         return Err("no samples found in PGEN input".to_string());
@@ -6425,13 +6405,14 @@ fn prepare_pgen_fused_qc_packed_owned_for_stats_samples(
 
     let pvar_t0 = Instant::now();
     let simple_snp_mask = if snps_only {
-        Some(read_pvar_simple_snp_allele_mask(&prefix)?)
+        let pgen_prefix = crate::pgen::normalize_pgen_prefix(&pgen_source);
+        Some(read_pvar_simple_snp_allele_mask(&pgen_prefix)?)
     } else {
         None
     };
     let pvar_secs = pvar_t0.elapsed().as_secs_f64();
 
-    let mut source = crate::gload::PackedBedSourceReader::open(&prefix, n_samples)?;
+    let mut source = crate::gload::PackedBedSourceReader::open(&pgen_source, n_samples)?;
     let n_snps_total = source.n_snps();
     let bytes_per_snp = source.bytes_per_snp();
     if bytes_per_snp != n_samples.div_ceil(4) {
@@ -6601,7 +6582,7 @@ pub(crate) fn prepare_bed_logic_meta_and_packed_owned_for_stats_samples_with_ran
     }
 
     let is_pgen = crate::pgen::path_uses_pgen(prefix);
-    let bed_prefix = normalize_plink_prefix_local(prefix);
+    let bed_prefix = crate::gload::normalize_plink_prefix(prefix);
     let mut normalized_ranges = Vec::<(String, i32, i32)>::with_capacity(bimranges.len());
     for (index, (chrom, start, end)) in bimranges.iter().enumerate() {
         if chrom.trim().is_empty() {
@@ -6708,7 +6689,7 @@ fn prepare_bed_logic_meta_and_packed_owned_for_candidate_rows(
     }
 
     let is_pgen = crate::pgen::path_uses_pgen(prefix);
-    let bed_prefix = normalize_plink_prefix_local(prefix);
+    let bed_prefix = crate::gload::normalize_plink_prefix(prefix);
     let samples = core::read_fam(prefix)?;
     let n_samples = samples.len();
     if n_samples == 0 || n_samples != expected_n_samples {
@@ -9200,7 +9181,7 @@ fn bim_line_simple_snp_alleles(line: &str) -> Option<bool> {
 }
 
 fn read_bim_simple_snp_allele_mask(prefix: &str) -> Result<Vec<u8>, String> {
-    let prefix = normalize_plink_prefix_local(prefix);
+    let prefix = crate::gload::normalize_plink_prefix(prefix);
     let path = PathBuf::from(format!("{prefix}.bim"));
     let file = File::open(&path).map_err(|error| error.to_string())?;
     let mut reader = BufReader::with_capacity(1 << 20, file);
@@ -9367,7 +9348,7 @@ pub fn prepare_bed_logic_meta_selected<'py>(
     }
     let total_t0 = Instant::now();
 
-    let bed_prefix = normalize_plink_prefix_local(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = core::read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();
@@ -9500,7 +9481,7 @@ pub fn prepare_bed_logic_meta_selected_with_empirical<'py>(
             "het_threshold must be within [0, 1.0]",
         ));
     }
-    let bed_prefix = normalize_plink_prefix_local(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = core::read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();
@@ -9623,7 +9604,7 @@ pub fn prepare_bed_fused_qc_packed<'py>(
     }
 
     let total_t0 = Instant::now();
-    let bed_prefix = normalize_plink_prefix_local(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = core::read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();
@@ -9747,7 +9728,7 @@ pub fn prepare_bed_logic_keep_mask<'py>(
     }
     let total_t0 = Instant::now();
 
-    let bed_prefix = normalize_plink_prefix_local(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = core::read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();
@@ -9849,7 +9830,7 @@ pub fn prepare_bed_logic_keep_mask_pure_line<'py>(
     }
     let total_t0 = Instant::now();
 
-    let bed_prefix = normalize_plink_prefix_local(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = core::read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();
@@ -9955,7 +9936,7 @@ impl BedChunkReaderFromMeta {
     ) -> PyResult<Self> {
         let _input_kind_override = crate::pgen::scoped_input_kind_override(&prefix)
             .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
-        let norm_prefix = normalize_plink_prefix_local(&prefix);
+        let norm_prefix = crate::gload::canonicalize_plink_source(&prefix);
         let samples = core::read_fam(&norm_prefix)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         if samples.is_empty() {
@@ -10217,7 +10198,7 @@ struct BedMmapEngine {
 
 impl BedMmapEngine {
     fn open(prefix: &str) -> Result<Self, String> {
-        let bed_prefix = normalize_plink_prefix_local(prefix);
+        let bed_prefix = crate::gload::normalize_plink_prefix(prefix);
         if bed_prefix.is_empty() {
             return Err("prefix must not be empty".to_string());
         }
@@ -10327,7 +10308,7 @@ pub fn load_bim_columns<'py>(
         ));
     }
 
-    let prefix = normalize_plink_prefix_local(&p);
+    let prefix = crate::gload::normalize_plink_prefix(&p);
     let selected_rows: Option<Vec<usize>> = if let Some(row_indices) = row_indices {
         let slice = row_indices.as_slice()?;
         let mut out = Vec::with_capacity(slice.len());

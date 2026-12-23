@@ -640,18 +640,9 @@ fn bed_packed_ld_prune_keep(
     Ok(keep)
 }
 
-fn normalize_plink_prefix(p: &str) -> String {
-    let s = p.trim();
-    let low = s.to_ascii_lowercase();
-    if low.ends_with(".bed") || low.ends_with(".bim") || low.ends_with(".fam") {
-        return s[..s.len() - 4].to_string();
-    }
-    s.to_string()
-}
-
 #[pyfunction]
 pub fn bed_fam_founder_indices(prefix: String) -> PyResult<Vec<i64>> {
-    let prefix = normalize_plink_prefix(&prefix);
+    let prefix = crate::gload::canonicalize_plink_source(&prefix);
     if prefix.is_empty() {
         return Err(PyRuntimeError::new_err("PLINK prefix must not be empty"));
     }
@@ -889,7 +880,7 @@ pub fn scan_plink_selected_snp_indices_from_bim_rust<'py>(
     ranges: Option<Vec<(String, i64, i64)>>,
     require_simple_snp: bool,
 ) -> PyResult<Bound<'py, PyArray1<i64>>> {
-    let normalized_prefix = normalize_plink_prefix(&prefix);
+    let normalized_prefix = crate::gload::normalize_plink_prefix(&prefix);
     if normalized_prefix.is_empty() {
         return Err(PyRuntimeError::new_err("prefix must not be empty"));
     }
@@ -1010,7 +1001,7 @@ fn select_bim_indices_for_ld(
         return Ok((total_snps, selected_idx, selected_chr, selected_pos));
     }
 
-    let prefix = normalize_plink_prefix(raw_source);
+    let prefix = crate::gload::normalize_plink_prefix(raw_source);
     let bim_path = format!("{prefix}.bim");
     let file = File::open(&bim_path).map_err(|e| format!("{bim_path}: {e}"))?;
     let reader = BufReader::with_capacity(8 * 1024 * 1024, file);
@@ -1099,7 +1090,7 @@ fn read_selected_bed_rows(
         }
         return Ok(scratch);
     }
-    let prefix = normalize_plink_prefix(raw_source);
+    let prefix = crate::gload::normalize_plink_prefix(raw_source);
     let bed_path = format!("{prefix}.bed");
     let mut bread = BufReader::new(File::open(&bed_path).map_err(|e| format!("{bed_path}: {e}"))?);
     let mut header = [0u8; 3];
@@ -5004,8 +4995,8 @@ pub fn bed_prune_mask_to_plink_rust<'py>(
     progress_every: usize,
     max_output_sites: Option<usize>,
 ) -> PyResult<(usize, usize)> {
-    let src = normalize_plink_prefix(&src_prefix);
-    let out = normalize_plink_prefix(&out_prefix);
+    let src = crate::gload::normalize_plink_prefix(&src_prefix);
+    let out = crate::gload::normalize_plink_prefix(&out_prefix);
     if src.is_empty() || out.is_empty() {
         return Err(PyRuntimeError::new_err(
             "src_prefix/out_prefix must not be empty",
@@ -5138,8 +5129,8 @@ pub fn bed_prune_selected_to_plink_rust<'py>(
     progress_every: usize,
     max_output_sites: Option<usize>,
 ) -> PyResult<(usize, usize)> {
-    let src = normalize_plink_prefix(&src_prefix);
-    let out = normalize_plink_prefix(&out_prefix);
+    let src = crate::gload::normalize_plink_prefix(&src_prefix);
+    let out = crate::gload::normalize_plink_prefix(&out_prefix);
     if src.is_empty() || out.is_empty() {
         return Err(PyRuntimeError::new_err(
             "src_prefix/out_prefix must not be empty",
@@ -5249,8 +5240,8 @@ pub fn bed_prune_to_plink_rust(
     progress_every: usize,
     max_output_sites: Option<usize>,
 ) -> PyResult<(usize, usize)> {
-    let src = normalize_plink_prefix(&src_prefix);
-    let out = normalize_plink_prefix(&out_prefix);
+    let src = crate::gload::normalize_plink_prefix(&src_prefix);
+    let out = crate::gload::normalize_plink_prefix(&out_prefix);
     if src.is_empty() || out.is_empty() {
         return Err(PyRuntimeError::new_err(
             "src_prefix/out_prefix must not be empty",
@@ -5439,7 +5430,7 @@ pub fn bed_ldblock_r2_rust<'py>(
     // KeyboardInterrupt instead of panicking inside rust-numpy.
     let np = py.import("numpy")?;
     let raw_source = bfile.trim();
-    if raw_source.is_empty() || normalize_plink_prefix(raw_source).is_empty() {
+    if raw_source.is_empty() || crate::gload::normalize_plink_prefix(raw_source).is_empty() {
         return Err(PyRuntimeError::new_err("bfile must not be empty"));
     }
 

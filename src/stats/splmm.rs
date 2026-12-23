@@ -1008,16 +1008,6 @@ struct PreparedSplmmAssoc {
     operator_sample_idx: Vec<usize>,
 }
 
-#[inline]
-fn normalize_plink_prefix_local(prefix: &str) -> String {
-    let mut out = prefix.trim().to_string();
-    let lower = out.to_ascii_lowercase();
-    if lower.ends_with(".bed") || lower.ends_with(".bim") || lower.ends_with(".fam") {
-        out.truncate(out.len().saturating_sub(4));
-    }
-    out
-}
-
 fn inspect_plink_bed_shape_local(
     bed_prefix: &str,
     n_samples_full: usize,
@@ -1090,7 +1080,7 @@ fn build_splmm_tsv_meta_input(
         let bed_prefix = if let Some(bed_prefix) = scan_prepared.bed_prefix.as_deref() {
             bed_prefix.to_string()
         } else {
-            normalize_plink_prefix_local(prefix)
+            crate::gload::canonicalize_plink_source(prefix)
         };
         let row_source_indices = scan_prepared
             .row_source_indices
@@ -3393,7 +3383,7 @@ fn prepare_prefix_input_from_external_meta<'py>(
     row_missing: Option<PyReadonlyArray1<'py, f32>>,
     row_indices: Option<PyReadonlyArray1<'py, i64>>,
 ) -> PyResult<SplmmPreparedInput> {
-    let bed_prefix = normalize_plink_prefix_local(prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(prefix);
     if bed_prefix.is_empty() {
         return Err(PyRuntimeError::new_err(
             "BED-prefix mode requires a non-empty prefix",
@@ -3479,7 +3469,7 @@ fn prepare_prefix_input(
     sample_idx_probe: Option<&[usize]>,
     mmap_window_mb: Option<usize>,
 ) -> Result<SplmmPreparedInput, String> {
-    let bed_prefix = normalize_plink_prefix_local(prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(prefix);
     if bed_prefix.is_empty() {
         return Err("BED-prefix mode requires a non-empty prefix".to_string());
     }
@@ -3544,7 +3534,7 @@ fn prepare_splmm_assoc_inputs<'py>(
     mmap_window_mb: Option<usize>,
 ) -> PyResult<PreparedSplmmAssoc> {
     let gm = PackedGeneticModel::parse(model)?;
-    let bed_prefix = normalize_plink_prefix_local(prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(prefix);
     if bed_prefix.is_empty() {
         return Err(PyRuntimeError::new_err(
             "BED-prefix mode requires a non-empty prefix",
@@ -6712,7 +6702,7 @@ pub fn splmm_assoc_pcg_bed_to_tsv_fused_exact<'py>(
     }
     let _input_kind_override =
         crate::pgen::scoped_input_kind_override(&prefix).map_err(PyRuntimeError::new_err)?;
-    let bed_prefix = normalize_plink_prefix_local(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();
@@ -7388,7 +7378,7 @@ fn splmm_fused_approx_assoc_to_tsv(
     String,
 > {
     let total_t0 = Instant::now();
-    let bed_prefix = normalize_plink_prefix_local(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     if y_vec.is_empty() {
         return Err("SparseLMM fused approx requires non-empty phenotype".to_string());
     }
@@ -8096,7 +8086,7 @@ fn splmm_fused_exact_assoc_to_tsv(
     String,
 > {
     let total_t0 = Instant::now();
-    let bed_prefix = normalize_plink_prefix_local(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n = y_vec.len();
     if n == 0 {
         return Err("SparseLMM fused exact requires non-empty phenotype".to_string());
@@ -8852,7 +8842,7 @@ pub fn splmm_assoc_pcg_bed_to_tsv_fused_approx<'py>(
     }
     let _input_kind_override =
         crate::pgen::scoped_input_kind_override(&prefix).map_err(PyRuntimeError::new_err)?;
-    let bed_prefix = normalize_plink_prefix_local(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();

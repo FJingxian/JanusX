@@ -32,16 +32,6 @@ use crate::stats_common::{
     check_ctrlc, env_truthy, get_cached_pool, map_err_string_to_py, parse_index_vec_i64,
 };
 
-#[inline]
-fn normalize_plink_prefix_local(prefix: &str) -> String {
-    let mut out = prefix.trim().to_string();
-    let lower = out.to_ascii_lowercase();
-    if lower.ends_with(".bed") || lower.ends_with(".bim") || lower.ends_with(".fam") {
-        out.truncate(out.len().saturating_sub(4));
-    }
-    out
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_grm_block(
     packed_flat: &[u8],
@@ -2842,7 +2832,7 @@ pub fn grm_bed_f64_from_meta<'py>(
         )));
     }
 
-    let bed_prefix = normalize_plink_prefix_local(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();

@@ -55,25 +55,7 @@ pub(super) fn load_bin01_packed_owned(
     Ok((packed, group_ids, n_samples, n_rows, row_bytes))
 }
 
-#[inline]
-pub(super) fn normalize_plink_prefix(path_or_prefix: &str) -> String {
-    let s = path_or_prefix.trim();
-    let low = s.to_ascii_lowercase();
-    for suffix in [
-        ".bed",
-        ".bim",
-        ".fam",
-        ".pgen",
-        ".pvar.zst",
-        ".pvar",
-        ".psam",
-    ] {
-        if low.ends_with(suffix) {
-            return s[..s.len() - suffix.len()].to_string();
-        }
-    }
-    s.to_string()
-}
+pub(super) use crate::gload::normalize_plink_prefix;
 
 #[cfg(test)]
 #[inline]

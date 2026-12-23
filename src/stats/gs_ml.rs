@@ -2054,20 +2054,6 @@ pub fn gs_svm_cv_tune_from_gram_f64<'py>(
     Ok(res)
 }
 
-#[inline]
-fn normalize_plink_prefix_ml(prefix: &str) -> String {
-    let trimmed = prefix.trim();
-    if crate::pgen::path_uses_pgen(trimmed) {
-        return format!("{}.pgen", crate::pgen::normalize_pgen_prefix(trimmed));
-    }
-    for ext in [".bed", ".bim", ".fam"] {
-        if let Some(stem) = trimmed.strip_suffix(ext) {
-            return stem.to_string();
-        }
-    }
-    trimmed.to_string()
-}
-
 /// Extract canonical (unflipped Convention A: 0->0, 1->missing, 2->1, 3->2)
 /// 2-bit packed genotype bytes for `row_source_indices` x `sample_indices`,
 /// together with Convention-A empirical (ddof=0) `row_mean` and `row_inv_sd`.
@@ -2085,7 +2071,7 @@ pub(crate) fn gs_bed_extract_rows_stats_and_packed_u8<'py>(
     Bound<'py, PyArray1<f64>>,
     Bound<'py, PyArray1<f64>>,
 )> {
-    let bed_prefix = normalize_plink_prefix_ml(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();
@@ -2246,7 +2232,7 @@ pub(crate) fn gs_bed_standardized_ztv_f64<'py>(
     Bound<'py, PyArray1<f32>>,
     Bound<'py, PyArray1<f32>>,
 )> {
-    let bed_prefix = normalize_plink_prefix_ml(&prefix);
+    let bed_prefix = crate::gload::canonicalize_plink_source(&prefix);
     let n_samples_full = read_fam(&bed_prefix)
         .map_err(PyRuntimeError::new_err)?
         .len();

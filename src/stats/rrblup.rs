@@ -3952,6 +3952,7 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
             tol,
             tiny,
             step_iters,
+            false,
             |iters_now, rel_res_now, _all_done| {
                 if let Err(e) = on_iteration(iters_now, max_iter, rel_res_now) {
                     cb_failed = true;
@@ -13588,9 +13589,13 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
                     }
                     let step_iters = if progress_callback.is_some() {
                         notify_step.clamp(1, 8)
+                    } else if ctx.backend_tag() == "cuda" {
+                        1usize
                     } else {
                         8usize
                     };
+                    let allow_cuda_default =
+                        tasks.len() == 5 && k == 5 && !use_batch_nystrom;
                     let mut cb_failed = false;
                     if let Some(res) = ctx.pcg_resident_batch_f32(
                         resident,
@@ -13603,6 +13608,7 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
                         tol_use,
                         tiny_use,
                         step_iters,
+                        allow_cuda_default,
                         |iters_now, max_rel_res, all_done| {
                             if let Err(e) = notify_batch_progress(iters_now, max_rel_res, all_done)
                             {

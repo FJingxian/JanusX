@@ -3762,7 +3762,8 @@ impl Bed2BitGpuContext {
     }
 
     /// Runs the entire dual-space PCG loop on GPU for a full-resident 2-bit matrix (CUDA / Metal / Ascend).
-    /// Opt-in via `JX_RRBLUP_PCG_GPU_LOOP=1`; returns `None` by default or on unsupported backends.
+    /// Controlled by `JX_RRBLUP_PCG_GPU_LOOP` (`1`/`0`); when unset, defaults ON for Ascend and
+    /// for CUDA when `allow_cuda_default` is true (e.g. full-resident Identity 5-fold batch PCG).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn pcg_resident_batch_f32<F>(
         &self,
@@ -3776,19 +3777,22 @@ impl Bed2BitGpuContext {
         tol: f64,
         tiny: f64,
         step_iters: usize,
+        allow_cuda_default: bool,
         mut on_progress: F,
     ) -> Option<Result<(Vec<f32>, Vec<usize>, Vec<bool>, Vec<f64>, Vec<GpuPcgStopReason>), String>>
     where
         F: FnMut(usize, f64, bool) -> Result<(), String>,
     {
+        let default_enabled =
+            self.backend_tag() == "ascend" || (self.backend_tag() == "cuda" && allow_cuda_default);
         let enabled = match std::env::var("JX_RRBLUP_PCG_GPU_LOOP") {
             Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "on" | "yes" => true,
                 "0" | "false" | "off" | "no" => false,
-                "" => self.backend_tag() == "ascend",
-                _ => self.backend_tag() == "ascend",
+                "" => default_enabled,
+                _ => default_enabled,
             },
-            Err(_) => self.backend_tag() == "ascend",
+            Err(_) => default_enabled,
         };
         if !enabled {
             return None;

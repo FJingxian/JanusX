@@ -7310,13 +7310,18 @@ int jx_cuda_bed2bit_pcg_resident_batch(
         if (!check_cuda(cudaGetLastError(), "pcg_resident_batch step launch", err_buf, err_cap) ||
             !check_cuda(cudaMemcpyAsync(h_active.data(), d_active, static_cast<size_t>(k) * sizeof(uint8_t), cudaMemcpyDeviceToHost, ctx->stream), "D2H pcg active", err_buf, err_cap) ||
             !check_cuda(cudaMemcpyAsync(h_rel_res.data(), d_rel_res, static_cast<size_t>(k) * sizeof(double), cudaMemcpyDeviceToHost, ctx->stream), "D2H pcg rel_res", err_buf, err_cap) ||
+            !check_cuda(cudaMemcpyAsync(h_iters.data(), d_iters, static_cast<size_t>(k) * sizeof(uint32_t), cudaMemcpyDeviceToHost, ctx->stream), "D2H pcg iters", err_buf, err_cap) ||
             !check_cuda(cudaStreamSynchronize(ctx->stream), "sync pcg_resident_batch step", err_buf, err_cap)) {
             return fail_drain(-7);
         }
 
         uint32_t still_active = 0u;
         double cur_max_res = 0.0;
+        uint32_t max_reported_iter = 0u;
         for (uint32_t c = 0u; c < k; ++c) {
+            if (h_iters[c] > max_reported_iter) {
+                max_reported_iter = h_iters[c];
+            }
             if (h_active[c] != 0u) {
                 still_active = 1u;
                 if (h_rel_res[c] > cur_max_res) cur_max_res = h_rel_res[c];
@@ -7327,8 +7332,9 @@ int jx_cuda_bed2bit_pcg_resident_batch(
                 if (h_rel_res[c] > cur_max_res) cur_max_res = h_rel_res[c];
             }
         }
+        const uint32_t cb_iter = (still_active == 0u) ? max_reported_iter : it;
         if (progress_cb != nullptr) {
-            if (progress_cb(progress_user, it, cur_max_res, still_active == 0u ? 1u : 0u) != 0) {
+            if (progress_cb(progress_user, cb_iter, cur_max_res, still_active == 0u ? 1u : 0u) != 0) {
                 write_err(err_buf, err_cap, "PCG cancelled by progress callback");
                 free_local_bufs();
                 return -8;

@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -919,6 +920,44 @@ bool parse_ascend_pcg_fp16_env() {
         return false;
     }
     return raw[0] == '1' || raw[0] == 't' || raw[0] == 'T' || raw[0] == 'y' || raw[0] == 'Y';
+}
+
+double parse_ascend_pcg_fp16_switch_tol_env(double target_tol) {
+    const char* raw = std::getenv("JX_ASCEND_PCG_FP16_SWITCH_TOL");
+    if (!raw || raw[0] == '\0') {
+        return target_tol;
+    }
+    char* end = nullptr;
+    const double v = std::strtod(raw, &end);
+    if (end == raw) {
+        return target_tol;
+    }
+    while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) {
+        ++end;
+    }
+    if (*end != '\0' || !std::isfinite(v) || v <= target_tol || v >= 1.0) {
+        return target_tol;
+    }
+    return v;
+}
+
+long parse_ascend_pcg_refine_panel_mib_env() {
+    const char* raw = std::getenv("JX_ASCEND_PCG_REFINE_PANEL_MIB");
+    if (!raw || raw[0] == '\0') {
+        return 0L;
+    }
+    char* end = nullptr;
+    const long mib = std::strtol(raw, &end, 10);
+    if (end == raw) {
+        return 0L;
+    }
+    while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) {
+        ++end;
+    }
+    if (*end != '\0' || mib < 64L || mib > 8192L) {
+        return 0L;
+    }
+    return mib;
 }
 
 
@@ -9666,7 +9705,25 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         : (use_hbm_unpack
             ? std::min<uint32_t>(m_rows, choose_adaptive_panel_slab_rows(api, ctx->cap_panel, n, panel_elem_bytes, 1u, default_panel_cap_bytes, pcg_vec_reserve_bytes, "JX_ASCEND_PCG_PANEL_MIB"))
             : std::min<uint32_t>(m_rows, choose_panel_slab_rows(n, sizeof(float))));
-    const uint32_t slab_cap_f32 = use_hbm_unpack_fp16 ? std::max<uint32_t>(1u, slab_cap / 2u) : slab_cap;
+    const long refine_panel_mib = use_hbm_unpack_fp16 ? parse_ascend_pcg_refine_panel_mib_env() : 0L;
+    const size_t refine_panel_cap_bytes = (refine_panel_mib > 0L)
+        ? (static_cast<size_t>(refine_panel_mib) * 1024u * 1024u)
+        : (256u * 1024u * 1024u);
+    const uint32_t slab_cap_f32 = !use_hbm_unpack_fp16
+        ? slab_cap
+        : std::min<uint32_t>(
+            m_rows,
+            choose_adaptive_panel_slab_rows(
+                api,
+                ctx->cap_panel,
+                n,
+                sizeof(float),
+                1u,
+                refine_panel_cap_bytes,
+                pcg_vec_reserve_bytes,
+                (refine_panel_mib > 0L) ? "JX_ASCEND_PCG_REFINE_PANEL_MIB" : nullptr
+            )
+        );
     const size_t t_bytes = std::max<size_t>(
         static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * panel_elem_bytes,
         use_hbm_unpack_fp16 ? (static_cast<size_t>(slab_cap_f32) * static_cast<size_t>(k) * sizeof(float)) : 0u
@@ -9927,6 +9984,9 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     // 0 = unprobed, 1 = aclnnMm(fp16,fp16->fp32) supported, -1 = fallback to scaled fp16 MM2 + cast
     int fp16_mm2_f32_state = 0;
     bool active_fp16_mode = use_hbm_unpack_fp16;
+    const double fp16_switch_tol = active_fp16_mode
+        ? parse_ascend_pcg_fp16_switch_tol_env(tol)
+        : tol;
     auto pcg_mode_label = [&](bool force_fp32 = false, bool is_verify = false) -> const char* {
         if (use_fused) return is_verify ? "fused_verify" : "fused";
         if (use_dense) return is_verify ? "dense_verify" : "dense";
@@ -10506,9 +10566,15 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                     : std::nan("");
                 h_rel_res[c] = rel_res;
                 h_iters[c] = cur_iter;
-                if (std::isfinite(rel_res) && rel_res <= tol) {
-                    h_converged[c] = 1u;
-                    h_stop_code[c] = 1u;
+                const double iter_tol = active_fp16_mode ? fp16_switch_tol : tol;
+                if (std::isfinite(rel_res) && rel_res <= iter_tol) {
+                    if (rel_res <= tol) {
+                        h_converged[c] = 1u;
+                        h_stop_code[c] = 1u;
+                    } else {
+                        h_converged[c] = 0u;
+                        h_stop_code[c] = 0u;
+                    }
                     h_active[c] = 0u;
                     h_k_scalar[c] = 0.0f;
                 } else if (rz_new <= tiny) {
@@ -10660,8 +10726,8 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                         }
                         emit_ascend_notice(
                             1,
-                            "[ascend_pcg] FP16 true-residual check exceeded tol at iter=%u (max_true_rel_res=%.3e > tol=%.3e); switching to exact FP32 device PCG refinement",
-                            cur_iter, cur_max_res, tol
+                            "[ascend_pcg] FP16->FP32 switch at iter=%u (switch_tol=%.3e, max_true_rel_res=%.3e, target_tol=%.3e); starting exact FP32 device PCG refinement",
+                            cur_iter, fp16_switch_tol, cur_max_res, tol
                         );
                     } else if (fp32_restarts < MAX_FP32_RESIDUAL_RESTARTS) {
                         ++fp32_restarts;
@@ -10708,6 +10774,17 @@ int jx_ascend_bed2bit_pcg_resident_batch(
             for (uint32_t c = 0u; c < k; ++c) {
                 if (h_rel_res[c] > cur_max_res) cur_max_res = h_rel_res[c];
             }
+        }
+        if (pcg_ztz_timing) {
+            uint32_t n_active = 0u;
+            for (uint32_t c = 0u; c < k; ++c) {
+                if (h_active[c] != 0u) ++n_active;
+            }
+            emit_ascend_notice(
+                0,
+                "[ascend_pcg_res] iter=%u mode=%s active=%u max_rel_res=%.6e switch_tol=%.3e",
+                cur_iter, pcg_mode_label(), n_active, cur_max_res, fp16_switch_tol
+            );
         }
         const bool should_report = (still_active == 0u) || (cur_iter == max_iter) || ((cur_iter % report_every) == 0u);
         if (progress_cb != nullptr && should_report) {

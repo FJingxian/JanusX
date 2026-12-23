@@ -356,6 +356,30 @@ extern "C" int jx_ascendc_unpack_bed2bit_f32(
 
 namespace {
 
+// High-throughput nibble-LUT FP16 unpack kernel:
+// - 2048B packed tiles (= 4096 nibbles = 8192 FP16 outputs = 16 KB DMA writes)
+// - 16-entry half2 (uint32_t) nibble LUT per row halves Vector lane count (2x vs 4x)
+// - Vectorized logarithmic Init() eliminates 4096 scalar UB stores per slab launch
+// - 2D (row, col_split) core partitioning eliminates row-level load imbalance on 40 cores
+constexpr uint32_t kF16TileBytes = 2048u;
+constexpr uint32_t kF16TileNibs = kF16TileBytes * 2u;  // 4096 half2 (uint32_t) outputs
+constexpr uint32_t kF16TileElems = kF16TileBytes * 4u; // 8192 FP16 outputs (16 KB)
+
+__aicore__ inline uint32_t compute_f16_col_splits(uint32_t m_rows, uint32_t bytes_per_snp, uint32_t block_num) {
+    const uint32_t num_col_tiles = (bytes_per_snp + kF16TileBytes - 1u) / kF16TileBytes;
+    if (block_num <= 1u || num_col_tiles <= 1u) {
+        return 1u;
+    }
+    if ((m_rows % block_num) == 0u || m_rows >= block_num * 8u) {
+        return 1u;
+    }
+    uint32_t splits = 4u;
+    if (splits > num_col_tiles) {
+        splits = num_col_tiles;
+    }
+    return splits;
+}
+
 class Bed2BitUnpackF16Kernel {
 public:
     __aicore__ inline Bed2BitUnpackF16Kernel() {}
@@ -372,17 +396,26 @@ public:
     ) {
         const uint32_t block_idx = AscendC::GetBlockIdx();
         const uint32_t block_num = AscendC::GetBlockNum();
-        const uint32_t rows_per_core = (m_rows + block_num - 1u) / block_num;
-        row_begin_ = block_idx * rows_per_core;
-        row_end_ = row_begin_ + rows_per_core;
-        if (row_end_ > m_rows) {
-            row_end_ = m_rows;
-        }
 
         row_start_ = row_start;
+        m_rows_ = m_rows;
         n_ = n;
         bytes_per_snp_ = bytes_per_snp;
         has_row_idx_ = (d_row_idx != nullptr);
+
+        num_col_tiles_ = (bytes_per_snp + kF16TileBytes - 1u) / kF16TileBytes;
+        col_splits_ = compute_f16_col_splits(m_rows, bytes_per_snp, block_num);
+        tiles_per_split_ = (num_col_tiles_ + col_splits_ - 1u) / col_splits_;
+        const uint32_t total_tasks = m_rows * col_splits_;
+        const uint32_t base_tasks = total_tasks / block_num;
+        const uint32_t rem_tasks = total_tasks % block_num;
+        if (block_idx < rem_tasks) {
+            task_begin_ = block_idx * (base_tasks + 1u);
+            task_end_ = task_begin_ + base_tasks + 1u;
+        } else {
+            task_begin_ = rem_tasks * (base_tasks + 1u) + (block_idx - rem_tasks) * base_tasks;
+            task_end_ = task_begin_ + base_tasks;
+        }
 
         packed_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(d_packed));
         lut_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(d_lut4));
@@ -391,136 +424,146 @@ public:
         }
         out_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(d_out));
 
-        // Total UB footprint: ~52.75 KB (well within 910B3's 192 KB UB).
-        pipe_.InitBuffer(in_queue_, kBufferNum, kTileBytes);
-        pipe_.InitBuffer(out_queue_, kBufferNum, kTileElems * sizeof(half));
-        pipe_.InitBuffer(lut_queue_, 1, kRowBatch * 4u * sizeof(float));
-        pipe_.InitBuffer(lut_f16_buf_, kRowBatch * 4u * sizeof(half));
+        // Total UB footprint: ~125 KB (well within 910B3's 192 KB UB).
+        pipe_.InitBuffer(in_queue_, kBufferNum, kF16TileBytes);
+        pipe_.InitBuffer(out_queue_, kBufferNum, kF16TileElems * sizeof(half));
+        pipe_.InitBuffer(lut_queue_, 1, 16u * sizeof(float));
+        pipe_.InitBuffer(lut_f16_buf_, 16u * sizeof(half));
+        pipe_.InitBuffer(nib_lut_buf_, 16u * sizeof(uint32_t));
         if (has_row_idx_) {
-            pipe_.InitBuffer(ridx_queue_, 1, kRowBatch * sizeof(uint32_t));
+            pipe_.InitBuffer(ridx_queue_, 1, 8u * sizeof(uint32_t));
         }
 
-        pipe_.InitBuffer(expand_off_buf_, kTileElems * sizeof(uint32_t));
-        pipe_.InitBuffer(scale_buf_, kTileElems * sizeof(int16_t));
-        pipe_.InitBuffer(mask6_buf_, kTileElems * sizeof(int16_t));
+        pipe_.InitBuffer(dup2_off_buf_, kF16TileNibs * sizeof(int32_t));
+        pipe_.InitBuffer(nib_scale_buf_, kF16TileNibs * sizeof(int16_t));
+        pipe_.InitBuffer(mask60_buf_, kF16TileNibs * sizeof(int16_t));
 
-        pipe_.InitBuffer(in_f16_buf_, kTileBytes * sizeof(half));
-        pipe_.InitBuffer(in_i16_buf_, kTileBytes * sizeof(int16_t));
-        pipe_.InitBuffer(tmp_i16_a_buf_, kTileElems * sizeof(int16_t));
-        pipe_.InitBuffer(tmp_i16_b_buf_, kTileElems * sizeof(int16_t));
-        pipe_.InitBuffer(tmp_f32_buf_, kTileElems * sizeof(float));
-        pipe_.InitBuffer(tmp_i32_buf_, kTileElems * sizeof(int32_t));
+        pipe_.InitBuffer(in_f16_buf_, kF16TileBytes * sizeof(half));
+        pipe_.InitBuffer(in_i16_buf_, kF16TileBytes * sizeof(int16_t));
+        pipe_.InitBuffer(tmp_i16_a_buf_, kF16TileNibs * sizeof(int16_t));
+        pipe_.InitBuffer(tmp_i16_b_buf_, kF16TileNibs * sizeof(int16_t));
+        pipe_.InitBuffer(tmp_f32_buf_, kF16TileNibs * sizeof(float));
+        pipe_.InitBuffer(tmp_i32_buf_, kF16TileNibs * sizeof(int32_t));
 
-        AscendC::LocalTensor<uint32_t> expand_off = expand_off_buf_.Get<uint32_t>();
-        AscendC::LocalTensor<int16_t> scale = scale_buf_.Get<int16_t>();
-        AscendC::LocalTensor<int16_t> mask6 = mask6_buf_.Get<int16_t>();
+        if (task_begin_ >= task_end_) {
+            return;
+        }
 
-        for (uint32_t b = 0u; b < kTileBytes; ++b) {
-            const uint32_t byte_off = b * static_cast<uint32_t>(sizeof(int16_t));
-            const uint32_t base = b * 4u;
-            expand_off.SetValue(base + 0u, byte_off);
-            expand_off.SetValue(base + 1u, byte_off);
-            expand_off.SetValue(base + 2u, byte_off);
-            expand_off.SetValue(base + 3u, byte_off);
-            scale.SetValue(base + 0u, static_cast<int16_t>(64));
-            scale.SetValue(base + 1u, static_cast<int16_t>(16));
-            scale.SetValue(base + 2u, static_cast<int16_t>(4));
-            scale.SetValue(base + 3u, static_cast<int16_t>(1));
+        // Logarithmic vectorized construction of dup2_off and nib_scale (17 Vector ops vs 4096 scalar stores).
+        AscendC::LocalTensor<int32_t> dup2_i32 = dup2_off_buf_.Get<int32_t>();
+        AscendC::LocalTensor<int16_t> nib_scale = nib_scale_buf_.Get<int16_t>();
+        AscendC::LocalTensor<int16_t> mask60 = mask60_buf_.Get<int16_t>();
+
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const int32_t off = static_cast<int32_t>(i * sizeof(int16_t));
+            dup2_i32.SetValue(i * 2u + 0u, off);
+            dup2_i32.SetValue(i * 2u + 1u, off);
+        }
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            nib_scale.SetValue(i * 2u + 0u, static_cast<int16_t>(16));
+            nib_scale.SetValue(i * 2u + 1u, static_cast<int16_t>(1));
         }
         AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-        AscendC::Duplicate(mask6, static_cast<int16_t>(6), static_cast<int32_t>(kTileElems));
+        for (uint32_t len = 8u; len < kF16TileNibs; len <<= 1u) {
+            AscendC::Adds(dup2_i32[len], dup2_i32[0], static_cast<int32_t>(len), static_cast<int32_t>(len));
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        for (uint32_t len = 16u; len < kF16TileNibs; len <<= 1u) {
+            AscendC::Adds(nib_scale[len], nib_scale[0], static_cast<int16_t>(0), static_cast<int32_t>(len));
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        AscendC::Duplicate(mask60, static_cast<int16_t>(60), static_cast<int32_t>(kF16TileNibs));
         AscendC::PipeBarrier<PIPE_V>();
     }
 
     __aicore__ inline void Process() {
-        if (row_begin_ >= row_end_) {
+        if (task_begin_ >= task_end_) {
             return;
         }
         AscendC::LocalTensor<half> lut_f16 = lut_f16_buf_.Get<half>();
-        for (uint32_t batch_r = row_begin_; batch_r < row_end_; batch_r += kRowBatch) {
-            uint32_t cur_batch = row_end_ - batch_r;
-            if (cur_batch > kRowBatch) {
-                cur_batch = kRowBatch;
-            }
-            const uint32_t batch_abs_start = row_start_ + batch_r;
+        AscendC::LocalTensor<uint32_t> nib_lut_u32 = nib_lut_buf_.Get<uint32_t>();
+        uint32_t cached_row = 0xFFFFFFFFu;
+        uint32_t cached_src_r = 0u;
 
-            // Batch DMA-load LUTs (cur_batch * 4 floats) into UB, then cast once to FP16.
-            {
-                AscendC::LocalTensor<float> lut_in = lut_queue_.AllocTensor<float>();
-                AscendC::DataCopyExtParams lut_copy{
-                    1,
-                    static_cast<uint32_t>(cur_batch * 4u * sizeof(float)),
-                    0,
-                    0,
-                    0
-                };
-                AscendC::DataCopyPadExtParams<float> lut_pad{false, 0, 0, 0.0f};
-                AscendC::DataCopyPad(
-                    lut_in,
-                    lut_gm_[static_cast<uint64_t>(batch_abs_start) * 4ull],
-                    lut_copy,
-                    lut_pad
-                );
-                lut_queue_.EnQue(lut_in);
+        for (uint32_t tid = task_begin_; tid < task_end_; ++tid) {
+            const uint32_t r = tid / col_splits_;
+            const uint32_t cs = tid - r * col_splits_;
+            const uint32_t tile_begin = cs * tiles_per_split_;
+            uint32_t tile_end = tile_begin + tiles_per_split_;
+            if (tile_end > num_col_tiles_) {
+                tile_end = num_col_tiles_;
             }
-            AscendC::LocalTensor<float> lut_batch = lut_queue_.DeQue<float>();
-            const int32_t lut_pad_elems = static_cast<int32_t>(((cur_batch * 4u) + 63u) & ~63u);
-            AscendC::Cast(lut_f16, lut_batch, AscendC::RoundMode::CAST_NONE, lut_pad_elems);
-            AscendC::PipeBarrier<PIPE_V>();
-            lut_queue_.FreeTensor(lut_batch);
+            if (tile_begin >= tile_end) {
+                continue;
+            }
 
-            AscendC::LocalTensor<uint32_t> ridx_batch;
-            if (has_row_idx_) {
-                AscendC::LocalTensor<uint32_t> ridx_in = ridx_queue_.AllocTensor<uint32_t>();
-                AscendC::DataCopyExtParams ridx_copy{
-                    1,
-                    static_cast<uint32_t>(cur_batch * sizeof(uint32_t)),
-                    0,
-                    0,
-                    0
-                };
-                AscendC::DataCopyPadExtParams<uint32_t> ridx_pad{false, 0, 0, 0u};
-                AscendC::DataCopyPad(
-                    ridx_in,
-                    row_idx_gm_[static_cast<uint64_t>(batch_abs_start)],
-                    ridx_copy,
-                    ridx_pad
-                );
-                ridx_queue_.EnQue(ridx_in);
-                ridx_batch = ridx_queue_.DeQue<uint32_t>();
+            if (r != cached_row) {
+                const uint32_t abs_r = row_start_ + r;
+                if (has_row_idx_) {
+                    AscendC::LocalTensor<uint32_t> ridx_in = ridx_queue_.AllocTensor<uint32_t>();
+                    AscendC::DataCopyExtParams ridx_copy{1, static_cast<uint32_t>(sizeof(uint32_t)), 0, 0, 0};
+                    AscendC::DataCopyPadExtParams<uint32_t> ridx_pad{false, 0, 0, 0u};
+                    AscendC::DataCopyPad(ridx_in, row_idx_gm_[static_cast<uint64_t>(abs_r)], ridx_copy, ridx_pad);
+                    ridx_queue_.EnQue(ridx_in);
+                    AscendC::LocalTensor<uint32_t> ridx_local = ridx_queue_.DeQue<uint32_t>();
+                    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+                    cached_src_r = ridx_local.GetValue(0u);
+                    ridx_queue_.FreeTensor(ridx_local);
+                } else {
+                    cached_src_r = abs_r;
+                }
+
+                // Load 4-float LUT, cast to FP16, and build 16-entry half2 (uint32_t) nibble LUT in UB.
+                {
+                    AscendC::LocalTensor<float> lut_in = lut_queue_.AllocTensor<float>();
+                    AscendC::DataCopyExtParams lut_copy{1, static_cast<uint32_t>(4u * sizeof(float)), 0, 0, 0};
+                    AscendC::DataCopyPadExtParams<float> lut_pad{false, 0, 0, 0.0f};
+                    AscendC::DataCopyPad(lut_in, lut_gm_[static_cast<uint64_t>(abs_r) * 4ull], lut_copy, lut_pad);
+                    lut_queue_.EnQue(lut_in);
+                }
+                AscendC::LocalTensor<float> lut_row = lut_queue_.DeQue<float>();
+                AscendC::Cast(lut_f16, lut_row, AscendC::RoundMode::CAST_NONE, 16);
+                lut_queue_.FreeTensor(lut_row);
                 AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
                 AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
-            }
 
-            for (uint32_t br = 0u; br < cur_batch; ++br) {
-                const uint32_t r = batch_r + br;
-                const uint32_t abs_r = row_start_ + r;
-                const uint32_t src_r = has_row_idx_ ? ridx_batch.GetValue(br) : abs_r;
-                const uint32_t lut_byte_base = br * static_cast<uint32_t>(4u * sizeof(half));
-
-                const uint64_t packed_row_off = static_cast<uint64_t>(src_r) * static_cast<uint64_t>(bytes_per_snp_);
-                const uint64_t out_row_off = static_cast<uint64_t>(r) * static_cast<uint64_t>(n_);
-
-                for (uint32_t col_byte = 0u; col_byte < bytes_per_snp_; col_byte += kTileBytes) {
-                    uint32_t cur_bytes = bytes_per_snp_ - col_byte;
-                    if (cur_bytes > kTileBytes) {
-                        cur_bytes = kTileBytes;
+                AscendC::LocalTensor<uint16_t> lut_u16 = lut_f16.ReinterpretCast<uint16_t>();
+                const uint16_t h0 = lut_u16.GetValue(0u);
+                const uint16_t h1 = lut_u16.GetValue(1u);
+                const uint16_t h2 = lut_u16.GetValue(2u);
+                const uint16_t h3 = lut_u16.GetValue(3u);
+                const uint16_t h[4] = {h0, h1, h2, h3};
+                for (uint32_t c1 = 0u; c1 < 4u; ++c1) {
+                    const uint32_t hi = static_cast<uint32_t>(h[c1]) << 16u;
+                    for (uint32_t c0 = 0u; c0 < 4u; ++c0) {
+                        nib_lut_u32.SetValue(c1 * 4u + c0, static_cast<uint32_t>(h[c0]) | hi);
                     }
-                    const uint32_t col_start = col_byte * 4u;
-                    uint32_t cur_elems = n_ - col_start;
-                    if (cur_elems > kTileElems) {
-                        cur_elems = kTileElems;
-                    }
-
-                    CopyIn(packed_row_off + col_byte, cur_bytes);
-                    ComputeVector(cur_bytes, cur_elems, lut_f16, lut_byte_base);
-                    CopyOut(out_row_off + col_start, cur_elems);
                 }
+                AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID2);
+                AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID2);
+                cached_row = r;
             }
 
-            if (has_row_idx_) {
-                ridx_queue_.FreeTensor(ridx_batch);
+            const uint64_t packed_row_off = static_cast<uint64_t>(cached_src_r) * static_cast<uint64_t>(bytes_per_snp_);
+            const uint64_t out_row_off = static_cast<uint64_t>(r) * static_cast<uint64_t>(n_);
+
+            for (uint32_t t = tile_begin; t < tile_end; ++t) {
+                const uint32_t col_byte = t * kF16TileBytes;
+                uint32_t cur_bytes = bytes_per_snp_ - col_byte;
+                if (cur_bytes > kF16TileBytes) {
+                    cur_bytes = kF16TileBytes;
+                }
+                const uint32_t col_start = col_byte * 4u;
+                uint32_t cur_elems = n_ - col_start;
+                if (cur_elems > kF16TileElems) {
+                    cur_elems = kF16TileElems;
+                }
+
+                CopyIn(packed_row_off + col_byte, cur_bytes);
+                ComputeVector(cur_bytes, nib_lut_u32);
+                CopyOut(out_row_off + col_start, cur_elems);
             }
         }
     }
@@ -528,13 +571,7 @@ public:
 private:
     __aicore__ inline void CopyIn(uint64_t gm_byte_offset, uint32_t cur_bytes) {
         AscendC::LocalTensor<uint8_t> in_local = in_queue_.AllocTensor<uint8_t>();
-        AscendC::DataCopyExtParams copy_params{
-            1,
-            cur_bytes,
-            0,
-            0,
-            0
-        };
+        AscendC::DataCopyExtParams copy_params{1, cur_bytes, 0, 0, 0};
         AscendC::DataCopyPadExtParams<uint8_t> pad_params{false, 0, 0, 0};
         AscendC::DataCopyPad(in_local, packed_gm_[gm_byte_offset], copy_params, pad_params);
         in_queue_.EnQue(in_local);
@@ -542,15 +579,14 @@ private:
 
     __aicore__ inline void ComputeVector(
         uint32_t cur_bytes,
-        uint32_t cur_elems,
-        const AscendC::LocalTensor<half>& lut_f16,
-        uint32_t lut_byte_base
+        const AscendC::LocalTensor<uint32_t>& nib_lut_u32
     ) {
         AscendC::LocalTensor<uint8_t> in_local = in_queue_.DeQue<uint8_t>();
         AscendC::LocalTensor<half> out_local = out_queue_.AllocTensor<half>();
 
+        const uint32_t cur_nibs = cur_bytes * 2u;
         const int32_t bytes_pad = static_cast<int32_t>((cur_bytes + 31u) & ~31u);
-        const int32_t elems_pad = static_cast<int32_t>((cur_elems + 63u) & ~63u);
+        const int32_t nibs_pad = static_cast<int32_t>((cur_nibs + 63u) & ~63u);
 
         AscendC::LocalTensor<half> in_f16 = in_f16_buf_.Get<half>();
         AscendC::LocalTensor<int16_t> in_i16 = in_i16_buf_.Get<int16_t>();
@@ -559,26 +595,26 @@ private:
         AscendC::LocalTensor<float> tmp_f32 = tmp_f32_buf_.Get<float>();
         AscendC::LocalTensor<int32_t> tmp_i32 = tmp_i32_buf_.Get<int32_t>();
 
-        AscendC::LocalTensor<uint32_t> expand_off = expand_off_buf_.Get<uint32_t>();
-        AscendC::LocalTensor<int16_t> scale = scale_buf_.Get<int16_t>();
-        AscendC::LocalTensor<int16_t> mask6 = mask6_buf_.Get<int16_t>();
+        AscendC::LocalTensor<uint32_t> dup2_off = dup2_off_buf_.Get<int32_t>().ReinterpretCast<uint32_t>();
+        AscendC::LocalTensor<int16_t> nib_scale = nib_scale_buf_.Get<int16_t>();
+        AscendC::LocalTensor<int16_t> mask60 = mask60_buf_.Get<int16_t>();
 
         // 1. uint8 -> half -> int16 (exact for 0..255).
         AscendC::Cast(in_f16, in_local, AscendC::RoundMode::CAST_NONE, bytes_pad);
         AscendC::Cast(in_i16, in_f16, AscendC::RoundMode::CAST_RINT, bytes_pad);
 
-        // 2. 4x replicate each byte into its 4 output lanes.
-        AscendC::Gather(tmp_i16_a, in_i16, expand_off, 0u, elems_pad);
+        // 2. 2x replicate each byte into [lo_nibble, hi_nibble] lanes (half the work of 4x expansion).
+        AscendC::Gather(tmp_i16_a, in_i16, dup2_off, 0u, nibs_pad);
 
-        // 3. Extract 2-bit code * 2 ({0, 2, 4, 6}) across all 4 lanes simultaneously.
-        AscendC::Mul(tmp_i16_b, tmp_i16_a, scale, elems_pad);
-        AscendC::ShiftRight(tmp_i16_a, tmp_i16_b, static_cast<int16_t>(5), elems_pad);
-        AscendC::And(tmp_i16_b, tmp_i16_a, mask6, elems_pad);
+        // 3. Extract 4-bit nibble * 4 ({0, 4, ..., 60}) byte offsets for the 16-entry half2 LUT.
+        AscendC::Mul(tmp_i16_b, tmp_i16_a, nib_scale, nibs_pad);
+        AscendC::ShiftRight(tmp_i16_a, tmp_i16_b, static_cast<int16_t>(2), nibs_pad);
+        AscendC::And(tmp_i16_b, tmp_i16_a, mask60, nibs_pad);
 
-        // 4. Convert byte offsets {0, 2, 4, 6} to uint32 and Gather from row FP16 LUT in UB.
-        AscendC::Cast(tmp_f32, tmp_i16_b, AscendC::RoundMode::CAST_NONE, elems_pad);
-        AscendC::Cast(tmp_i32, tmp_f32, AscendC::RoundMode::CAST_RINT, elems_pad);
-        AscendC::Gather(out_local, lut_f16, tmp_i32.ReinterpretCast<uint32_t>(), lut_byte_base, elems_pad);
+        // 4. Convert nibble byte offsets to uint32 and Gather 2 FP16 outputs (1 uint32_t) per lane.
+        AscendC::Cast(tmp_f32, tmp_i16_b, AscendC::RoundMode::CAST_NONE, nibs_pad);
+        AscendC::Cast(tmp_i32, tmp_f32, AscendC::RoundMode::CAST_RINT, nibs_pad);
+        AscendC::Gather(out_local.ReinterpretCast<uint32_t>(), nib_lut_u32, tmp_i32.ReinterpretCast<uint32_t>(), 0u, nibs_pad);
 
         out_queue_.EnQue(out_local);
         in_queue_.FreeTensor(in_local);
@@ -604,9 +640,10 @@ private:
     AscendC::TQue<AscendC::TPosition::VECIN, 1> ridx_queue_;
 
     AscendC::TBuf<AscendC::TPosition::VECCALC> lut_f16_buf_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> expand_off_buf_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> scale_buf_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> mask6_buf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> nib_lut_buf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> dup2_off_buf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> nib_scale_buf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> mask60_buf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> in_f16_buf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> in_i16_buf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> tmp_i16_a_buf_;
@@ -619,9 +656,13 @@ private:
     AscendC::GlobalTensor<uint32_t> row_idx_gm_;
     AscendC::GlobalTensor<half> out_gm_;
 
-    uint32_t row_begin_ = 0u;
-    uint32_t row_end_ = 0u;
+    uint32_t task_begin_ = 0u;
+    uint32_t task_end_ = 0u;
+    uint32_t num_col_tiles_ = 0u;
+    uint32_t col_splits_ = 1u;
+    uint32_t tiles_per_split_ = 1u;
     uint32_t row_start_ = 0u;
+    uint32_t m_rows_ = 0u;
     uint32_t n_ = 0u;
     uint32_t bytes_per_snp_ = 0u;
     bool has_row_idx_ = false;
@@ -665,8 +706,11 @@ extern "C" int jx_ascendc_unpack_bed2bit_f16(
         return -2;
     }
     uint32_t launch_blocks = (block_dim > 0u) ? block_dim : 40u;
-    if (launch_blocks > m_rows) {
-        launch_blocks = m_rows;
+    const uint32_t num_col_tiles = (bytes_per_snp + kF16TileBytes - 1u) / kF16TileBytes;
+    const uint32_t max_splits = (num_col_tiles < 4u) ? num_col_tiles : 4u;
+    const uint32_t max_tasks = m_rows * (max_splits > 0u ? max_splits : 1u);
+    if (launch_blocks > max_tasks) {
+        launch_blocks = max_tasks;
     }
     jx_ascendc_unpack_bed2bit_f16_kernel<<<launch_blocks, nullptr, stream>>>(
         const_cast<uint8_t*>(d_packed),
@@ -1496,8 +1540,8 @@ extern "C" int jx_ascendc_bed2bit_gemm_adj_f32(
 }
 
 extern "C" uint32_t jx_ascendc_ops_abi_version() {
-    // v5: add jx_ascendc_unpack_bed2bit_f16 for experimental FP16 PCG panel path.
-    return 5u;
+    // v6: optimize jx_ascendc_unpack_bed2bit_f16 with half2 nibble-LUT, 2048B tiles, vectorized Init, and 2D core balance.
+    return 6u;
 }
 #endif // !__CCE_KT_TEST__
 

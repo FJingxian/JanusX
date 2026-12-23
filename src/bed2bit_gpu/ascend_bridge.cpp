@@ -819,7 +819,7 @@ void ensure_ascend_ops_loaded(const std::string& detected_soc) {
             auto fn_ver = reinterpret_cast<FnOpsAbiVersion>(
                 dlsym(handle, "jx_ascendc_ops_abi_version")
             );
-            return fn_ver != nullptr && fn_ver() >= 5u;
+            return fn_ver != nullptr && fn_ver() >= 6u;
         };
         AscendOpsCacheSpec cache_spec;
         if (!from_explicit_env && !self_dir.empty() && !has_latest_ops(h_ops)) {

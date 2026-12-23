@@ -5000,8 +5000,10 @@ static int ascend_resident_ss_batch_npu_locked(
 
     const uint32_t unpack_blocks = use_hbm_unpack ? parse_ascend_unpack_blocks_env() : 0u;
     const uint32_t panel_copies = (mat->buf_dense_f32 && centered == 0u) ? 1u : 2u;
+    // Cap default resident_ss_batch panel to 256 MiB (matching PCG HBM unpack default;
+    // overridable via JX_ASCEND_PANEL_MIB) to avoid inflating ctx->buf_panel to 2 GiB.
     const uint32_t max_rows_panel = choose_adaptive_panel_slab_rows(
-        api, ctx->cap_panel, n, sizeof(float), panel_copies, 2u * 1024u * 1024u * 1024u
+        api, ctx->cap_panel, n, sizeof(float), panel_copies, 256u * 1024u * 1024u
     );
     const uint32_t out_row_planes = (centered != 0u) ? 2u : 1u;
     constexpr size_t MAX_SS_OUT_BYTES = 64u * 1024u * 1024u;

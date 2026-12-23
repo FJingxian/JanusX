@@ -26,10 +26,9 @@ struct BedGemmParams {
 };
 
 inline float decode_2bit(uint code, float4 lut) {
-    float v = (code == 0u) ? lut.x : lut.y;
-    v = (code == 2u) ? lut.z : v;
-    v = (code == 3u) ? lut.w : v;
-    return v;
+    float lo = select(lut.x, lut.y, (code & 1u) != 0u);
+    float hi = select(lut.z, lut.w, (code & 1u) != 0u);
+    return select(lo, hi, (code & 2u) != 0u);
 }
 
 // =============================================================================
@@ -474,6 +473,523 @@ kernel void bed2bit_reduce_rm(
     }
     y_out[offset] = sum;
 }
+
+// =============================================================================
+// 5b. Exact-K (K = 2..8) Register-Fused Forward / Adjoint / Reduce
+//     Zero threadgroup sZ materialization, zero threadgroup_barrier in hot loop,
+//     column-major Q_cm (float4) + 4-byte aligned uint loads with simd_shuffle.
+// =============================================================================
+struct ExactKFwdTileParams {
+    uint b_start;
+    uint b_end;
+    uint acc_flag;
+    uint u32_aligned;
+};
+
+template <uint K_VAL>
+inline void bed2bit_transpose_rm_to_cm_impl(
+    device const float* v_rm,
+    device float*       q_cm,
+    constant BedGemmParams& p,
+    uint s
+) {
+    if (s >= p.padded_n) return;
+    ulong src_base = ulong(s) * ulong(p.K_pad);
+    ulong pn = ulong(p.padded_n);
+    for (uint c = 0u; c < K_VAL; ++c) {
+        q_cm[ulong(c) * pn + ulong(s)] = v_rm[src_base + ulong(c)];
+    }
+}
+
+template <uint K_VAL>
+inline void bed2bit_gemm_fwd_exact_preloadq_impl(
+    device const uchar*        packed,
+    device const float4*       row_luts,
+    device const float4*       q_cm4,
+    device float*              t_out,
+    constant BedGemmParams&    p,
+    device const uint*         row_indices,
+    constant ExactKFwdTileParams& tp,
+    threadgroup float4         (*s_lut)[4],
+    threadgroup ulong          (*s_row_off)[4],
+    uint tg_id,
+    uint simd_id,
+    uint lane
+) {
+    uint row_base = (tg_id * 4u + simd_id) * 4u;
+    if (row_base >= p.M) return;
+
+    uint bps = p.bytes_per_snp;
+    ulong bps64 = ulong(bps);
+    if (lane < 4u) {
+        uint gr = min(row_base + lane, p.M - 1u);
+        uint src_row = (p.use_row_indices != 0u) ? row_indices[gr] : gr;
+        s_row_off[simd_id][lane] = ulong(src_row) * bps64;
+        s_lut[simd_id][lane] = row_luts[gr];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float acc[4][K_VAL];
+    for (uint r = 0u; r < 4u; ++r) {
+        for (uint c = 0u; c < K_VAL; ++c) {
+            acc[r][c] = 0.0f;
+        }
+    }
+
+    uint b_cur = tp.b_start;
+    if (tp.u32_aligned != 0u) {
+        device const uint* packed_u32 = (device const uint*)packed;
+        uint b_vec_end = tp.b_start + (((tp.b_end - tp.b_start) >> 7u) << 7u);
+        uint lane_word = lane >> 2u;
+        uint lane_shift = (lane & 3u) << 3u;
+        for (; b_cur < b_vec_end; b_cur += 128u) {
+            uint w_idx = (b_cur >> 2u) + lane;
+            uint w[4];
+            for (uint r = 0u; r < 4u; ++r) {
+                w[r] = packed_u32[(s_row_off[simd_id][r] >> 2u) + ulong(w_idx)];
+            }
+            for (uint j = 0u; j < 4u; ++j) {
+                uint b = b_cur + (j << 5u) + lane;
+                ushort src_lane = ushort((j << 3u) | lane_word);
+                float4 q[K_VAL];
+                for (uint c = 0u; c < K_VAL; ++c) {
+                    q[c] = q_cm4[ulong(c) * bps64 + ulong(b)];
+                }
+                for (uint r = 0u; r < 4u; ++r) {
+                    uint word = simd_shuffle(w[r], src_lane);
+                    uint byte_u8 = (word >> lane_shift) & 0xffu;
+                    float4 lut = s_lut[simd_id][r];
+                    float z0 = decode_2bit(byte_u8 & 3u, lut);
+                    float z1 = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+                    float z2 = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+                    float z3 = decode_2bit((byte_u8 >> 6u) & 3u, lut);
+                    for (uint c = 0u; c < K_VAL; ++c) {
+                        float a = acc[r][c];
+                        a = fma(z0, q[c].x, a);
+                        a = fma(z1, q[c].y, a);
+                        a = fma(z2, q[c].z, a);
+                        a = fma(z3, q[c].w, a);
+                        acc[r][c] = a;
+                    }
+                }
+            }
+        }
+    }
+
+    for (uint b = b_cur + lane; b < tp.b_end; b += 32u) {
+        float4 q[K_VAL];
+        for (uint c = 0u; c < K_VAL; ++c) {
+            q[c] = q_cm4[ulong(c) * bps64 + ulong(b)];
+        }
+        for (uint r = 0u; r < 4u; ++r) {
+            uint byte_u8 = uint(packed[s_row_off[simd_id][r] + ulong(b)]);
+            float4 lut = s_lut[simd_id][r];
+            float z0 = decode_2bit(byte_u8 & 3u, lut);
+            float z1 = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+            float z2 = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+            float z3 = decode_2bit((byte_u8 >> 6u) & 3u, lut);
+            for (uint c = 0u; c < K_VAL; ++c) {
+                float a = acc[r][c];
+                a = fma(z0, q[c].x, a);
+                a = fma(z1, q[c].y, a);
+                a = fma(z2, q[c].z, a);
+                a = fma(z3, q[c].w, a);
+                acc[r][c] = a;
+            }
+        }
+    }
+
+    for (uint r = 0u; r < 4u; ++r) {
+        if (row_base + r >= p.M) break;
+        for (uint c = 0u; c < K_VAL; ++c) {
+            float v = simd_sum(acc[r][c]);
+            if (lane == 0u) {
+                ulong out_idx = ulong(row_base + r) * ulong(p.K_out_stride) + ulong(c);
+                if (tp.acc_flag != 0u) {
+                    t_out[out_idx] += v;
+                } else {
+                    t_out[out_idx] = v;
+                }
+            }
+        }
+    }
+}
+
+// Low-register 2-row-per-simdgroup Forward (K=5..8): keeps live state at
+// ~28-36 32-bit regs (2*K accumulators + 2 float4 decoded rows + 1 float4 q),
+// avoiding Apple AGX thread-local stack spilling.
+template <uint K_VAL>
+inline void bed2bit_gemm_fwd_exact_r2_impl(
+    device const uchar*        packed,
+    device const float4*       row_luts,
+    device const float4*       q_cm4,
+    device float*              t_out,
+    constant BedGemmParams&    p,
+    device const uint*         row_indices,
+    constant ExactKFwdTileParams& tp,
+    threadgroup float4         (*s_lut)[4],
+    threadgroup ulong          (*s_row_off)[4],
+    uint tg_id,
+    uint simd_id,
+    uint lane
+) {
+    uint row_base = (tg_id * 4u + simd_id) * 2u;
+    if (row_base >= p.M) return;
+
+    uint bps = p.bytes_per_snp;
+    ulong bps64 = ulong(bps);
+    if (lane < 2u) {
+        uint gr = min(row_base + lane, p.M - 1u);
+        uint src_row = (p.use_row_indices != 0u) ? row_indices[gr] : gr;
+        s_row_off[simd_id][lane] = ulong(src_row) * bps64;
+        s_lut[simd_id][lane] = row_luts[gr];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float acc0[K_VAL];
+    float acc1[K_VAL];
+    for (uint c = 0u; c < K_VAL; ++c) {
+        acc0[c] = 0.0f;
+        acc1[c] = 0.0f;
+    }
+
+    uint b_cur = tp.b_start;
+    if (tp.u32_aligned != 0u) {
+        device const uint* packed_u32 = (device const uint*)packed;
+        uint b_vec_end = tp.b_start + (((tp.b_end - tp.b_start) >> 7u) << 7u);
+        uint lane_word = lane >> 2u;
+        uint lane_shift = (lane & 3u) << 3u;
+        for (; b_cur < b_vec_end; b_cur += 128u) {
+            uint w_idx = (b_cur >> 2u) + lane;
+            uint w0 = packed_u32[(s_row_off[simd_id][0] >> 2u) + ulong(w_idx)];
+            uint w1 = packed_u32[(s_row_off[simd_id][1] >> 2u) + ulong(w_idx)];
+            for (uint j = 0u; j < 4u; ++j) {
+                uint b = b_cur + (j << 5u) + lane;
+                ushort src_lane = ushort((j << 3u) | lane_word);
+                uint byte0 = (simd_shuffle(w0, src_lane) >> lane_shift) & 0xffu;
+                uint byte1 = (simd_shuffle(w1, src_lane) >> lane_shift) & 0xffu;
+                float4 lut0 = s_lut[simd_id][0];
+                float4 lut1 = s_lut[simd_id][1];
+                float4 z0 = float4(
+                    decode_2bit(byte0 & 3u, lut0),
+                    decode_2bit((byte0 >> 2u) & 3u, lut0),
+                    decode_2bit((byte0 >> 4u) & 3u, lut0),
+                    decode_2bit((byte0 >> 6u) & 3u, lut0)
+                );
+                float4 z1 = float4(
+                    decode_2bit(byte1 & 3u, lut1),
+                    decode_2bit((byte1 >> 2u) & 3u, lut1),
+                    decode_2bit((byte1 >> 4u) & 3u, lut1),
+                    decode_2bit((byte1 >> 6u) & 3u, lut1)
+                );
+                for (uint c = 0u; c < K_VAL; ++c) {
+                    float4 q4 = q_cm4[ulong(c) * bps64 + ulong(b)];
+                    float a0 = acc0[c];
+                    a0 = fma(z0.x, q4.x, a0);
+                    a0 = fma(z0.y, q4.y, a0);
+                    a0 = fma(z0.z, q4.z, a0);
+                    a0 = fma(z0.w, q4.w, a0);
+                    acc0[c] = a0;
+
+                    float a1 = acc1[c];
+                    a1 = fma(z1.x, q4.x, a1);
+                    a1 = fma(z1.y, q4.y, a1);
+                    a1 = fma(z1.z, q4.z, a1);
+                    a1 = fma(z1.w, q4.w, a1);
+                    acc1[c] = a1;
+                }
+            }
+        }
+    }
+
+    for (uint b = b_cur + lane; b < tp.b_end; b += 32u) {
+        uint byte0 = uint(packed[s_row_off[simd_id][0] + ulong(b)]);
+        uint byte1 = uint(packed[s_row_off[simd_id][1] + ulong(b)]);
+        float4 lut0 = s_lut[simd_id][0];
+        float4 lut1 = s_lut[simd_id][1];
+        float4 z0 = float4(
+            decode_2bit(byte0 & 3u, lut0),
+            decode_2bit((byte0 >> 2u) & 3u, lut0),
+            decode_2bit((byte0 >> 4u) & 3u, lut0),
+            decode_2bit((byte0 >> 6u) & 3u, lut0)
+        );
+        float4 z1 = float4(
+            decode_2bit(byte1 & 3u, lut1),
+            decode_2bit((byte1 >> 2u) & 3u, lut1),
+            decode_2bit((byte1 >> 4u) & 3u, lut1),
+            decode_2bit((byte1 >> 6u) & 3u, lut1)
+        );
+        for (uint c = 0u; c < K_VAL; ++c) {
+            float4 q4 = q_cm4[ulong(c) * bps64 + ulong(b)];
+            float a0 = acc0[c];
+            a0 = fma(z0.x, q4.x, a0);
+            a0 = fma(z0.y, q4.y, a0);
+            a0 = fma(z0.z, q4.z, a0);
+            a0 = fma(z0.w, q4.w, a0);
+            acc0[c] = a0;
+
+            float a1 = acc1[c];
+            a1 = fma(z1.x, q4.x, a1);
+            a1 = fma(z1.y, q4.y, a1);
+            a1 = fma(z1.z, q4.z, a1);
+            a1 = fma(z1.w, q4.w, a1);
+            acc1[c] = a1;
+        }
+    }
+
+    for (uint c = 0u; c < K_VAL; ++c) {
+        float v0 = simd_sum(acc0[c]);
+        if (lane == 0u) {
+            ulong out_idx = ulong(row_base) * ulong(p.K_out_stride) + ulong(c);
+            if (tp.acc_flag != 0u) {
+                t_out[out_idx] += v0;
+            } else {
+                t_out[out_idx] = v0;
+            }
+        }
+    }
+    if (row_base + 1u < p.M) {
+        for (uint c = 0u; c < K_VAL; ++c) {
+            float v1 = simd_sum(acc1[c]);
+            if (lane == 0u) {
+                ulong out_idx = ulong(row_base + 1u) * ulong(p.K_out_stride) + ulong(c);
+                if (tp.acc_flag != 0u) {
+                    t_out[out_idx] += v1;
+                } else {
+                    t_out[out_idx] = v1;
+                }
+            }
+        }
+    }
+}
+
+template <uint K_VAL>
+inline void bed2bit_zt_exact_k_strip_contig_impl(
+    device const uchar*     packed,
+    device const float4*    row_luts,
+    device const float*     t_in,
+    device float4*          partials_cm4,
+    constant BedGemmParams& p,
+    uint2 gid
+) {
+    uint b = gid.x;
+    uint strip = gid.y;
+    if (b >= p.bytes_per_snp || strip >= p.n_strips) return;
+
+    uint r_start = strip * p.strip_rows;
+    uint r_end = min(p.M, r_start + p.strip_rows);
+    uint bps = p.bytes_per_snp;
+    uint k_stride = p.K_pad;
+
+    float acc0[K_VAL];
+    float acc1[K_VAL];
+    float acc2[K_VAL];
+    float acc3[K_VAL];
+    for (uint c = 0u; c < K_VAL; ++c) {
+        acc0[c] = 0.0f;
+        acc1[c] = 0.0f;
+        acc2[c] = 0.0f;
+        acc3[c] = 0.0f;
+    }
+
+    ulong bps64 = ulong(bps);
+    ulong k_stride64 = ulong(k_stride);
+    ulong p_off = ulong(r_start) * bps64 + ulong(b);
+    ulong t_off = ulong(r_start) * k_stride64;
+
+    for (uint r = r_start; r < r_end; ++r) {
+        float4 lut = row_luts[r];
+        uint byte_u8 = uint(packed[p_off]);
+        float z0 = decode_2bit(byte_u8 & 3u, lut);
+        float z1 = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        float z2 = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+        float z3 = decode_2bit((byte_u8 >> 6u) & 3u, lut);
+
+        device const float* t_row = t_in + t_off;
+        for (uint c = 0u; c < K_VAL; ++c) {
+            float tc = t_row[c];
+            acc0[c] = fma(z0, tc, acc0[c]);
+            acc1[c] = fma(z1, tc, acc1[c]);
+            acc2[c] = fma(z2, tc, acc2[c]);
+            acc3[c] = fma(z3, tc, acc3[c]);
+        }
+
+        p_off += bps64;
+        t_off += k_stride64;
+    }
+
+    ulong strip_base = ulong(strip) * ulong(K_VAL);
+    for (uint c = 0u; c < K_VAL; ++c) {
+        partials_cm4[(strip_base + ulong(c)) * bps64 + ulong(b)] =
+            float4(acc0[c], acc1[c], acc2[c], acc3[c]);
+    }
+}
+
+template <uint K_VAL>
+inline void bed2bit_zt_exact_k_strip_indexed_impl(
+    device const uchar*     packed,
+    device const float4*    row_luts,
+    device const float*     t_in,
+    device float4*          partials_cm4,
+    constant BedGemmParams& p,
+    device const uint*      row_indices,
+    uint2 gid
+) {
+    uint b = gid.x;
+    uint strip = gid.y;
+    if (b >= p.bytes_per_snp || strip >= p.n_strips) return;
+
+    uint r_start = strip * p.strip_rows;
+    uint r_end = min(p.M, r_start + p.strip_rows);
+    uint bps = p.bytes_per_snp;
+    uint k_stride = p.K_pad;
+
+    float acc0[K_VAL];
+    float acc1[K_VAL];
+    float acc2[K_VAL];
+    float acc3[K_VAL];
+    for (uint c = 0u; c < K_VAL; ++c) {
+        acc0[c] = 0.0f;
+        acc1[c] = 0.0f;
+        acc2[c] = 0.0f;
+        acc3[c] = 0.0f;
+    }
+
+    ulong bps64 = ulong(bps);
+    ulong k_stride64 = ulong(k_stride);
+    ulong t_off = ulong(r_start) * k_stride64;
+
+    for (uint r = r_start; r < r_end; ++r) {
+        uint src_r = row_indices[r];
+        float4 lut = row_luts[r];
+        uint byte_u8 = uint(packed[ulong(src_r) * bps64 + ulong(b)]);
+        float z0 = decode_2bit(byte_u8 & 3u, lut);
+        float z1 = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        float z2 = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+        float z3 = decode_2bit((byte_u8 >> 6u) & 3u, lut);
+
+        device const float* t_row = t_in + t_off;
+        for (uint c = 0u; c < K_VAL; ++c) {
+            float tc = t_row[c];
+            acc0[c] = fma(z0, tc, acc0[c]);
+            acc1[c] = fma(z1, tc, acc1[c]);
+            acc2[c] = fma(z2, tc, acc2[c]);
+            acc3[c] = fma(z3, tc, acc3[c]);
+        }
+
+        t_off += k_stride64;
+    }
+
+    ulong strip_base = ulong(strip) * ulong(K_VAL);
+    for (uint c = 0u; c < K_VAL; ++c) {
+        partials_cm4[(strip_base + ulong(c)) * bps64 + ulong(b)] =
+            float4(acc0[c], acc1[c], acc2[c], acc3[c]);
+    }
+}
+
+template <uint K_VAL>
+inline void bed2bit_reduce_cm_impl(
+    device const float4*    partials_cm4,
+    device float*           y_out,
+    constant BedGemmParams& p,
+    uint b
+) {
+    if (b >= p.bytes_per_snp) return;
+    ulong bps64 = ulong(p.bytes_per_snp);
+    ulong k_pad64 = ulong(p.K_pad);
+    ulong s_base = ulong(b) * 4ul;
+
+    for (uint c = 0u; c < K_VAL; ++c) {
+        float4 sum = float4(0.0f);
+        for (uint st = 0u; st < p.n_strips; ++st) {
+            sum += partials_cm4[(ulong(st) * ulong(K_VAL) + ulong(c)) * bps64 + ulong(b)];
+        }
+        y_out[(s_base + 0ul) * k_pad64 + ulong(c)] = sum.x;
+        y_out[(s_base + 1ul) * k_pad64 + ulong(c)] = sum.y;
+        y_out[(s_base + 2ul) * k_pad64 + ulong(c)] = sum.z;
+        y_out[(s_base + 3ul) * k_pad64 + ulong(c)] = sum.w;
+    }
+    for (uint c = K_VAL; c < p.K_pad; ++c) {
+        y_out[(s_base + 0ul) * k_pad64 + ulong(c)] = 0.0f;
+        y_out[(s_base + 1ul) * k_pad64 + ulong(c)] = 0.0f;
+        y_out[(s_base + 2ul) * k_pad64 + ulong(c)] = 0.0f;
+        y_out[(s_base + 3ul) * k_pad64 + ulong(c)] = 0.0f;
+    }
+}
+
+#define DEFINE_EXACT_K_FWD_KERNELS(K_VAL, FWD_IMPL)                                         \
+kernel void bed2bit_transpose_rm_to_cm_k##K_VAL(                                            \
+    device const float* v_rm [[buffer(0)]],                                                 \
+    device float*       q_cm [[buffer(1)]],                                                 \
+    constant BedGemmParams& p [[buffer(2)]],                                                \
+    uint s [[thread_position_in_grid]]                                                      \
+) {                                                                                         \
+    bed2bit_transpose_rm_to_cm_impl<K_VAL##u>(v_rm, q_cm, p, s);                            \
+}                                                                                           \
+kernel void bed2bit_gemm_fwd_exact_k##K_VAL(                                                \
+    device const uchar*        packed      [[buffer(0)]],                                   \
+    device const float4*       row_luts    [[buffer(1)]],                                   \
+    device const float4*       q_cm4       [[buffer(2)]],                                   \
+    device float*              t_out       [[buffer(3)]],                                   \
+    constant BedGemmParams&    p           [[buffer(4)]],                                   \
+    device const uint*         row_indices [[buffer(5)]],                                   \
+    constant ExactKFwdTileParams& tp       [[buffer(6)]],                                   \
+    uint tg_id                             [[threadgroup_position_in_grid]],                \
+    uint simd_id                           [[simdgroup_index_in_threadgroup]],              \
+    uint lane                              [[thread_index_in_simdgroup]]                    \
+) {                                                                                         \
+    threadgroup float4 s_lut[4][4];                                                         \
+    threadgroup ulong s_row_off[4][4];                                                      \
+    FWD_IMPL<K_VAL##u>(packed, row_luts, q_cm4, t_out, p, row_indices, tp,                  \
+                       s_lut, s_row_off, tg_id, simd_id, lane);                             \
+}
+
+#define DEFINE_EXACT_K_ADJ_KERNELS(K_VAL)                                                   \
+kernel void bed2bit_zt_exact_k##K_VAL##_contig(                                             \
+    device const uchar*     packed       [[buffer(0)]],                                     \
+    device const float4*    row_luts     [[buffer(1)]],                                     \
+    device const float*     t_in         [[buffer(2)]],                                     \
+    device float4*          partials_cm4 [[buffer(3)]],                                     \
+    constant BedGemmParams& p            [[buffer(4)]],                                     \
+    uint2 gid                            [[thread_position_in_grid]]                        \
+) {                                                                                         \
+    bed2bit_zt_exact_k_strip_contig_impl<K_VAL##u>(packed, row_luts, t_in, partials_cm4, p, gid); \
+}                                                                                           \
+kernel void bed2bit_zt_exact_k##K_VAL##_indexed(                                            \
+    device const uchar*     packed       [[buffer(0)]],                                     \
+    device const float4*    row_luts     [[buffer(1)]],                                     \
+    device const float*     t_in         [[buffer(2)]],                                     \
+    device float4*          partials_cm4 [[buffer(3)]],                                     \
+    constant BedGemmParams& p            [[buffer(4)]],                                     \
+    device const uint*      row_indices  [[buffer(5)]],                                     \
+    uint2 gid                            [[thread_position_in_grid]]                        \
+) {                                                                                         \
+    bed2bit_zt_exact_k_strip_indexed_impl<K_VAL##u>(packed, row_luts, t_in, partials_cm4, p, row_indices, gid); \
+}                                                                                           \
+kernel void bed2bit_reduce_cm_k##K_VAL(                                                     \
+    device const float4*    partials_cm4 [[buffer(0)]],                                     \
+    device float*           y_out        [[buffer(1)]],                                     \
+    constant BedGemmParams& p            [[buffer(2)]],                                     \
+    uint b                               [[thread_position_in_grid]]                        \
+) {                                                                                         \
+    bed2bit_reduce_cm_impl<K_VAL##u>(partials_cm4, y_out, p, b);                            \
+}
+
+DEFINE_EXACT_K_FWD_KERNELS(2, bed2bit_gemm_fwd_exact_preloadq_impl)
+DEFINE_EXACT_K_FWD_KERNELS(3, bed2bit_gemm_fwd_exact_preloadq_impl)
+DEFINE_EXACT_K_FWD_KERNELS(4, bed2bit_gemm_fwd_exact_preloadq_impl)
+DEFINE_EXACT_K_FWD_KERNELS(5, bed2bit_gemm_fwd_exact_r2_impl)
+
+DEFINE_EXACT_K_ADJ_KERNELS(2)
+DEFINE_EXACT_K_ADJ_KERNELS(3)
+DEFINE_EXACT_K_ADJ_KERNELS(4)
+DEFINE_EXACT_K_ADJ_KERNELS(5)
+DEFINE_EXACT_K_ADJ_KERNELS(6)
+DEFINE_EXACT_K_ADJ_KERNELS(7)
+DEFINE_EXACT_K_ADJ_KERNELS(8)
+
+#undef DEFINE_EXACT_K_FWD_KERNELS
+#undef DEFINE_EXACT_K_ADJ_KERNELS
 
 // =============================================================================
 // 6. FvLMM Fused Row Sum-of-Squares:

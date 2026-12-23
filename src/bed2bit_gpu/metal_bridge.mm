@@ -947,6 +947,33 @@ kernel void pcg_step_update_p(
 }
 )METAL";
 
+struct ExactKFwdTileParams {
+    uint32_t b_start;
+    uint32_t b_end;
+    uint32_t acc_flag;
+    uint32_t u32_aligned;
+};
+
+constexpr uint32_t kMetalFwdL2TileBytesR4 = 16384u;
+constexpr uint32_t kMetalFwdL2TileBytesR2 = 4096u;
+
+static bool metal_exact_k_ztz_env_enabled() {
+    const char* env = std::getenv("JX_METAL_EXACT_K_ZTZ");
+    if (!env || !env[0]) return true;
+    if (env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N') {
+        return false;
+    }
+    return true;
+}
+
+static bool use_metal_exact_k_fwd(uint32_t k) {
+    return k >= 2u && k <= 5u && metal_exact_k_ztz_env_enabled();
+}
+
+static bool use_metal_exact_k_adj(uint32_t k) {
+    return k >= 2u && k <= 8u && metal_exact_k_ztz_env_enabled();
+}
+
 } // namespace
 
 struct JxMetalBed2BitCtx {
@@ -962,6 +989,11 @@ struct JxMetalBed2BitCtx {
     id<MTLComputePipelineState> pso_zt_sg16 = nil;
     id<MTLComputePipelineState> pso_zt_sg32 = nil;
     id<MTLComputePipelineState> pso_red_rm = nil;
+    id<MTLComputePipelineState> pso_tr_cm_k[4] = {nil, nil, nil, nil};
+    id<MTLComputePipelineState> pso_fwd_exact_k[4] = {nil, nil, nil, nil};
+    id<MTLComputePipelineState> pso_zt_exact_contig_k[7] = {nil, nil, nil, nil, nil, nil, nil};
+    id<MTLComputePipelineState> pso_zt_exact_indexed_k[7] = {nil, nil, nil, nil, nil, nil, nil};
+    id<MTLComputePipelineState> pso_red_cm_k[7] = {nil, nil, nil, nil, nil, nil, nil};
     id<MTLComputePipelineState> pso_sumsq_sg8 = nil;
     id<MTLComputePipelineState> pso_sumsq_sg16 = nil;
     id<MTLComputePipelineState> pso_sumsq_sg32 = nil;
@@ -1289,6 +1321,97 @@ static void metal_readback_y_f32_to_f64(
     }
 }
 
+static void encode_metal_fwd_exact_k(
+    JxMetalBed2BitCtx* ctx,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> buf_packed,
+    NSUInteger packed_off,
+    id<MTLBuffer> buf_luts,
+    NSUInteger luts_off,
+    id<MTLBuffer> buf_v_rm,
+    id<MTLBuffer> buf_q_cm,
+    id<MTLBuffer> buf_t_out,
+    id<MTLBuffer> buf_row_idx,
+    NSUInteger ridx_off,
+    const BedGemmParams& params
+) {
+    const uint32_t idx = params.K - 2u;
+    [enc setComputePipelineState:ctx->pso_tr_cm_k[idx]];
+    [enc setBuffer:buf_v_rm offset:0 atIndex:0];
+    [enc setBuffer:buf_q_cm offset:0 atIndex:1];
+    [enc setBytes:&params length:sizeof(params) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((params.padded_n + 255u) / 256u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    [enc setComputePipelineState:ctx->pso_fwd_exact_k[idx]];
+    [enc setBuffer:buf_packed offset:packed_off atIndex:0];
+    [enc setBuffer:buf_luts offset:luts_off atIndex:1];
+    [enc setBuffer:buf_q_cm offset:0 atIndex:2];
+    [enc setBuffer:buf_t_out offset:0 atIndex:3];
+    [enc setBytes:&params length:sizeof(params) atIndex:4];
+    [enc setBuffer:buf_row_idx offset:ridx_off atIndex:5];
+    const uint32_t rows_per_tg = (params.K <= 4u) ? 16u : 8u;
+    const uint32_t tile_bytes = (params.K <= 4u) ? kMetalFwdL2TileBytesR4 : kMetalFwdL2TileBytesR2;
+    const NSUInteger n_tgs = (params.M + rows_per_tg - 1u) / rows_per_tg;
+    const bool base_u32_ok = ((packed_off & 3u) == 0u) && ((params.bytes_per_snp & 3u) == 0u);
+    for (uint32_t b_start = 0u; b_start < params.bytes_per_snp; b_start += tile_bytes) {
+        ExactKFwdTileParams tp{};
+        tp.b_start = b_start;
+        tp.b_end = std::min(params.bytes_per_snp, b_start + tile_bytes);
+        tp.acc_flag = (b_start == 0u) ? 0u : 1u;
+        tp.u32_aligned = (base_u32_ok && ((b_start & 3u) == 0u)) ? 1u : 0u;
+        [enc setBytes:&tp length:sizeof(tp) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+}
+
+static void encode_metal_adj_exact_k(
+    JxMetalBed2BitCtx* ctx,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> buf_packed,
+    NSUInteger packed_off,
+    id<MTLBuffer> buf_luts,
+    NSUInteger luts_off,
+    id<MTLBuffer> buf_t_in,
+    id<MTLBuffer> buf_partials,
+    id<MTLBuffer> buf_row_idx,
+    NSUInteger ridx_off,
+    const BedGemmParams& params
+) {
+    const uint32_t idx = params.K - 2u;
+    id<MTLComputePipelineState> pso = (params.use_row_indices != 0u)
+        ? ctx->pso_zt_exact_indexed_k[idx]
+        : ctx->pso_zt_exact_contig_k[idx];
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:buf_packed offset:packed_off atIndex:0];
+    [enc setBuffer:buf_luts offset:luts_off atIndex:1];
+    [enc setBuffer:buf_t_in offset:0 atIndex:2];
+    [enc setBuffer:buf_partials offset:0 atIndex:3];
+    [enc setBytes:&params length:sizeof(params) atIndex:4];
+    if (params.use_row_indices != 0u) {
+        [enc setBuffer:buf_row_idx offset:ridx_off atIndex:5];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake((params.bytes_per_snp + 127u) / 128u, params.n_strips, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void encode_metal_red_exact_k(
+    JxMetalBed2BitCtx* ctx,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> buf_partials,
+    id<MTLBuffer> buf_y,
+    const BedGemmParams& params
+) {
+    const uint32_t idx = params.K - 2u;
+    [enc setComputePipelineState:ctx->pso_red_cm_k[idx]];
+    [enc setBuffer:buf_partials offset:0 atIndex:0];
+    [enc setBuffer:buf_y offset:0 atIndex:1];
+    [enc setBytes:&params length:sizeof(params) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((params.bytes_per_snp + 127u) / 128u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
 static int run_ztz_on_buffers(
     JxMetalBed2BitCtx* ctx,
     id<MTLBuffer> buf_packed,
@@ -1308,6 +1431,9 @@ static int run_ztz_on_buffers(
     uint32_t padded_n = bytes_per_snp * 4u;
     uint32_t k_tile = choose_k_tile(k);
     uint32_t k_pad = (k_tile == 1u) ? 1u : round_up_u32(k, k_tile);
+    const bool exact_fwd = use_metal_exact_k_fwd(k);
+    const bool exact_adj = use_metal_exact_k_adj(k);
+    const uint32_t partials_k = (k_tile == 1u) ? 1u : (exact_adj ? k : k_pad);
 
     // Cap intermediate T = Z*V scratch buffer to ~128 MiB by slab-tiling over M when needed.
     constexpr size_t MAX_T_BYTES = 128u * 1024u * 1024u;
@@ -1319,10 +1445,8 @@ static int run_ztz_on_buffers(
 
     size_t v_bytes = static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
     size_t t_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(k_pad) * sizeof(float);
-    uint32_t max_strips = choose_n_strips(slab_rows_cap, padded_n, k_pad);
-    size_t partials_bytes = (k_tile == 1u)
-        ? static_cast<size_t>(max_strips) * static_cast<size_t>(bytes_per_snp) * 4u * sizeof(float)
-        : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+    uint32_t max_strips = choose_n_strips(slab_rows_cap, padded_n, partials_k);
+    size_t partials_bytes = static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(partials_k) * sizeof(float);
     size_t y_bytes = v_bytes;
 
     if (!ensure_shared_buffer(ctx->device, ctx->buf_v, ctx->cap_v, v_bytes, err_buf, err_cap) ||
@@ -1371,6 +1495,11 @@ static int run_ztz_on_buffers(
             NSUInteger n_tgs = (params.M + simds_per_tg - 1u) / simds_per_tg;
             [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(32 * simds_per_tg, 1, 1)];
+        } else if (exact_fwd) {
+            encode_metal_fwd_exact_k(
+                ctx, enc, buf_packed, packed_off, buf_luts, luts_off,
+                ctx->buf_v, ctx->buf_partials, ctx->buf_t, buf_row_idx, ridx_off, params
+            );
         } else {
             id<MTLComputePipelineState> pso_fwd =
                 (k_tile == 8u) ? ctx->pso_fwd_sg8
@@ -1398,6 +1527,11 @@ static int run_ztz_on_buffers(
             [enc setBuffer:buf_row_idx offset:ridx_off atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 63u) / 64u, params.n_strips, 1)
                 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else if (exact_adj) {
+            encode_metal_adj_exact_k(
+                ctx, enc, buf_packed, packed_off, buf_luts, luts_off,
+                ctx->buf_t, ctx->buf_partials, buf_row_idx, ridx_off, params
+            );
         } else {
             id<MTLComputePipelineState> pso_zt =
                 (k_tile == 8u) ? ctx->pso_zt_sg8
@@ -1422,6 +1556,8 @@ static int run_ztz_on_buffers(
             [enc setBytes:&params length:sizeof(params) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 63u) / 64u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else if (exact_adj) {
+            encode_metal_red_exact_k(ctx, enc, ctx->buf_partials, ctx->buf_y, params);
         } else {
             [enc setComputePipelineState:ctx->pso_red_rm];
             [enc setBuffer:ctx->buf_partials offset:0 atIndex:0];
@@ -1437,7 +1573,7 @@ static int run_ztz_on_buffers(
     for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_rows_cap) {
         ++n_slabs;
         uint32_t cur_m = std::min(slab_rows_cap, m_rows - slab_start);
-        uint32_t n_strips = choose_n_strips(cur_m, padded_n, k_pad);
+        uint32_t n_strips = choose_n_strips(cur_m, padded_n, partials_k);
         uint32_t strip_rows = (cur_m + n_strips - 1u) / n_strips;
 
         // When contiguous (use_row_indices == 0), offset packed by slab_start * bps (multiple of 32B).
@@ -1728,6 +1864,27 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
         ctx->pso_garfield_max6_bitset = make_pso(device, lib, "garfield_max6_bitset_f32", err_buf, err_cap);
         ctx->pso_garfield_max6_blocks = make_pso(device, lib, "garfield_max6_bitset_blocks_f32", err_buf, err_cap);
         ctx->pso_garfield_max6_blocks_reduce = make_pso(device, lib, "garfield_max6_bitset_blocks_reduce_f32", err_buf, err_cap);
+        bool exact_k_ok = true;
+        for (uint32_t ek = 2u; ek <= 8u; ++ek) {
+            const uint32_t idx = ek - 2u;
+            const std::string ks = std::to_string(ek);
+            if (ek <= 5u) {
+                ctx->pso_tr_cm_k[idx] = make_pso(device, lib, ("bed2bit_transpose_rm_to_cm_k" + ks).c_str(), err_buf, err_cap);
+                ctx->pso_fwd_exact_k[idx] = make_pso(device, lib, ("bed2bit_gemm_fwd_exact_k" + ks).c_str(), err_buf, err_cap);
+                if (!ctx->pso_tr_cm_k[idx] || !ctx->pso_fwd_exact_k[idx]) {
+                    exact_k_ok = false;
+                    break;
+                }
+            }
+            ctx->pso_zt_exact_contig_k[idx] = make_pso(device, lib, ("bed2bit_zt_exact_k" + ks + "_contig").c_str(), err_buf, err_cap);
+            ctx->pso_zt_exact_indexed_k[idx] = make_pso(device, lib, ("bed2bit_zt_exact_k" + ks + "_indexed").c_str(), err_buf, err_cap);
+            ctx->pso_red_cm_k[idx] = make_pso(device, lib, ("bed2bit_reduce_cm_k" + ks).c_str(), err_buf, err_cap);
+            if (!ctx->pso_zt_exact_contig_k[idx] || !ctx->pso_zt_exact_indexed_k[idx] ||
+                !ctx->pso_red_cm_k[idx]) {
+                exact_k_ok = false;
+                break;
+            }
+        }
 
         if (!ctx->pso_gemv_k1 || !ctx->pso_fwd_sg8 || !ctx->pso_fwd_sg16 || !ctx->pso_fwd_sg32 ||
             !ctx->pso_zt_k1 || !ctx->pso_red_k1 || !ctx->pso_zt_sg8 || !ctx->pso_zt_sg16 ||
@@ -1738,7 +1895,7 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
             !ctx->pso_unpack_panel_f16 || !ctx->pso_resident_ss ||
             !ctx->pso_resident_ss_batch || !ctx->pso_resident_ss_batch_bin ||
             !ctx->pso_garfield_lut4 || !ctx->pso_garfield_max6_bitset || !ctx->pso_garfield_max6_blocks ||
-            !ctx->pso_garfield_max6_blocks_reduce) {
+            !ctx->pso_garfield_max6_blocks_reduce || !exact_k_ok) {
             delete ctx;
             return nullptr;
         }
@@ -1869,13 +2026,12 @@ void jx_metal_bed2bit_rsvd_scratch_peaks(
     const size_t v_bytes = static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
     const size_t y_bytes = v_bytes;
 
+    const uint32_t partials_k = (k_tile == 1u) ? 1u : (use_metal_exact_k_adj(k) ? k : k_pad);
     auto slab_t_and_partials = [&](uint32_t rows, size_t& t_bytes, size_t& partials_bytes) {
         const uint32_t slab_cap = std::min(rows, max_slab_rows);
         t_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(k_pad) * sizeof(float);
-        const uint32_t max_strips = choose_n_strips(slab_cap, padded_n, k_pad);
-        partials_bytes = (k_tile == 1u)
-            ? static_cast<size_t>(max_strips) * static_cast<size_t>(bps) * 4u * sizeof(float)
-            : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+        const uint32_t max_strips = choose_n_strips(slab_cap, padded_n, partials_k);
+        partials_bytes = static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(partials_k) * sizeof(float);
     };
 
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
@@ -4285,6 +4441,8 @@ static int run_gemm_adj_on_buffers(
     const uint32_t padded_n = bytes_per_snp * 4u;
     const uint32_t k_tile = choose_k_tile(k);
     const uint32_t k_pad = (k_tile == 1u) ? 1u : round_up_u32(k, k_tile);
+    const bool exact_adj = use_metal_exact_k_adj(k);
+    const uint32_t partials_k = (k_tile == 1u) ? 1u : (exact_adj ? k : k_pad);
 
     constexpr size_t MAX_T_BYTES = 128u * 1024u * 1024u;
     const size_t row_t_bytes = static_cast<size_t>(k_pad) * sizeof(float);
@@ -4294,10 +4452,8 @@ static int run_gemm_adj_on_buffers(
     const uint32_t slab_rows_cap = std::min(m_rows, max_slab_rows);
 
     const size_t t_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(k_pad) * sizeof(float);
-    const uint32_t max_strips = choose_n_strips(slab_rows_cap, padded_n, k_pad);
-    const size_t partials_bytes = (k_tile == 1u)
-        ? static_cast<size_t>(max_strips) * static_cast<size_t>(bytes_per_snp) * 4u * sizeof(float)
-        : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+    const uint32_t max_strips = choose_n_strips(slab_rows_cap, padded_n, partials_k);
+    const size_t partials_bytes = static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(partials_k) * sizeof(float);
     const size_t y_bytes = static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
 
     if (!ensure_shared_buffer(ctx->device, ctx->buf_t, ctx->cap_t, t_bytes, err_buf, err_cap) ||
@@ -4314,7 +4470,7 @@ static int run_gemm_adj_on_buffers(
 
     for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += slab_rows_cap) {
         const uint32_t cur_m = std::min(slab_rows_cap, m_rows - slab_start);
-        const uint32_t n_strips = choose_n_strips(cur_m, padded_n, k_pad);
+        const uint32_t n_strips = choose_n_strips(cur_m, padded_n, partials_k);
         const uint32_t strip_rows = (cur_m + n_strips - 1u) / n_strips;
 
         float* t_dst = static_cast<float*>([ctx->buf_t contents]);
@@ -4370,6 +4526,12 @@ static int run_gemm_adj_on_buffers(
             [enc setBytes:&params length:sizeof(params) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 63u) / 64u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else if (exact_adj) {
+            encode_metal_adj_exact_k(
+                ctx, enc, buf_packed, packed_off, buf_luts, luts_off,
+                ctx->buf_t, ctx->buf_partials, buf_row_idx, ridx_off, params
+            );
+            encode_metal_red_exact_k(ctx, enc, ctx->buf_partials, ctx->buf_y, params);
         } else {
             id<MTLComputePipelineState> pso_zt =
                 (k_tile == 8u) ? ctx->pso_zt_sg8
@@ -6876,6 +7038,9 @@ int jx_metal_bed2bit_pcg_resident_batch(
         const uint32_t padded_n = bytes_per_snp * 4u;
         const uint32_t k_tile = choose_k_tile(k);
         const uint32_t k_pad = (k_tile == 1u) ? 1u : round_up_u32(k, k_tile);
+        const bool exact_fwd = use_metal_exact_k_fwd(k);
+        const bool exact_adj = use_metal_exact_k_adj(k);
+        const uint32_t partials_k = (k_tile == 1u) ? 1u : (exact_adj ? k : k_pad);
 
         constexpr size_t MAX_T_BYTES = 128u * 1024u * 1024u;
         const size_t row_t_bytes = static_cast<size_t>(k_pad) * sizeof(float);
@@ -6890,10 +7055,8 @@ int jx_metal_bed2bit_pcg_resident_batch(
         const size_t vec_bytes = std::max<size_t>(mat_elems * sizeof(float), 64u);
         const size_t y_df_bytes = multi_slab ? std::max<size_t>(mat_elems * 2u * sizeof(float), 64u) : 64u;
         const size_t t_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(k_pad) * sizeof(float);
-        const uint32_t max_strips = choose_n_strips(slab_rows_cap, padded_n, k_pad);
-        const size_t partials_bytes = (k_tile == 1u)
-            ? static_cast<size_t>(max_strips) * static_cast<size_t>(bytes_per_snp) * 4u * sizeof(float)
-            : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+        const uint32_t max_strips = choose_n_strips(slab_rows_cap, padded_n, partials_k);
+        const size_t partials_bytes = static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(partials_k) * sizeof(float);
 
         const uint32_t s_blocks = std::max<uint32_t>(1u, std::min<uint32_t>(64u, (padded_n + 255u) / 256u));
         const size_t k_f32_bytes = std::max<size_t>(static_cast<size_t>(k_pad) * sizeof(float), 64u);
@@ -7067,7 +7230,7 @@ int jx_metal_bed2bit_pcg_resident_batch(
         auto encode_ztz_stages = [&](id<MTLComputeCommandEncoder> enc) {
             for (uint32_t slab_start = 0u; slab_start < mat->m_rows; slab_start += slab_rows_cap) {
                 const uint32_t cur_m = std::min(slab_rows_cap, mat->m_rows - slab_start);
-                const uint32_t n_strips = choose_n_strips(cur_m, padded_n, k_pad);
+                const uint32_t n_strips = choose_n_strips(cur_m, padded_n, partials_k);
                 const uint32_t strip_rows = (cur_m + n_strips - 1u) / n_strips;
                 BedGemmParams gp{};
                 gp.M = cur_m;
@@ -7100,6 +7263,11 @@ int jx_metal_bed2bit_pcg_resident_batch(
                     constexpr NSUInteger simds_per_tg = 4;
                     [enc dispatchThreadgroups:MTLSizeMake((cur_m + simds_per_tg - 1u) / simds_per_tg, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(32 * simds_per_tg, 1, 1)];
+                } else if (exact_fwd) {
+                    encode_metal_fwd_exact_k(
+                        ctx, enc, mat->buf_packed, packed_off, mat->buf_luts, luts_off,
+                        ctx->buf_v, ctx->buf_partials, ctx->buf_t, mat->buf_row_idx, ridx_off, gp
+                    );
                 } else {
                     id<MTLComputePipelineState> pso_fwd =
                         (k_tile == 8u) ? ctx->pso_fwd_sg8
@@ -7126,6 +7294,11 @@ int jx_metal_bed2bit_pcg_resident_batch(
                     [enc setBuffer:mat->buf_row_idx offset:ridx_off atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 63u) / 64u, n_strips, 1)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else if (exact_adj) {
+                    encode_metal_adj_exact_k(
+                        ctx, enc, mat->buf_packed, packed_off, mat->buf_luts, luts_off,
+                        ctx->buf_t, ctx->buf_partials, mat->buf_row_idx, ridx_off, gp
+                    );
                 } else {
                     id<MTLComputePipelineState> pso_zt =
                         (k_tile == 8u) ? ctx->pso_zt_sg8
@@ -7149,6 +7322,8 @@ int jx_metal_bed2bit_pcg_resident_batch(
                     [enc setBytes:&gp length:sizeof(gp) atIndex:2];
                     [enc dispatchThreadgroups:MTLSizeMake((bytes_per_snp + 63u) / 64u, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else if (exact_adj) {
+                    encode_metal_red_exact_k(ctx, enc, ctx->buf_partials, ctx->buf_y, gp);
                 } else {
                     [enc setComputePipelineState:ctx->pso_red_rm];
                     [enc setBuffer:ctx->buf_partials offset:0 atIndex:0];

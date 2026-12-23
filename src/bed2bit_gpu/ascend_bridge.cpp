@@ -1022,24 +1022,84 @@ bool parse_ascend_pcg_fused_refine_env() {
 }
 
 
-// Fused AI Vector Core Z^T(Z*V) kernels excel when V fits comfortably in L2
-// cache (small-to-medium N). For very wide sample matrices (N > 65,536, e.g.
-// 500k cohorts), unpacking a slab once into HBM and running Cube aclnnMm for
-// both forward and adjoint avoids repeated Vector unpack & L2 thrashing.
+int parse_ascend_bool_override_env(const char* name) {
+    const char* raw = std::getenv(name);
+    if (!raw || raw[0] == '\0') {
+        return -1;
+    }
+    if (raw[0] == '0' || raw[0] == 'f' || raw[0] == 'F' || raw[0] == 'n' || raw[0] == 'N') {
+        return 0;
+    }
+    if (raw[0] == '1' || raw[0] == 't' || raw[0] == 'T' || raw[0] == 'y' || raw[0] == 'Y') {
+        return 1;
+    }
+    return -1;
+}
+
+// Ascend 910B3 A/B measurements show the Vector-vs-Cube crossover is driven by
+// 16x FP32 panel materialization overhead at large N vs Cube throughput at small N:
+// - N < 65,536: Cube aclnnMm beats Vector fused across K = 1..16 (even K=1: 21.9ms vs 32.2ms).
+// - N >= 65,536: Fused Vector avoids huge FP32 HBM panels and wins for K <= 5.
 bool should_use_ascend_fused_ztz(const AscendApi& api, uint32_t n, uint32_t k) {
     if (!api.has_ztz_fused_kernels || k == 0u || k > 16u) {
         return false;
     }
-    if (const char* raw = std::getenv("JX_ASCEND_FUSED_ZTZ")) {
-        if (raw[0] == '0' || raw[0] == 'f' || raw[0] == 'F' || raw[0] == 'n' || raw[0] == 'N') {
-            return false;
-        }
-        if (raw[0] == '1' || raw[0] == 't' || raw[0] == 'T' || raw[0] == 'y' || raw[0] == 'Y') {
-            return true;
-        }
+    const int ov = parse_ascend_bool_override_env("JX_ASCEND_FUSED_ZTZ");
+    if (ov >= 0) {
+        return ov != 0;
     }
-    constexpr uint32_t ASCEND_FUSED_ZTZ_MAX_N = 65536u;
-    return n <= ASCEND_FUSED_ZTZ_MAX_N;
+    return (n >= 65536u && k <= 5u);
+}
+
+// Standalone fused 2-bit Forward (gemm_fwd / gemm_fwd_resident_slice):
+// - N < 65,536: K == 1 wins (+24%..+26%); K >= 2 uses Cube aclnnMm.
+// - N >= 65,536: K <= 5 wins (+21%..+79%) while eliminating 16x FP32 panel HBM.
+bool should_use_ascend_fused_fwd(const AscendApi& api, uint32_t n, uint32_t k) {
+    if (!api.has_ztz_fused_kernels || k == 0u || k > 16u) {
+        return false;
+    }
+    const int ov = parse_ascend_bool_override_env("JX_ASCEND_FUSED_STANDALONE");
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    if (n < 65536u) {
+        return k == 1u;
+    }
+    return k <= 5u;
+}
+
+// Standalone fused 2-bit Adjoint (gemm_adj_chunk / gemm_adj_resident_slice):
+// - N >= 262,144: wins across K <= 16 (+69%..+385%) with 10x..350x less staging HBM.
+// - 65,536 <= N < 262,144: wins across K <= 8 (+117%..+250%).
+// - N < 65,536: Cube aclnnMm is faster by default (tight-budget fallback is handled
+//   in run_gemm_adj_slabs_locked when Cube panel exceeds staging_budget_cap_bytes).
+bool should_use_ascend_fused_adj(const AscendApi& api, uint32_t n, uint32_t k) {
+    if (!api.has_ztz_fused_kernels || k == 0u || k > 16u) {
+        return false;
+    }
+    const int ov = parse_ascend_bool_override_env("JX_ASCEND_FUSED_STANDALONE");
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    if (n >= 262144u) {
+        return k <= 16u;
+    }
+    if (n >= 65536u) {
+        return k <= 8u;
+    }
+    return false;
+}
+
+// Only allocate/upload column-major rhs->buf_cm when fused Forward can actually use it.
+bool should_prepare_ascend_rhs_cm(const AscendApi& api, uint32_t n, uint32_t k) {
+    if (!api.has_ztz_fused_kernels || k < 2u || k > 16u) {
+        return false;
+    }
+    const int ov = parse_ascend_bool_override_env("JX_ASCEND_FUSED_STANDALONE");
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    return (n >= 65536u && k <= 5u);
 }
 
 void write_err(char* buf, size_t cap, const std::string& msg) {
@@ -1996,6 +2056,7 @@ struct JxAscendRhsColStrip {
 struct JxAscendRhsMatrix {
     JxAscendBed2BitCtx* ctx = nullptr;
     void* buf = nullptr;
+    void* buf_cm = nullptr; // Pre-transposed [k, n] for zero-transpose fused Fwd (k = 2..16)
     uint64_t version_id = 0;
     uint32_t n = 0;
     uint32_t k = 0;
@@ -2447,7 +2508,8 @@ static int run_ztz_stream_slabs_locked(
                 + static_cast<uint64_t>(ctx->cap_panel_fp16)
                 + static_cast<uint64_t>(ctx->cap_out)
                 + static_cast<uint64_t>(ctx->cap_d_vec)
-                + static_cast<uint64_t>(ctx->cap_grm_out);
+                + static_cast<uint64_t>(ctx->cap_grm_out)
+                + static_cast<uint64_t>(ctx->fvlmm_merged_rhs.cap);
             const uint64_t packed_need = use_stream_fused_ztz
                 ? non_ws_min_cap(ctx->cap_packed, packed_slab_bytes)
                 : static_cast<uint64_t>(ctx->cap_packed);
@@ -2708,6 +2770,7 @@ static int run_ztz_stream_slabs_locked(
             + static_cast<uint64_t>(ctx->cap_out)
             + static_cast<uint64_t>(ctx->cap_d_vec)
             + static_cast<uint64_t>(ctx->cap_grm_out)
+            + static_cast<uint64_t>(ctx->fvlmm_merged_rhs.cap)
             + dense_bytes;
         const uint64_t min_panel = !resident_dense_f32
             ? non_ws_min_cap(ctx->cap_panel, panel_bytes)
@@ -3031,6 +3094,307 @@ static int run_gemm_adj_slabs_locked(
     if (!check_stream_usable(ctx->stream_poisoned, "gemm_adj", err_buf, err_cap)) {
         return -2;
     }
+    const int standalone_ov = parse_ascend_bool_override_env("JX_ASCEND_FUSED_STANDALONE");
+    bool allow_fused_adj = should_use_ascend_fused_adj(api, n, k);
+    // Tight-budget fallback: when Cube is preferred for speed (e.g. N < 65,536) but its
+    // FP32 panel exceeds staging_budget_cap_bytes, fall back to fused Adj instead of OOM.
+    if (!allow_fused_adj &&
+        standalone_ov != 0 &&
+        staging_budget_cap_bytes > 0u &&
+        resident_dense_f32 == nullptr &&
+        api.has_ztz_fused_kernels &&
+        k >= 1u && k <= 16u) {
+        const uint32_t cube_slab_cap = std::min(m_rows, choose_panel_slab_rows(n, sizeof(float)));
+        const size_t cube_panel_bytes = static_cast<size_t>(cube_slab_cap) * static_cast<size_t>(n) * sizeof(float);
+        const bool cube_use_hbm_unpack = (
+            resident_hbm_packed != nullptr &&
+            resident_hbm_packed->d_packed != nullptr &&
+            resident_hbm_packed->d_luts != nullptr &&
+            api.has_unpack_kernel
+        );
+        const bool cube_use_stream_unpack = (!cube_use_hbm_unpack && api.has_unpack_kernel);
+        const size_t cube_packed_bytes = static_cast<size_t>(cube_slab_cap) * static_cast<size_t>(bytes_per_snp);
+        const size_t cube_luts_bytes = static_cast<size_t>(cube_slab_cap) * 4u * sizeof(float);
+        const size_t cube_t_bytes = static_cast<size_t>(cube_slab_cap) * static_cast<size_t>(k) * sizeof(float);
+        const size_t cube_y_bytes = static_cast<size_t>(n) * static_cast<size_t>(k) * sizeof(float);
+        auto min_cap = [](size_t cur_cap, size_t need) -> uint64_t {
+            return static_cast<uint64_t>(std::max(cur_cap, std::max<size_t>(need, 64u)));
+        };
+        const uint64_t cube_min_non_ws =
+            static_cast<uint64_t>(ctx->cap_panel_fp16)
+            + static_cast<uint64_t>(ctx->cap_v)
+            + static_cast<uint64_t>(ctx->cap_out)
+            + static_cast<uint64_t>(ctx->cap_d_vec)
+            + static_cast<uint64_t>(ctx->cap_grm_out)
+            + static_cast<uint64_t>(ctx->fvlmm_merged_rhs.cap)
+            + min_cap(ctx->cap_panel, cube_panel_bytes)
+            + (cube_use_stream_unpack ? min_cap(ctx->cap_packed, cube_packed_bytes) : static_cast<uint64_t>(ctx->cap_packed))
+            + (cube_use_stream_unpack ? min_cap(ctx->cap_luts, cube_luts_bytes) : static_cast<uint64_t>(ctx->cap_luts))
+            + min_cap(ctx->cap_t, cube_t_bytes)
+            + min_cap(ctx->cap_y, cube_y_bytes);
+        if (cube_min_non_ws > staging_budget_cap_bytes) {
+            allow_fused_adj = true;
+        }
+    }
+    const bool use_resident_fused_adj = (
+        resident_dense_f32 == nullptr &&
+        resident_hbm_packed != nullptr &&
+        resident_hbm_packed->d_packed != nullptr &&
+        resident_hbm_packed->d_luts != nullptr &&
+        allow_fused_adj
+    );
+    const bool use_stream_fused_adj = (
+        resident_dense_f32 == nullptr &&
+        !use_resident_fused_adj &&
+        packed != nullptr &&
+        lut4 != nullptr &&
+        allow_fused_adj
+    );
+    if (use_resident_fused_adj || use_stream_fused_adj) {
+        const uint32_t blocks = parse_ascend_unpack_blocks_env();
+        constexpr size_t MAX_FUSED_T_BYTES = 16u * 1024u * 1024u;
+        constexpr size_t MAX_STREAM_FUSED_PACKED_BYTES = 32u * 1024u * 1024u;
+        const size_t row_t_bytes = static_cast<size_t>(k) * sizeof(float);
+        uint32_t fused_slab_cap = m_rows;
+        if (use_resident_fused_adj) {
+            fused_slab_cap = std::min<uint32_t>(
+                m_rows,
+                static_cast<uint32_t>(std::max<size_t>(1024u, MAX_FUSED_T_BYTES / std::max<size_t>(row_t_bytes, 4u)))
+            );
+        } else {
+            const size_t max_rows_by_packed = std::max<size_t>(
+                64u,
+                MAX_STREAM_FUSED_PACKED_BYTES / std::max<size_t>(bytes_per_snp, 1u)
+            );
+            const size_t max_rows_by_t = std::max<size_t>(
+                64u,
+                MAX_FUSED_T_BYTES / std::max<size_t>(row_t_bytes, 4u)
+            );
+            fused_slab_cap = std::min<uint32_t>(m_rows, static_cast<uint32_t>(std::min(max_rows_by_packed, max_rows_by_t)));
+        }
+        const size_t y_bytes = static_cast<size_t>(n) * static_cast<size_t>(k) * sizeof(float);
+        size_t t_bytes = static_cast<size_t>(fused_slab_cap) * row_t_bytes;
+        size_t packed_slab_bytes = use_stream_fused_adj
+            ? static_cast<size_t>(fused_slab_cap) * static_cast<size_t>(bytes_per_snp)
+            : 0u;
+        size_t luts_slab_bytes = use_stream_fused_adj
+            ? static_cast<size_t>(fused_slab_cap) * 4u * sizeof(float)
+            : 0u;
+        auto non_ws_min_cap = [](size_t cur_cap, size_t need_bytes) -> uint64_t {
+            return static_cast<uint64_t>(std::max(cur_cap, std::max<size_t>(need_bytes, 64u)));
+        };
+        auto min_non_ws_fused = [&]() -> uint64_t {
+            const uint64_t fixed_non_ws = static_cast<uint64_t>(ctx->cap_panel)
+                + static_cast<uint64_t>(ctx->cap_panel_fp16)
+                + static_cast<uint64_t>(ctx->cap_v)
+                + static_cast<uint64_t>(ctx->cap_out)
+                + static_cast<uint64_t>(ctx->cap_d_vec)
+                + static_cast<uint64_t>(ctx->cap_grm_out)
+                + static_cast<uint64_t>(ctx->fvlmm_merged_rhs.cap);
+            const uint64_t packed_need = use_stream_fused_adj
+                ? non_ws_min_cap(ctx->cap_packed, packed_slab_bytes)
+                : static_cast<uint64_t>(ctx->cap_packed);
+            const uint64_t luts_need = use_stream_fused_adj
+                ? non_ws_min_cap(ctx->cap_luts, luts_slab_bytes)
+                : static_cast<uint64_t>(ctx->cap_luts);
+            return fixed_non_ws
+                + packed_need
+                + luts_need
+                + non_ws_min_cap(ctx->cap_t, t_bytes)
+                + non_ws_min_cap(ctx->cap_y, y_bytes);
+        };
+        bool fused_budget_ok = true;
+        if (staging_budget_cap_bytes > 0u) {
+            uint64_t min_non_ws = min_non_ws_fused();
+            if (use_resident_fused_adj) {
+                if (min_non_ws > staging_budget_cap_bytes && fused_slab_cap > 4096u) {
+                    fused_slab_cap = std::min<uint32_t>(m_rows, 4096u);
+                    t_bytes = static_cast<size_t>(fused_slab_cap) * row_t_bytes;
+                    min_non_ws = min_non_ws_fused();
+                }
+            } else {
+                while (min_non_ws > staging_budget_cap_bytes && fused_slab_cap > 64u) {
+                    fused_slab_cap = std::max<uint32_t>(64u, fused_slab_cap / 2u);
+                    t_bytes = static_cast<size_t>(fused_slab_cap) * row_t_bytes;
+                    packed_slab_bytes = static_cast<size_t>(fused_slab_cap) * static_cast<size_t>(bytes_per_snp);
+                    luts_slab_bytes = static_cast<size_t>(fused_slab_cap) * 4u * sizeof(float);
+                    min_non_ws = min_non_ws_fused();
+                }
+            }
+            if (min_non_ws > staging_budget_cap_bytes) {
+                if (use_stream_fused_adj) {
+                    fused_budget_ok = false;
+                } else {
+                    write_err(err_buf, err_cap, "Ascend device staging exceeds approved memory budget");
+                    return -4;
+                }
+            }
+            if (fused_budget_ok && ctx->buf_workspace != nullptr &&
+                static_cast<uint64_t>(ctx->cap_workspace) > staging_budget_cap_bytes - min_non_ws) {
+                if (!free_workspace_locked(api, ctx, "sync before fused gemm_adj workspace shrink", err_buf, err_cap)) {
+                    return -4;
+                }
+            }
+        }
+        if (fused_budget_ok) {
+            auto ensure_fused_buf = [&](void*& ptr, size_t& cap, size_t need) -> bool {
+                size_t max_cap = 0u;
+                if (staging_budget_cap_bytes > 0u) {
+                    const uint64_t other_min = min_non_ws_fused() - non_ws_min_cap(cap, need)
+                        + static_cast<uint64_t>(ctx->cap_workspace);
+                    if (other_min >= staging_budget_cap_bytes) {
+                        write_err(err_buf, err_cap, "Ascend device staging exceeds approved memory budget");
+                        return false;
+                    }
+                    max_cap = static_cast<size_t>(std::min<uint64_t>(staging_budget_cap_bytes - other_min, SIZE_MAX));
+                }
+                return ensure_device_buffer(api, ctx->device_id, ptr, cap, need, err_buf, err_cap, max_cap);
+            };
+            if (!ensure_fused_buf(ctx->buf_t, ctx->cap_t, t_bytes) ||
+                !ensure_fused_buf(ctx->buf_y, ctx->cap_y, y_bytes) ||
+                !ensure_pinned_host_buffer(api, ctx->host_t, ctx->cap_host_t, t_bytes, err_buf, err_cap) ||
+                !ensure_pinned_host_buffer(api, ctx->host_y, ctx->cap_host_y, y_bytes, err_buf, err_cap)) {
+                return -4;
+            }
+            if (use_stream_fused_adj) {
+                if (!ensure_fused_buf(ctx->buf_packed, ctx->cap_packed, packed_slab_bytes) ||
+                    !ensure_fused_buf(ctx->buf_luts, ctx->cap_luts, luts_slab_bytes) ||
+                    !ensure_pinned_host_buffer(api, ctx->host_packed, ctx->cap_host_packed, packed_slab_bytes, err_buf, err_cap) ||
+                    !ensure_pinned_host_buffer(api, ctx->host_luts, ctx->cap_host_luts, luts_slab_bytes, err_buf, err_cap)) {
+                    return -4;
+                }
+            }
+
+            for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += fused_slab_cap) {
+                const uint32_t cur_m = std::min(fused_slab_cap, m_rows - slab_start);
+                const size_t cur_t_bytes = static_cast<size_t>(cur_m) * row_t_bytes;
+                if (slab_start > 0u) {
+                    // Ensure previous slab finished reading pinned host staging buffers before reuse.
+                    if (!sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync fused gemm_adj slab", err_buf, err_cap)) {
+                        return -8;
+                    }
+                }
+                float* host_t_cm = static_cast<float*>(ctx->host_t);
+                const float* t_slab_src = t_rm + static_cast<size_t>(slab_start) * static_cast<size_t>(k);
+                if (k == 1u) {
+                    std::memcpy(host_t_cm, t_slab_src, cur_t_bytes);
+                } else {
+                    for (uint32_t r = 0u; r < cur_m; ++r) {
+                        const float* src_row = t_slab_src + static_cast<size_t>(r) * static_cast<size_t>(k);
+                        for (uint32_t c = 0u; c < k; ++c) {
+                            host_t_cm[static_cast<size_t>(c) * static_cast<size_t>(cur_m) + static_cast<size_t>(r)] = src_row[c];
+                        }
+                    }
+                }
+                if (!check_acl(
+                        api.rtMemcpyAsync(ctx->buf_t, cur_t_bytes, ctx->host_t, cur_t_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream),
+                        "H2D T in fused gemm_adj", err_buf, err_cap)) {
+                    drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+                    return -5;
+                }
+
+                const uint8_t* d_packed = nullptr;
+                const float* d_luts = nullptr;
+                const uint32_t* d_ridx = nullptr;
+                uint32_t kernel_row_start = base_row_start + slab_start;
+                if (use_resident_fused_adj) {
+                    d_packed = static_cast<const uint8_t*>(resident_hbm_packed->d_packed);
+                    d_luts = static_cast<const float*>(resident_hbm_packed->d_luts);
+                    d_ridx = static_cast<const uint32_t*>(resident_hbm_packed->d_row_idx);
+                } else {
+                    const uint32_t abs_slab_start = base_row_start + slab_start;
+                    const size_t cur_packed_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(bytes_per_snp);
+                    const size_t cur_luts_bytes = static_cast<size_t>(cur_m) * 4u * sizeof(float);
+                    if (!row_indices) {
+                        std::memcpy(
+                            ctx->host_packed,
+                            packed + static_cast<size_t>(abs_slab_start) * static_cast<size_t>(bytes_per_snp),
+                            cur_packed_bytes
+                        );
+                    } else {
+                        uint8_t* dst = static_cast<uint8_t*>(ctx->host_packed);
+                        for (uint32_t r = 0u; r < cur_m; ++r) {
+                            const uint32_t src_r = row_indices[abs_slab_start + r];
+                            std::memcpy(
+                                dst + static_cast<size_t>(r) * static_cast<size_t>(bytes_per_snp),
+                                packed + static_cast<size_t>(src_r) * static_cast<size_t>(bytes_per_snp),
+                                bytes_per_snp
+                            );
+                        }
+                    }
+                    std::memcpy(
+                        ctx->host_luts,
+                        lut4 + static_cast<size_t>(abs_slab_start) * 4u,
+                        cur_luts_bytes
+                    );
+                    if (!check_acl(
+                            api.rtMemcpyAsync(ctx->buf_packed, cur_packed_bytes, ctx->host_packed, cur_packed_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream),
+                            "H2D packed in stream fused gemm_adj", err_buf, err_cap) ||
+                        !check_acl(
+                            api.rtMemcpyAsync(ctx->buf_luts, cur_luts_bytes, ctx->host_luts, cur_luts_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream),
+                            "H2D luts in stream fused gemm_adj", err_buf, err_cap)) {
+                        drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+                        return -5;
+                    }
+                    d_packed = static_cast<const uint8_t*>(ctx->buf_packed);
+                    d_luts = static_cast<const float*>(ctx->buf_luts);
+                    d_ridx = nullptr;
+                    kernel_row_start = 0u;
+                }
+                const uint32_t adj_accumulate = (slab_start > 0u) ? 1u : 0u;
+                const int arc = api.bed2bitGemmAdjF32(
+                    ctx->stream, d_packed, d_luts, d_ridx,
+                    static_cast<const float*>(ctx->buf_t),
+                    static_cast<float*>(ctx->buf_y),
+                    kernel_row_start, cur_m, n, k, bytes_per_snp, blocks, adj_accumulate
+                );
+                if (arc != 0) {
+                    drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+                    write_err(err_buf, err_cap, "Ascend C fused gemm_adj kernel failed (rc=" + std::to_string(arc) + ")");
+                    return -7;
+                }
+            }
+
+            if (!check_acl(
+                    api.rtMemcpyAsync(ctx->host_y, y_bytes, ctx->buf_y, y_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream),
+                    "D2H Y in fused gemm_adj", err_buf, err_cap)) {
+                drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+                return -8;
+            }
+            if (!sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync D2H Y in fused gemm_adj", err_buf, err_cap)) {
+                return -8;
+            }
+            const float* y_src = static_cast<const float*>(ctx->host_y);
+            const bool write_overwrite = (accumulate_into_out == 0u);
+            if (k == 1u) {
+                if (write_overwrite) {
+                    for (uint32_t s = 0u; s < n; ++s) {
+                        out_y_f64[s] = static_cast<double>(y_src[s]);
+                    }
+                } else {
+                    for (uint32_t s = 0u; s < n; ++s) {
+                        out_y_f64[s] += static_cast<double>(y_src[s]);
+                    }
+                }
+            } else if (write_overwrite) {
+                for (uint32_t s = 0u; s < n; ++s) {
+                    double* dst_row = out_y_f64 + static_cast<size_t>(s) * static_cast<size_t>(k);
+                    for (uint32_t c = 0u; c < k; ++c) {
+                        dst_row[c] = static_cast<double>(y_src[static_cast<size_t>(c) * static_cast<size_t>(n) + static_cast<size_t>(s)]);
+                    }
+                }
+            } else {
+                for (uint32_t s = 0u; s < n; ++s) {
+                    double* dst_row = out_y_f64 + static_cast<size_t>(s) * static_cast<size_t>(k);
+                    for (uint32_t c = 0u; c < k; ++c) {
+                        dst_row[c] += static_cast<double>(y_src[static_cast<size_t>(c) * static_cast<size_t>(n) + static_cast<size_t>(s)]);
+                    }
+                }
+            }
+            return 0;
+        }
+    }
+
     const bool use_hbm_unpack = (
         resident_dense_f32 == nullptr &&
         resident_hbm_packed != nullptr &&
@@ -3063,6 +3427,7 @@ static int run_gemm_adj_slabs_locked(
             + static_cast<uint64_t>(ctx->cap_out)
             + static_cast<uint64_t>(ctx->cap_d_vec)
             + static_cast<uint64_t>(ctx->cap_grm_out)
+            + static_cast<uint64_t>(ctx->fvlmm_merged_rhs.cap)
             + dense_bytes;
         const uint64_t min_panel = !resident_dense_f32
             ? non_ws_min_cap(ctx->cap_panel, panel_bytes)
@@ -4150,10 +4515,43 @@ JxAscendRhsMatrix* jx_ascend_bed2bit_prepare_rhs(
         return nullptr;
     }
 
+    void* d_buf_cm = nullptr;
+    if (should_prepare_ascend_rhs_cm(api, n, k)) {
+        const float* cm_src = rhs_data;
+        std::vector<float> host_cm;
+        if (rhs_is_transposed == 0u) {
+            host_cm.resize(total_elems);
+            for (uint32_t row = 0u; row < n; ++row) {
+                const float* src_row = host_buf.data() + static_cast<size_t>(row) * static_cast<size_t>(k);
+                for (uint32_t col = 0u; col < k; ++col) {
+                    host_cm[static_cast<size_t>(col) * static_cast<size_t>(n) + static_cast<size_t>(row)] = src_row[col];
+                }
+            }
+            cm_src = host_cm.data();
+        }
+        bool cm_ok = false;
+        {
+            std::lock_guard<std::mutex> alloc_lock(ascend_device_alloc_mutex(ctx->device_id));
+            if (ascend_check_hbm_budget_delta(api, rhs_alloc_bytes, nullptr, 0u) &&
+                api.rtMalloc(&d_buf_cm, rhs_alloc_bytes, ACL_MEM_MALLOC_HUGE_FIRST) == ACL_SUCCESS) {
+                cm_ok = true;
+            }
+        }
+        if (cm_ok) {
+            if (api.rtMemcpy(d_buf_cm, total_bytes, cm_src, total_bytes, ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS) {
+                (void)api.rtFree(d_buf_cm);
+                d_buf_cm = nullptr;
+            }
+        } else {
+            d_buf_cm = nullptr;
+        }
+    }
+
     static std::atomic<uint64_t> next_rhs_version{1u};
     auto* mat = new JxAscendRhsMatrix();
     mat->ctx = ctx;
     mat->buf = d_buf;
+    mat->buf_cm = d_buf_cm;
     mat->version_id = next_rhs_version.fetch_add(1u, std::memory_order_relaxed);
     mat->n = n;
     mat->k = k;
@@ -4208,11 +4606,12 @@ JxAscendRhsMatrix* jx_ascend_bed2bit_prepare_rhs(
 void jx_ascend_bed2bit_destroy_rhs(JxAscendRhsMatrix* rhs) {
     if (!rhs) return;
     const AscendApi& api = load_ascend_api();
-    if (api.available && rhs->buf && rhs->ctx && rhs->ctx->acl_ctx) {
+    if (api.available && (rhs->buf || rhs->buf_cm) && rhs->ctx && rhs->ctx->acl_ctx) {
         std::lock_guard<std::mutex> lock(rhs->ctx->staging_mu);
         if (!rhs->ctx->stream_poisoned && !rhs->ctx->async_cleanup_failed &&
             api.rtSetCurrentContext(rhs->ctx->acl_ctx) == ACL_SUCCESS) {
-            (void)api.rtFree(rhs->buf);
+            if (rhs->buf) (void)api.rtFree(rhs->buf);
+            if (rhs->buf_cm) (void)api.rtFree(rhs->buf_cm);
         }
     }
     delete rhs;
@@ -5597,6 +5996,97 @@ int jx_ascend_bed2bit_gemm_fwd(
     if (!bind_ctx(api, ctx, err_buf, err_cap)) return -2;
     if (!check_stream_usable(ctx->stream_poisoned, "gemm_fwd", err_buf, err_cap)) return -2;
 
+    const void* rhs_v_cm = (rhs->k == 1u) ? rhs->buf : rhs->buf_cm;
+    if (rhs_v_cm != nullptr && should_use_ascend_fused_fwd(api, n, rhs->k)) {
+        const uint32_t blocks = parse_ascend_unpack_blocks_env();
+        constexpr size_t MAX_STREAM_FUSED_PACKED_BYTES = 32u * 1024u * 1024u;
+        constexpr size_t MAX_FUSED_OUT_BYTES = 16u * 1024u * 1024u;
+        const size_t row_out_bytes = static_cast<size_t>(rhs->k) * sizeof(float);
+        const size_t max_rows_by_packed = std::max<size_t>(64u, MAX_STREAM_FUSED_PACKED_BYTES / std::max<size_t>(bytes_per_snp, 1u));
+        const size_t max_rows_by_out = std::max<size_t>(64u, MAX_FUSED_OUT_BYTES / std::max<size_t>(row_out_bytes, 4u));
+        const uint32_t fused_slab_cap = std::min<uint32_t>(m_rows, static_cast<uint32_t>(std::min(max_rows_by_packed, max_rows_by_out)));
+        const size_t packed_slab_bytes = static_cast<size_t>(fused_slab_cap) * static_cast<size_t>(bytes_per_snp);
+        const size_t luts_slab_bytes = static_cast<size_t>(fused_slab_cap) * 4u * sizeof(float);
+        const size_t out_slab_bytes = static_cast<size_t>(fused_slab_cap) * row_out_bytes;
+        if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_packed, ctx->cap_packed, packed_slab_bytes, err_buf, err_cap) ||
+            !ensure_device_buffer(api, ctx->device_id, ctx->buf_luts, ctx->cap_luts, luts_slab_bytes, err_buf, err_cap) ||
+            !ensure_device_buffer(api, ctx->device_id, ctx->buf_out, ctx->cap_out, out_slab_bytes, err_buf, err_cap) ||
+            !ensure_pinned_host_buffer(api, ctx->host_packed, ctx->cap_host_packed, packed_slab_bytes, err_buf, err_cap) ||
+            !ensure_pinned_host_buffer(api, ctx->host_luts, ctx->cap_host_luts, luts_slab_bytes, err_buf, err_cap) ||
+            !ensure_pinned_host_buffer(api, ctx->host_y, ctx->cap_host_y, out_slab_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+        for (uint32_t slab_start = 0u; slab_start < m_rows; slab_start += fused_slab_cap) {
+            const uint32_t cur_m = std::min(fused_slab_cap, m_rows - slab_start);
+            const size_t cur_packed_bytes = static_cast<size_t>(cur_m) * static_cast<size_t>(bytes_per_snp);
+            const size_t cur_luts_bytes = static_cast<size_t>(cur_m) * 4u * sizeof(float);
+            const size_t cur_out_bytes = static_cast<size_t>(cur_m) * row_out_bytes;
+            if (!row_indices) {
+                std::memcpy(
+                    ctx->host_packed,
+                    packed + static_cast<size_t>(slab_start) * static_cast<size_t>(bytes_per_snp),
+                    cur_packed_bytes
+                );
+            } else {
+                uint8_t* dst = static_cast<uint8_t*>(ctx->host_packed);
+                for (uint32_t r = 0u; r < cur_m; ++r) {
+                    const uint32_t src_r = row_indices[slab_start + r];
+                    std::memcpy(
+                        dst + static_cast<size_t>(r) * static_cast<size_t>(bytes_per_snp),
+                        packed + static_cast<size_t>(src_r) * static_cast<size_t>(bytes_per_snp),
+                        bytes_per_snp
+                    );
+                }
+            }
+            std::memcpy(ctx->host_luts, lut4 + static_cast<size_t>(slab_start) * 4u, cur_luts_bytes);
+            if (!check_acl(
+                    api.rtMemcpyAsync(ctx->buf_packed, cur_packed_bytes, ctx->host_packed, cur_packed_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream),
+                    "H2D packed in fused gemm_fwd", err_buf, err_cap) ||
+                !check_acl(
+                    api.rtMemcpyAsync(ctx->buf_luts, cur_luts_bytes, ctx->host_luts, cur_luts_bytes, ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream),
+                    "H2D luts in fused gemm_fwd", err_buf, err_cap)) {
+                drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+                return -5;
+            }
+            const int frc = api.bed2bitGemmFwdF32(
+                ctx->stream,
+                static_cast<const uint8_t*>(ctx->buf_packed),
+                static_cast<const float*>(ctx->buf_luts),
+                nullptr,
+                static_cast<const float*>(rhs_v_cm),
+                static_cast<float*>(ctx->buf_out),
+                0u, cur_m, n, rhs->k, bytes_per_snp, blocks
+            );
+            if (frc != 0) {
+                drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+                write_err(err_buf, err_cap, "Ascend C fused gemm_fwd kernel failed (rc=" + std::to_string(frc) + ")");
+                return -7;
+            }
+            if (!check_acl(
+                    api.rtMemcpyAsync(ctx->host_y, cur_out_bytes, ctx->buf_out, cur_out_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream),
+                    "D2H out in fused gemm_fwd", err_buf, err_cap)) {
+                drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+                return -7;
+            }
+            if (!sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync fused gemm_fwd", err_buf, err_cap)) {
+                return -7;
+            }
+            const float* out_cm = static_cast<const float*>(ctx->host_y);
+            float* out_dst = out_y + static_cast<size_t>(slab_start) * static_cast<size_t>(rhs->k);
+            if (rhs->k == 1u) {
+                std::memcpy(out_dst, out_cm, cur_out_bytes);
+            } else {
+                for (uint32_t r = 0u; r < cur_m; ++r) {
+                    float* dst_row = out_dst + static_cast<size_t>(r) * static_cast<size_t>(rhs->k);
+                    for (uint32_t c = 0u; c < rhs->k; ++c) {
+                        dst_row[c] = out_cm[static_cast<size_t>(c) * static_cast<size_t>(cur_m) + static_cast<size_t>(r)];
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
     const bool use_stream_unpack = api.has_unpack_kernel;
     const uint32_t unpack_blocks = use_stream_unpack ? parse_ascend_unpack_blocks_env() : 0u;
     const uint32_t slab_cap = std::min(m_rows, choose_panel_slab_rows(n, sizeof(float)));
@@ -5760,6 +6250,66 @@ int jx_ascend_bed2bit_gemm_fwd_resident_slice(
     if (!check_stream_usable(ctx->stream_poisoned, "gemm_fwd_resident_slice", err_buf, err_cap)) return -2;
 
     maybe_materialize_dense_f32_locked(api, ctx, mat);
+
+    const void* rhs_v_cm = (rhs->k == 1u) ? rhs->buf : rhs->buf_cm;
+    if (mat->buf_dense_f32 == nullptr &&
+        mat->d_packed != nullptr &&
+        mat->d_luts != nullptr &&
+        rhs_v_cm != nullptr &&
+        should_use_ascend_fused_fwd(api, mat->n, rhs->k)) {
+        const uint32_t blocks = parse_ascend_unpack_blocks_env();
+        constexpr size_t MAX_FUSED_OUT_BYTES = 16u * 1024u * 1024u;
+        const size_t row_out_bytes = static_cast<size_t>(rhs->k) * sizeof(float);
+        const uint32_t fused_slab_cap = std::min<uint32_t>(
+            row_count,
+            static_cast<uint32_t>(std::max<size_t>(1024u, MAX_FUSED_OUT_BYTES / std::max<size_t>(row_out_bytes, 4u)))
+        );
+        const size_t out_slab_bytes = static_cast<size_t>(fused_slab_cap) * row_out_bytes;
+        if (!ensure_device_buffer(api, ctx->device_id, ctx->buf_out, ctx->cap_out, out_slab_bytes, err_buf, err_cap) ||
+            !ensure_pinned_host_buffer(api, ctx->host_y, ctx->cap_host_y, out_slab_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+        for (uint32_t s = 0u; s < row_count; s += fused_slab_cap) {
+            const uint32_t cur_m = std::min(fused_slab_cap, row_count - s);
+            const size_t cur_out_bytes = static_cast<size_t>(cur_m) * row_out_bytes;
+            const int frc = api.bed2bitGemmFwdF32(
+                ctx->stream,
+                static_cast<const uint8_t*>(mat->d_packed),
+                static_cast<const float*>(mat->d_luts),
+                static_cast<const uint32_t*>(mat->d_row_idx),
+                static_cast<const float*>(rhs_v_cm),
+                static_cast<float*>(ctx->buf_out),
+                row_start + s, cur_m, mat->n, rhs->k, mat->bytes_per_snp, blocks
+            );
+            if (frc != 0) {
+                drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+                write_err(err_buf, err_cap, "Ascend C fused gemm_fwd_resident_slice kernel failed (rc=" + std::to_string(frc) + ")");
+                return -7;
+            }
+            if (!check_acl(
+                    api.rtMemcpyAsync(ctx->host_y, cur_out_bytes, ctx->buf_out, cur_out_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream),
+                    "D2H out in fused gemm_fwd_resident_slice", err_buf, err_cap)) {
+                drain_enqueued_on_error(api, ctx->stream, ctx->stream_poisoned);
+                return -7;
+            }
+            if (!sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync fused gemm_fwd_resident_slice", err_buf, err_cap)) {
+                return -7;
+            }
+            const float* out_cm = static_cast<const float*>(ctx->host_y);
+            float* out_dst = out_y + static_cast<size_t>(s) * static_cast<size_t>(rhs->k);
+            if (rhs->k == 1u) {
+                std::memcpy(out_dst, out_cm, cur_out_bytes);
+            } else {
+                for (uint32_t r = 0u; r < cur_m; ++r) {
+                    float* dst_row = out_dst + static_cast<size_t>(r) * static_cast<size_t>(rhs->k);
+                    for (uint32_t c = 0u; c < rhs->k; ++c) {
+                        dst_row[c] = out_cm[static_cast<size_t>(c) * static_cast<size_t>(cur_m) + static_cast<size_t>(r)];
+                    }
+                }
+            }
+        }
+        return 0;
+    }
 
     const bool use_hbm_unpack = (
         mat->buf_dense_f32 == nullptr &&

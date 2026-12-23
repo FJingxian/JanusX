@@ -1374,6 +1374,14 @@ public:
                         static_cast<uint64_t>(col_start);
                     AscendC::DataCopyPad(y_cm_gm_[y_off], y_out[c * kAdjTileElems], y_copy);
                 }
+                if (accumulate_) {
+                    // out_queue_.FreeTensor only establishes MTE3 -> V sync, whereas the next
+                    // (k0 or col_byte) iteration's accumulate load issues PIPE_MTE2 DataCopyPad
+                    // into the same depth-1 UB slot. Explicitly wait MTE3 -> MTE2 to avoid
+                    // overwriting y_out while PIPE_MTE3 is still draining it to GM.
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+                }
                 out_queue_.FreeTensor(y_out);
             }
         }

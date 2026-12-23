@@ -592,10 +592,9 @@ bool ensure_pinned_host_buffer(
 // =============================================================================
 
 __device__ __forceinline__ float decode_2bit(uint32_t code, float4 lut) {
-    float v = (code == 0u) ? lut.x : lut.y;
-    v = (code == 2u) ? lut.z : v;
-    v = (code == 3u) ? lut.w : v;
-    return v;
+    const float lo = ((code & 1u) != 0u) ? lut.y : lut.x;
+    const float hi = ((code & 1u) != 0u) ? lut.w : lut.z;
+    return ((code & 2u) != 0u) ? hi : lo;
 }
 
 // 1. K = 1 Forward: t = Z @ v (128 threads = 4 warps, 1 warp per SNP row)
@@ -1015,23 +1014,28 @@ __global__ void bed2bit_gemm_fwd_warp4_preloadq(
     const float4* __restrict__ q_cm4,
     float* __restrict__ t_out,
     BedGemmParams p,
-    const uint32_t* __restrict__ row_indices
+    const uint32_t* __restrict__ row_indices,
+    uint32_t b_start,
+    uint32_t b_end,
+    uint32_t acc_flag
 ) {
+    __shared__ float4 s_lut[4][4];
+    __shared__ const uint8_t* s_row_ptr[4][4];
+
     const uint32_t warp_id = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t row_base = (blockIdx.x * 4u + warp_id) * 4u;
     if (row_base >= p.M) return;
 
     const uint32_t bps = p.bytes_per_snp;
-    const uint8_t* row_ptr[4];
-    float4 lut[4];
-    #pragma unroll
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        const uint32_t gr = min(row_base + r, p.M - 1u);
+    const uint64_t bps64 = static_cast<uint64_t>(bps);
+    if (lane < 4u) {
+        const uint32_t gr = min(row_base + lane, p.M - 1u);
         const uint32_t src_row = (p.use_row_indices != 0u) ? row_indices[gr] : gr;
-        row_ptr[r] = packed + static_cast<uint64_t>(src_row) * static_cast<uint64_t>(bps);
-        lut[r] = row_luts[gr];
+        s_row_ptr[warp_id][lane] = packed + static_cast<uint64_t>(src_row) * bps64;
+        s_lut[warp_id][lane] = row_luts[gr];
     }
+    __syncwarp();
 
     float acc[4][K_VAL];
     #pragma unroll
@@ -1042,20 +1046,71 @@ __global__ void bed2bit_gemm_fwd_warp4_preloadq(
         }
     }
 
-    for (uint32_t b = lane; b < bps; b += 32u) {
+    uint32_t b_cur = b_start;
+    const bool u32_aligned =
+        ((reinterpret_cast<uintptr_t>(packed) & 3u) == 0u) &&
+        ((bps & 3u) == 0u) &&
+        ((b_start & 3u) == 0u);
+    if (u32_aligned) {
+        const uint32_t b_vec_end = b_start + (((b_end - b_start) >> 7u) << 7u);
+        const uint32_t lane_word = lane >> 2u;
+        const uint32_t lane_shift = (lane & 3u) << 3u;
+        #pragma unroll 1
+        for (; b_cur < b_vec_end; b_cur += 128u) {
+            const uint32_t w_idx = (b_cur >> 2u) + lane;
+            uint32_t w[4];
+            #pragma unroll
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                w[r] = reinterpret_cast<const uint32_t*>(s_row_ptr[warp_id][r])[w_idx];
+            }
+            #pragma unroll 1
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t b = b_cur + (j << 5u) + lane;
+                const uint32_t src_lane = (j << 3u) | lane_word;
+                float4 q[K_VAL];
+                #pragma unroll
+                for (uint32_t c = 0u; c < K_VAL; ++c) {
+                    q[c] = q_cm4[static_cast<uint64_t>(c) * bps64 + static_cast<uint64_t>(b)];
+                }
+                #pragma unroll
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const uint32_t word = __shfl_sync(0xffffffffu, w[r], src_lane);
+                    const uint32_t byte_u8 = (word >> lane_shift) & 0xffu;
+                    const float4 lut = s_lut[warp_id][r];
+                    const float z0 = decode_2bit(byte_u8 & 3u, lut);
+                    const float z1 = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+                    const float z2 = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+                    const float z3 = decode_2bit((byte_u8 >> 6u) & 3u, lut);
+                    #pragma unroll
+                    for (uint32_t c = 0u; c < K_VAL; ++c) {
+                        float a = acc[r][c];
+                        a = fmaf(z0, q[c].x, a);
+                        a = fmaf(z1, q[c].y, a);
+                        a = fmaf(z2, q[c].z, a);
+                        a = fmaf(z3, q[c].w, a);
+                        acc[r][c] = a;
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll 1
+    for (uint32_t b = b_cur + lane; b < b_end; b += 32u) {
         float4 q[K_VAL];
         #pragma unroll
         for (uint32_t c = 0u; c < K_VAL; ++c) {
-            q[c] = q_cm4[static_cast<uint64_t>(c) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(b)];
+            q[c] = q_cm4[static_cast<uint64_t>(c) * bps64 + static_cast<uint64_t>(b)];
         }
 
         #pragma unroll
         for (uint32_t r = 0u; r < 4u; ++r) {
-            const uint32_t byte_u8 = static_cast<uint32_t>(row_ptr[r][b]);
-            const float z0 = decode_2bit(byte_u8 & 3u, lut[r]);
-            const float z1 = decode_2bit((byte_u8 >> 2u) & 3u, lut[r]);
-            const float z2 = decode_2bit((byte_u8 >> 4u) & 3u, lut[r]);
-            const float z3 = decode_2bit((byte_u8 >> 6u) & 3u, lut[r]);
+            const uint32_t byte_u8 = static_cast<uint32_t>(s_row_ptr[warp_id][r][b]);
+            const float4 lut = s_lut[warp_id][r];
+            const float z0 = decode_2bit(byte_u8 & 3u, lut);
+            const float z1 = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+            const float z2 = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+            const float z3 = decode_2bit((byte_u8 >> 6u) & 3u, lut);
             #pragma unroll
             for (uint32_t c = 0u; c < K_VAL; ++c) {
                 float a = acc[r][c];
@@ -1079,7 +1134,12 @@ __global__ void bed2bit_gemm_fwd_warp4_preloadq(
                 v += __shfl_down_sync(0xffffffffu, v, offset);
             }
             if (lane == 0u) {
-                t_out[static_cast<uint64_t>(row_base + r) * static_cast<uint64_t>(p.K_out_stride) + static_cast<uint64_t>(c)] = v;
+                const uint64_t out_idx = static_cast<uint64_t>(row_base + r) * static_cast<uint64_t>(p.K_out_stride) + static_cast<uint64_t>(c);
+                if (acc_flag != 0u) {
+                    t_out[out_idx] += v;
+                } else {
+                    t_out[out_idx] = v;
+                }
             }
         }
     }
@@ -1092,30 +1152,28 @@ __global__ void bed2bit_gemm_fwd_warp4(
     const float4* __restrict__ q_cm4,
     float* __restrict__ t_out,
     BedGemmParams p,
-    const uint32_t* __restrict__ row_indices
+    const uint32_t* __restrict__ row_indices,
+    uint32_t b_start,
+    uint32_t b_end,
+    uint32_t acc_flag
 ) {
+    __shared__ float4 s_lut[4][4];
+    __shared__ const uint8_t* s_row_ptr[4][4];
+
     const uint32_t warp_id = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t row_base = (blockIdx.x * 4u + warp_id) * 4u;
     if (row_base >= p.M) return;
 
     const uint32_t bps = p.bytes_per_snp;
-    const uint8_t* row_ptr[4];
-    float4 lut[4];
-    bool valid[4];
-    #pragma unroll
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        const uint32_t gr = row_base + r;
-        valid[r] = (gr < p.M);
-        if (valid[r]) {
-            const uint32_t src_row = (p.use_row_indices != 0u) ? row_indices[gr] : gr;
-            row_ptr[r] = packed + static_cast<uint64_t>(src_row) * static_cast<uint64_t>(bps);
-            lut[r] = row_luts[gr];
-        } else {
-            row_ptr[r] = nullptr;
-            lut[r] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        }
+    const uint64_t bps64 = static_cast<uint64_t>(bps);
+    if (lane < 4u) {
+        const uint32_t gr = min(row_base + lane, p.M - 1u);
+        const uint32_t src_row = (p.use_row_indices != 0u) ? row_indices[gr] : gr;
+        s_row_ptr[warp_id][lane] = packed + static_cast<uint64_t>(src_row) * bps64;
+        s_lut[warp_id][lane] = row_luts[gr];
     }
+    __syncwarp();
 
     float acc[4][K_VAL];
     #pragma unroll
@@ -1126,36 +1184,71 @@ __global__ void bed2bit_gemm_fwd_warp4(
         }
     }
 
-    const bool full4 = (row_base + 3u < p.M);
-    for (uint32_t b = lane; b < bps; b += 32u) {
-        float4 z[4];
-        if (full4) {
+    uint32_t b_cur = b_start;
+    const bool u32_aligned =
+        ((reinterpret_cast<uintptr_t>(packed) & 3u) == 0u) &&
+        ((bps & 3u) == 0u) &&
+        ((b_start & 3u) == 0u);
+    if (u32_aligned) {
+        const uint32_t b_vec_end = b_start + (((b_end - b_start) >> 7u) << 7u);
+        const uint32_t lane_word = lane >> 2u;
+        const uint32_t lane_shift = (lane & 3u) << 3u;
+        #pragma unroll 1
+        for (; b_cur < b_vec_end; b_cur += 128u) {
+            const uint32_t w_idx = (b_cur >> 2u) + lane;
+            uint32_t w[4];
             #pragma unroll
             for (uint32_t r = 0u; r < 4u; ++r) {
-                const uint32_t byte_u8 = static_cast<uint32_t>(row_ptr[r][b]);
-                z[r].x = decode_2bit(byte_u8 & 3u, lut[r]);
-                z[r].y = decode_2bit((byte_u8 >> 2u) & 3u, lut[r]);
-                z[r].z = decode_2bit((byte_u8 >> 4u) & 3u, lut[r]);
-                z[r].w = decode_2bit((byte_u8 >> 6u) & 3u, lut[r]);
+                w[r] = reinterpret_cast<const uint32_t*>(s_row_ptr[warp_id][r])[w_idx];
             }
-        } else {
-            #pragma unroll
-            for (uint32_t r = 0u; r < 4u; ++r) {
-                if (valid[r]) {
-                    const uint32_t byte_u8 = static_cast<uint32_t>(row_ptr[r][b]);
-                    z[r].x = decode_2bit(byte_u8 & 3u, lut[r]);
-                    z[r].y = decode_2bit((byte_u8 >> 2u) & 3u, lut[r]);
-                    z[r].z = decode_2bit((byte_u8 >> 4u) & 3u, lut[r]);
-                    z[r].w = decode_2bit((byte_u8 >> 6u) & 3u, lut[r]);
-                } else {
-                    z[r] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            #pragma unroll 1
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t b = b_cur + (j << 5u) + lane;
+                const uint32_t src_lane = (j << 3u) | lane_word;
+                float4 z[4];
+                #pragma unroll
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const uint32_t word = __shfl_sync(0xffffffffu, w[r], src_lane);
+                    const uint32_t byte_u8 = (word >> lane_shift) & 0xffu;
+                    const float4 lut = s_lut[warp_id][r];
+                    z[r].x = decode_2bit(byte_u8 & 3u, lut);
+                    z[r].y = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+                    z[r].z = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+                    z[r].w = decode_2bit((byte_u8 >> 6u) & 3u, lut);
+                }
+                #pragma unroll
+                for (uint32_t c = 0u; c < K_VAL; ++c) {
+                    const float4 q4 = q_cm4[static_cast<uint64_t>(c) * bps64 + static_cast<uint64_t>(b)];
+                    #pragma unroll
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        float a = acc[r][c];
+                        a = fmaf(z[r].x, q4.x, a);
+                        a = fmaf(z[r].y, q4.y, a);
+                        a = fmaf(z[r].z, q4.z, a);
+                        a = fmaf(z[r].w, q4.w, a);
+                        acc[r][c] = a;
+                    }
                 }
             }
+        }
+    }
+
+    #pragma unroll 1
+    for (uint32_t b = b_cur + lane; b < b_end; b += 32u) {
+        float4 z[4];
+        #pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const uint32_t byte_u8 = static_cast<uint32_t>(s_row_ptr[warp_id][r][b]);
+            const float4 lut = s_lut[warp_id][r];
+            z[r].x = decode_2bit(byte_u8 & 3u, lut);
+            z[r].y = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+            z[r].z = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+            z[r].w = decode_2bit((byte_u8 >> 6u) & 3u, lut);
         }
 
         #pragma unroll
         for (uint32_t c = 0u; c < K_VAL; ++c) {
-            const float4 q4 = q_cm4[static_cast<uint64_t>(c) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(b)];
+            const float4 q4 = q_cm4[static_cast<uint64_t>(c) * bps64 + static_cast<uint64_t>(b)];
             #pragma unroll
             for (uint32_t r = 0u; r < 4u; ++r) {
                 float a = acc[r][c];
@@ -1170,7 +1263,7 @@ __global__ void bed2bit_gemm_fwd_warp4(
 
     #pragma unroll
     for (uint32_t r = 0u; r < 4u; ++r) {
-        if (!valid[r]) continue;
+        if (row_base + r >= p.M) break;
         #pragma unroll
         for (uint32_t c = 0u; c < K_VAL; ++c) {
             float v = acc[r][c];
@@ -1179,7 +1272,12 @@ __global__ void bed2bit_gemm_fwd_warp4(
                 v += __shfl_down_sync(0xffffffffu, v, offset);
             }
             if (lane == 0u) {
-                t_out[static_cast<uint64_t>(row_base + r) * static_cast<uint64_t>(p.K_out_stride) + static_cast<uint64_t>(c)] = v;
+                const uint64_t out_idx = static_cast<uint64_t>(row_base + r) * static_cast<uint64_t>(p.K_out_stride) + static_cast<uint64_t>(c);
+                if (acc_flag != 0u) {
+                    t_out[out_idx] += v;
+                } else {
+                    t_out[out_idx] = v;
+                }
             }
         }
     }
@@ -3612,6 +3710,8 @@ bool use_cuda_exact_k_adj(uint32_t k) {
     return k >= 2u && k <= 7u && cuda_exact_k_ztz_env_enabled();
 }
 
+constexpr uint32_t kCudaFwdL2TileBytes = 16384u; // 65,536 samples -> Q_cm slice <= 1.25 MiB (K=5) / 2.0 MiB (K=8)
+
 template <uint32_t K_VAL>
 void launch_fwd_exact_k_preloadq_impl(
     cudaStream_t stream,
@@ -3629,9 +3729,14 @@ void launch_fwd_exact_k_preloadq_impl(
         v_rm, q_cm, params.padded_n, params.K_pad
     );
     const uint32_t fwd_blocks = (params.M + 15u) / 16u;
-    bed2bit_gemm_fwd_warp4_preloadq<K_VAL><<<fwd_blocks, 128, 0, stream>>>(
-        packed, row_luts, reinterpret_cast<const float4*>(q_cm), t_out, params, row_indices
-    );
+    for (uint32_t b_start = 0u; b_start < params.bytes_per_snp; b_start += kCudaFwdL2TileBytes) {
+        const uint32_t b_end = std::min(b_start + kCudaFwdL2TileBytes, params.bytes_per_snp);
+        const uint32_t acc_flag = (b_start > 0u) ? 1u : 0u;
+        bed2bit_gemm_fwd_warp4_preloadq<K_VAL><<<fwd_blocks, 128, 0, stream>>>(
+            packed, row_luts, reinterpret_cast<const float4*>(q_cm), t_out, params, row_indices,
+            b_start, b_end, acc_flag
+        );
+    }
 }
 
 template <uint32_t K_VAL>
@@ -3651,9 +3756,14 @@ void launch_fwd_exact_k_lowreg_impl(
         v_rm, q_cm, params.padded_n, params.K_pad
     );
     const uint32_t fwd_blocks = (params.M + 15u) / 16u;
-    bed2bit_gemm_fwd_warp4<K_VAL><<<fwd_blocks, 128, 0, stream>>>(
-        packed, row_luts, reinterpret_cast<const float4*>(q_cm), t_out, params, row_indices
-    );
+    for (uint32_t b_start = 0u; b_start < params.bytes_per_snp; b_start += kCudaFwdL2TileBytes) {
+        const uint32_t b_end = std::min(b_start + kCudaFwdL2TileBytes, params.bytes_per_snp);
+        const uint32_t acc_flag = (b_start > 0u) ? 1u : 0u;
+        bed2bit_gemm_fwd_warp4<K_VAL><<<fwd_blocks, 128, 0, stream>>>(
+            packed, row_luts, reinterpret_cast<const float4*>(q_cm), t_out, params, row_indices,
+            b_start, b_end, acc_flag
+        );
+    }
 }
 
 void launch_fwd_exact_k(

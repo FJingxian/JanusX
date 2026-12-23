@@ -987,6 +987,358 @@ __global__ void bed2bit_reduce_rm_acc_f64(
     }
 }
 
+// 5b. Exact-K (K=2..8) CUDA ZTZ fast path:
+//     - Transpose V[padded_n, K_pad] -> Q_cm[K, padded_n] into existing partials buffer (zero extra VRAM)
+//     - 4 rows/warp Fwd reusing Q_cm float4 across 4 rows and decoding each 2-bit byte once across all K
+//     - Exact-K coalesced byte-per-thread Adj writing column-major float4 partials[n_strips, K, bytes_per_snp]
+//     - Exact-K coalesced float4 strip reduction into row-major Y[padded_n, K_pad]
+template <uint32_t K_VAL>
+__global__ void bed2bit_transpose_rm_to_cm(
+    const float* __restrict__ v_rm,
+    float* __restrict__ q_cm,
+    uint32_t padded_n,
+    uint32_t k_pad
+) {
+    const uint32_t s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= padded_n) return;
+    const float* src = v_rm + static_cast<uint64_t>(s) * static_cast<uint64_t>(k_pad);
+    #pragma unroll
+    for (uint32_t c = 0u; c < K_VAL; ++c) {
+        q_cm[static_cast<uint64_t>(c) * static_cast<uint64_t>(padded_n) + static_cast<uint64_t>(s)] = src[c];
+    }
+}
+
+template <uint32_t K_VAL>
+__global__ void bed2bit_gemm_fwd_warp4_preloadq(
+    const uint8_t* __restrict__ packed,
+    const float4* __restrict__ row_luts,
+    const float4* __restrict__ q_cm4,
+    float* __restrict__ t_out,
+    BedGemmParams p,
+    const uint32_t* __restrict__ row_indices
+) {
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row_base = (blockIdx.x * 4u + warp_id) * 4u;
+    if (row_base >= p.M) return;
+
+    const uint32_t bps = p.bytes_per_snp;
+    const uint8_t* row_ptr[4];
+    float4 lut[4];
+    #pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        const uint32_t gr = min(row_base + r, p.M - 1u);
+        const uint32_t src_row = (p.use_row_indices != 0u) ? row_indices[gr] : gr;
+        row_ptr[r] = packed + static_cast<uint64_t>(src_row) * static_cast<uint64_t>(bps);
+        lut[r] = row_luts[gr];
+    }
+
+    float acc[4][K_VAL];
+    #pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        #pragma unroll
+        for (uint32_t c = 0u; c < K_VAL; ++c) {
+            acc[r][c] = 0.0f;
+        }
+    }
+
+    for (uint32_t b = lane; b < bps; b += 32u) {
+        float4 q[K_VAL];
+        #pragma unroll
+        for (uint32_t c = 0u; c < K_VAL; ++c) {
+            q[c] = q_cm4[static_cast<uint64_t>(c) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(b)];
+        }
+
+        #pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const uint32_t byte_u8 = static_cast<uint32_t>(row_ptr[r][b]);
+            const float z0 = decode_2bit(byte_u8 & 3u, lut[r]);
+            const float z1 = decode_2bit((byte_u8 >> 2u) & 3u, lut[r]);
+            const float z2 = decode_2bit((byte_u8 >> 4u) & 3u, lut[r]);
+            const float z3 = decode_2bit((byte_u8 >> 6u) & 3u, lut[r]);
+            #pragma unroll
+            for (uint32_t c = 0u; c < K_VAL; ++c) {
+                float a = acc[r][c];
+                a = fmaf(z0, q[c].x, a);
+                a = fmaf(z1, q[c].y, a);
+                a = fmaf(z2, q[c].z, a);
+                a = fmaf(z3, q[c].w, a);
+                acc[r][c] = a;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        if (row_base + r >= p.M) break;
+        #pragma unroll
+        for (uint32_t c = 0u; c < K_VAL; ++c) {
+            float v = acc[r][c];
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                v += __shfl_down_sync(0xffffffffu, v, offset);
+            }
+            if (lane == 0u) {
+                t_out[static_cast<uint64_t>(row_base + r) * static_cast<uint64_t>(p.K_out_stride) + static_cast<uint64_t>(c)] = v;
+            }
+        }
+    }
+}
+
+template <uint32_t K_VAL>
+__global__ void bed2bit_gemm_fwd_warp4(
+    const uint8_t* __restrict__ packed,
+    const float4* __restrict__ row_luts,
+    const float4* __restrict__ q_cm4,
+    float* __restrict__ t_out,
+    BedGemmParams p,
+    const uint32_t* __restrict__ row_indices
+) {
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row_base = (blockIdx.x * 4u + warp_id) * 4u;
+    if (row_base >= p.M) return;
+
+    const uint32_t bps = p.bytes_per_snp;
+    const uint8_t* row_ptr[4];
+    float4 lut[4];
+    bool valid[4];
+    #pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        const uint32_t gr = row_base + r;
+        valid[r] = (gr < p.M);
+        if (valid[r]) {
+            const uint32_t src_row = (p.use_row_indices != 0u) ? row_indices[gr] : gr;
+            row_ptr[r] = packed + static_cast<uint64_t>(src_row) * static_cast<uint64_t>(bps);
+            lut[r] = row_luts[gr];
+        } else {
+            row_ptr[r] = nullptr;
+            lut[r] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+
+    float acc[4][K_VAL];
+    #pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        #pragma unroll
+        for (uint32_t c = 0u; c < K_VAL; ++c) {
+            acc[r][c] = 0.0f;
+        }
+    }
+
+    const bool full4 = (row_base + 3u < p.M);
+    for (uint32_t b = lane; b < bps; b += 32u) {
+        float4 z[4];
+        if (full4) {
+            #pragma unroll
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                const uint32_t byte_u8 = static_cast<uint32_t>(row_ptr[r][b]);
+                z[r].x = decode_2bit(byte_u8 & 3u, lut[r]);
+                z[r].y = decode_2bit((byte_u8 >> 2u) & 3u, lut[r]);
+                z[r].z = decode_2bit((byte_u8 >> 4u) & 3u, lut[r]);
+                z[r].w = decode_2bit((byte_u8 >> 6u) & 3u, lut[r]);
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                if (valid[r]) {
+                    const uint32_t byte_u8 = static_cast<uint32_t>(row_ptr[r][b]);
+                    z[r].x = decode_2bit(byte_u8 & 3u, lut[r]);
+                    z[r].y = decode_2bit((byte_u8 >> 2u) & 3u, lut[r]);
+                    z[r].z = decode_2bit((byte_u8 >> 4u) & 3u, lut[r]);
+                    z[r].w = decode_2bit((byte_u8 >> 6u) & 3u, lut[r]);
+                } else {
+                    z[r] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+            }
+        }
+
+        #pragma unroll
+        for (uint32_t c = 0u; c < K_VAL; ++c) {
+            const float4 q4 = q_cm4[static_cast<uint64_t>(c) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(b)];
+            #pragma unroll
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                float a = acc[r][c];
+                a = fmaf(z[r].x, q4.x, a);
+                a = fmaf(z[r].y, q4.y, a);
+                a = fmaf(z[r].z, q4.z, a);
+                a = fmaf(z[r].w, q4.w, a);
+                acc[r][c] = a;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        if (!valid[r]) continue;
+        #pragma unroll
+        for (uint32_t c = 0u; c < K_VAL; ++c) {
+            float v = acc[r][c];
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                v += __shfl_down_sync(0xffffffffu, v, offset);
+            }
+            if (lane == 0u) {
+                t_out[static_cast<uint64_t>(row_base + r) * static_cast<uint64_t>(p.K_out_stride) + static_cast<uint64_t>(c)] = v;
+            }
+        }
+    }
+}
+
+template <uint32_t K_VAL>
+__global__ void bed2bit_zt_exact_k_strip(
+    const uint8_t* __restrict__ packed,
+    const float4* __restrict__ row_luts,
+    const float* __restrict__ t_in,
+    float4* __restrict__ partials_cm4,
+    BedGemmParams p,
+    const uint32_t* __restrict__ row_indices
+) {
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t strip = blockIdx.y;
+    if (b >= p.bytes_per_snp || strip >= p.n_strips) return;
+
+    const uint32_t r_start = strip * p.strip_rows;
+    const uint32_t r_end = (r_start + p.strip_rows < p.M) ? (r_start + p.strip_rows) : p.M;
+    const uint32_t bps = p.bytes_per_snp;
+    const uint32_t k_stride = p.K_pad;
+
+    float acc0[K_VAL];
+    float acc1[K_VAL];
+    float acc2[K_VAL];
+    float acc3[K_VAL];
+    #pragma unroll
+    for (uint32_t c = 0u; c < K_VAL; ++c) {
+        acc0[c] = 0.0f;
+        acc1[c] = 0.0f;
+        acc2[c] = 0.0f;
+        acc3[c] = 0.0f;
+    }
+
+    for (uint32_t r = r_start; r < r_end; ++r) {
+        const uint32_t src_r = (p.use_row_indices != 0u) ? row_indices[r] : r;
+        const float4 lut = row_luts[r];
+        const uint32_t byte_u8 = static_cast<uint32_t>(
+            packed[static_cast<uint64_t>(src_r) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(b)]
+        );
+        const float z0 = decode_2bit(byte_u8 & 3u, lut);
+        const float z1 = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        const float z2 = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+        const float z3 = decode_2bit((byte_u8 >> 6u) & 3u, lut);
+
+        const float* t_row = t_in + static_cast<uint64_t>(r) * static_cast<uint64_t>(k_stride);
+        #pragma unroll
+        for (uint32_t c = 0u; c < K_VAL; ++c) {
+            const float tc = t_row[c];
+            acc0[c] = fmaf(z0, tc, acc0[c]);
+            acc1[c] = fmaf(z1, tc, acc1[c]);
+            acc2[c] = fmaf(z2, tc, acc2[c]);
+            acc3[c] = fmaf(z3, tc, acc3[c]);
+        }
+    }
+
+    const uint64_t strip_base = static_cast<uint64_t>(strip) * static_cast<uint64_t>(K_VAL);
+    #pragma unroll
+    for (uint32_t c = 0u; c < K_VAL; ++c) {
+        partials_cm4[(strip_base + static_cast<uint64_t>(c)) * static_cast<uint64_t>(bps) + static_cast<uint64_t>(b)] =
+            make_float4(acc0[c], acc1[c], acc2[c], acc3[c]);
+    }
+}
+
+template <uint32_t K_VAL>
+__global__ void bed2bit_reduce_cm_acc_f64(
+    const float4* __restrict__ partials_cm4,
+    double* __restrict__ y_out_f64,
+    BedGemmParams p,
+    uint32_t accumulate
+) {
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= p.bytes_per_snp) return;
+
+    const uint32_t bps = p.bytes_per_snp;
+    const uint32_t k_pad = p.K_pad;
+    const uint32_t s_base = b * 4u;
+
+    #pragma unroll
+    for (uint32_t c = 0u; c < K_VAL; ++c) {
+        float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (uint32_t st = 0u; st < p.n_strips; ++st) {
+            const float4 v = partials_cm4[
+                (static_cast<uint64_t>(st) * static_cast<uint64_t>(K_VAL) + static_cast<uint64_t>(c)) *
+                static_cast<uint64_t>(bps) + static_cast<uint64_t>(b)
+            ];
+            sum.x += v.x;
+            sum.y += v.y;
+            sum.z += v.z;
+            sum.w += v.w;
+        }
+        const uint64_t o0 = static_cast<uint64_t>(s_base + 0u) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
+        const uint64_t o1 = static_cast<uint64_t>(s_base + 1u) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
+        const uint64_t o2 = static_cast<uint64_t>(s_base + 2u) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
+        const uint64_t o3 = static_cast<uint64_t>(s_base + 3u) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c);
+        if (accumulate != 0u) {
+            y_out_f64[o0] += static_cast<double>(sum.x);
+            y_out_f64[o1] += static_cast<double>(sum.y);
+            y_out_f64[o2] += static_cast<double>(sum.z);
+            y_out_f64[o3] += static_cast<double>(sum.w);
+        } else {
+            y_out_f64[o0] = static_cast<double>(sum.x);
+            y_out_f64[o1] = static_cast<double>(sum.y);
+            y_out_f64[o2] = static_cast<double>(sum.z);
+            y_out_f64[o3] = static_cast<double>(sum.w);
+        }
+    }
+    if (accumulate == 0u && k_pad > K_VAL) {
+        for (uint32_t c = K_VAL; c < k_pad; ++c) {
+            y_out_f64[static_cast<uint64_t>(s_base + 0u) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c)] = 0.0;
+            y_out_f64[static_cast<uint64_t>(s_base + 1u) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c)] = 0.0;
+            y_out_f64[static_cast<uint64_t>(s_base + 2u) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c)] = 0.0;
+            y_out_f64[static_cast<uint64_t>(s_base + 3u) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c)] = 0.0;
+        }
+    }
+}
+
+template <uint32_t K_VAL>
+__global__ void bed2bit_reduce_cm(
+    const float4* __restrict__ partials_cm4,
+    float* __restrict__ y_out,
+    BedGemmParams p
+) {
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= p.bytes_per_snp) return;
+
+    const uint32_t bps = p.bytes_per_snp;
+    const uint32_t k_pad = p.K_pad;
+    const uint32_t s_base = b * 4u;
+
+    #pragma unroll
+    for (uint32_t c = 0u; c < K_VAL; ++c) {
+        float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (uint32_t st = 0u; st < p.n_strips; ++st) {
+            const float4 v = partials_cm4[
+                (static_cast<uint64_t>(st) * static_cast<uint64_t>(K_VAL) + static_cast<uint64_t>(c)) *
+                static_cast<uint64_t>(bps) + static_cast<uint64_t>(b)
+            ];
+            sum.x += v.x;
+            sum.y += v.y;
+            sum.z += v.z;
+            sum.w += v.w;
+        }
+        y_out[static_cast<uint64_t>(s_base + 0u) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c)] = sum.x;
+        y_out[static_cast<uint64_t>(s_base + 1u) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c)] = sum.y;
+        y_out[static_cast<uint64_t>(s_base + 2u) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c)] = sum.z;
+        y_out[static_cast<uint64_t>(s_base + 3u) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c)] = sum.w;
+    }
+    if (k_pad > K_VAL) {
+        for (uint32_t c = K_VAL; c < k_pad; ++c) {
+            y_out[static_cast<uint64_t>(s_base + 0u) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c)] = 0.0f;
+            y_out[static_cast<uint64_t>(s_base + 1u) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c)] = 0.0f;
+            y_out[static_cast<uint64_t>(s_base + 2u) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c)] = 0.0f;
+            y_out[static_cast<uint64_t>(s_base + 3u) * static_cast<uint64_t>(k_pad) + static_cast<uint64_t>(c)] = 0.0f;
+        }
+    }
+}
+
 __device__ __forceinline__ double pcg_block_reduce_sum_f64(double val, double* smem) {
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
@@ -3111,6 +3463,178 @@ void launch_zt_tile(
     }
 }
 
+bool cuda_exact_k_ztz_env_enabled() {
+    static const bool enabled = []() {
+        const char* raw = std::getenv("JX_CUDA_EXACT_K_ZTZ");
+        if (!raw || raw[0] == '\0') return true;
+        return !(raw[0] == '0' || raw[0] == 'f' || raw[0] == 'F' || raw[0] == 'n' || raw[0] == 'N');
+    }();
+    return enabled;
+}
+
+bool use_cuda_exact_k_fwd(uint32_t k) {
+    return k >= 2u && k <= 8u && cuda_exact_k_ztz_env_enabled();
+}
+
+bool use_cuda_exact_k_adj(uint32_t k) {
+    return k >= 2u && k <= 7u && cuda_exact_k_ztz_env_enabled();
+}
+
+template <uint32_t K_VAL>
+void launch_fwd_exact_k_preloadq_impl(
+    cudaStream_t stream,
+    const uint8_t* packed,
+    const float4* row_luts,
+    const float* v_rm,
+    float* t_out,
+    void* partials,
+    const BedGemmParams& params,
+    const uint32_t* row_indices
+) {
+    float* q_cm = static_cast<float*>(partials);
+    const uint32_t tr_blocks = (params.padded_n + 255u) / 256u;
+    bed2bit_transpose_rm_to_cm<K_VAL><<<tr_blocks, 256, 0, stream>>>(
+        v_rm, q_cm, params.padded_n, params.K_pad
+    );
+    const uint32_t fwd_blocks = (params.M + 15u) / 16u;
+    bed2bit_gemm_fwd_warp4_preloadq<K_VAL><<<fwd_blocks, 128, 0, stream>>>(
+        packed, row_luts, reinterpret_cast<const float4*>(q_cm), t_out, params, row_indices
+    );
+}
+
+template <uint32_t K_VAL>
+void launch_fwd_exact_k_lowreg_impl(
+    cudaStream_t stream,
+    const uint8_t* packed,
+    const float4* row_luts,
+    const float* v_rm,
+    float* t_out,
+    void* partials,
+    const BedGemmParams& params,
+    const uint32_t* row_indices
+) {
+    float* q_cm = static_cast<float*>(partials);
+    const uint32_t tr_blocks = (params.padded_n + 255u) / 256u;
+    bed2bit_transpose_rm_to_cm<K_VAL><<<tr_blocks, 256, 0, stream>>>(
+        v_rm, q_cm, params.padded_n, params.K_pad
+    );
+    const uint32_t fwd_blocks = (params.M + 15u) / 16u;
+    bed2bit_gemm_fwd_warp4<K_VAL><<<fwd_blocks, 128, 0, stream>>>(
+        packed, row_luts, reinterpret_cast<const float4*>(q_cm), t_out, params, row_indices
+    );
+}
+
+void launch_fwd_exact_k(
+    uint32_t k,
+    cudaStream_t stream,
+    const uint8_t* packed,
+    const float4* row_luts,
+    const float* v_rm,
+    float* t_out,
+    void* partials,
+    const BedGemmParams& params,
+    const uint32_t* row_indices
+) {
+    switch (k) {
+        case 2u: launch_fwd_exact_k_preloadq_impl<2u>(stream, packed, row_luts, v_rm, t_out, partials, params, row_indices); break;
+        case 3u: launch_fwd_exact_k_preloadq_impl<3u>(stream, packed, row_luts, v_rm, t_out, partials, params, row_indices); break;
+        case 4u: launch_fwd_exact_k_preloadq_impl<4u>(stream, packed, row_luts, v_rm, t_out, partials, params, row_indices); break;
+        case 5u: launch_fwd_exact_k_preloadq_impl<5u>(stream, packed, row_luts, v_rm, t_out, partials, params, row_indices); break;
+        case 6u: launch_fwd_exact_k_lowreg_impl<6u>(stream, packed, row_luts, v_rm, t_out, partials, params, row_indices); break;
+        case 7u: launch_fwd_exact_k_lowreg_impl<7u>(stream, packed, row_luts, v_rm, t_out, partials, params, row_indices); break;
+        case 8u: launch_fwd_exact_k_lowreg_impl<8u>(stream, packed, row_luts, v_rm, t_out, partials, params, row_indices); break;
+        default: break;
+    }
+}
+
+template <uint32_t K_VAL>
+void launch_adj_exact_k_acc_f64_impl(
+    cudaStream_t stream,
+    const uint8_t* packed,
+    const float4* row_luts,
+    const float* t_in,
+    void* partials,
+    double* y_out_f64,
+    const BedGemmParams& params,
+    const uint32_t* row_indices,
+    uint32_t acc_flag
+) {
+    dim3 grid_zt((params.bytes_per_snp + 127u) / 128u, params.n_strips, 1u);
+    bed2bit_zt_exact_k_strip<K_VAL><<<grid_zt, 128, 0, stream>>>(
+        packed, row_luts, t_in, static_cast<float4*>(partials), params, row_indices
+    );
+    const uint32_t red_blocks = (params.bytes_per_snp + 127u) / 128u;
+    bed2bit_reduce_cm_acc_f64<K_VAL><<<red_blocks, 128, 0, stream>>>(
+        static_cast<const float4*>(partials), y_out_f64, params, acc_flag
+    );
+}
+
+void launch_adj_exact_k_acc_f64(
+    uint32_t k,
+    cudaStream_t stream,
+    const uint8_t* packed,
+    const float4* row_luts,
+    const float* t_in,
+    void* partials,
+    double* y_out_f64,
+    const BedGemmParams& params,
+    const uint32_t* row_indices,
+    uint32_t acc_flag
+) {
+    switch (k) {
+        case 2u: launch_adj_exact_k_acc_f64_impl<2u>(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
+        case 3u: launch_adj_exact_k_acc_f64_impl<3u>(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
+        case 4u: launch_adj_exact_k_acc_f64_impl<4u>(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
+        case 5u: launch_adj_exact_k_acc_f64_impl<5u>(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
+        case 6u: launch_adj_exact_k_acc_f64_impl<6u>(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
+        case 7u: launch_adj_exact_k_acc_f64_impl<7u>(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
+        default: break;
+    }
+}
+
+template <uint32_t K_VAL>
+void launch_adj_exact_k_impl(
+    cudaStream_t stream,
+    const uint8_t* packed,
+    const float4* row_luts,
+    const float* t_in,
+    void* partials,
+    float* y_out,
+    const BedGemmParams& params,
+    const uint32_t* row_indices
+) {
+    dim3 grid_zt((params.bytes_per_snp + 127u) / 128u, params.n_strips, 1u);
+    bed2bit_zt_exact_k_strip<K_VAL><<<grid_zt, 128, 0, stream>>>(
+        packed, row_luts, t_in, static_cast<float4*>(partials), params, row_indices
+    );
+    const uint32_t red_blocks = (params.bytes_per_snp + 127u) / 128u;
+    bed2bit_reduce_cm<K_VAL><<<red_blocks, 128, 0, stream>>>(
+        static_cast<const float4*>(partials), y_out, params
+    );
+}
+
+void launch_adj_exact_k(
+    uint32_t k,
+    cudaStream_t stream,
+    const uint8_t* packed,
+    const float4* row_luts,
+    const float* t_in,
+    void* partials,
+    float* y_out,
+    const BedGemmParams& params,
+    const uint32_t* row_indices
+) {
+    switch (k) {
+        case 2u: launch_adj_exact_k_impl<2u>(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
+        case 3u: launch_adj_exact_k_impl<3u>(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
+        case 4u: launch_adj_exact_k_impl<4u>(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
+        case 5u: launch_adj_exact_k_impl<5u>(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
+        case 6u: launch_adj_exact_k_impl<6u>(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
+        case 7u: launch_adj_exact_k_impl<7u>(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
+        default: break;
+    }
+}
+
 void launch_sumsq_tile(
     uint32_t k_tile,
     dim3 grid,
@@ -3472,29 +3996,47 @@ static int enqueue_ztz_slabs_to_f64(
                 d_y_f64, params, acc_flag
             );
         } else {
-            dim3 grid_fwd(k_pad / k_tile, (cur_m + 31u) / 32u, 1u);
-            launch_fwd_tile(
-                k_tile, grid_fwd, stream,
-                slab_packed, slab_luts, d_v,
-                d_t, params, slab_ridx
-            );
-            dim3 grid_zt((bytes_per_snp + 31u) / 32u, n_strips, k_pad / k_tile);
-            launch_zt_tile(
-                k_tile, grid_zt, stream,
-                slab_packed, slab_luts, d_t,
-                static_cast<float*>(d_partials), params, slab_ridx
-            );
-            const uint32_t tg_x = std::min<uint32_t>(k_pad, 32u);
-            const uint32_t tg_y = 8u;
-            const uint32_t red_grid_y = std::max<uint32_t>(
-                1u, std::min<uint32_t>((padded_n + tg_y - 1u) / tg_y, max_grid_y)
-            );
-            dim3 grid_red((k_pad + tg_x - 1u) / tg_x, red_grid_y, 1u);
-            dim3 block_red(tg_x, tg_y, 1u);
-            bed2bit_reduce_rm_acc_f64<<<grid_red, block_red, 0, stream>>>(
-                static_cast<const float*>(d_partials),
-                d_y_f64, params, acc_flag
-            );
+            if (use_cuda_exact_k_fwd(k)) {
+                launch_fwd_exact_k(
+                    k, stream,
+                    slab_packed, slab_luts, d_v,
+                    d_t, d_partials,
+                    params, slab_ridx
+                );
+            } else {
+                dim3 grid_fwd(k_pad / k_tile, (cur_m + 31u) / 32u, 1u);
+                launch_fwd_tile(
+                    k_tile, grid_fwd, stream,
+                    slab_packed, slab_luts, d_v,
+                    d_t, params, slab_ridx
+                );
+            }
+            if (use_cuda_exact_k_adj(k)) {
+                launch_adj_exact_k_acc_f64(
+                    k, stream,
+                    slab_packed, slab_luts, d_t,
+                    d_partials, d_y_f64,
+                    params, slab_ridx, acc_flag
+                );
+            } else {
+                dim3 grid_zt((bytes_per_snp + 31u) / 32u, n_strips, k_pad / k_tile);
+                launch_zt_tile(
+                    k_tile, grid_zt, stream,
+                    slab_packed, slab_luts, d_t,
+                    static_cast<float*>(d_partials), params, slab_ridx
+                );
+                const uint32_t tg_x = std::min<uint32_t>(k_pad, 32u);
+                const uint32_t tg_y = 8u;
+                const uint32_t red_grid_y = std::max<uint32_t>(
+                    1u, std::min<uint32_t>((padded_n + tg_y - 1u) / tg_y, max_grid_y)
+                );
+                dim3 grid_red((k_pad + tg_x - 1u) / tg_x, red_grid_y, 1u);
+                dim3 block_red(tg_x, tg_y, 1u);
+                bed2bit_reduce_rm_acc_f64<<<grid_red, block_red, 0, stream>>>(
+                    static_cast<const float*>(d_partials),
+                    d_y_f64, params, acc_flag
+                );
+            }
         }
     }
     if (!check_cuda(cudaGetLastError(), "ztz slab kernel launch", err_buf, err_cap)) {
@@ -3530,9 +4072,10 @@ static int run_ztz_on_buffers(
     const size_t v_bytes = v_elems * sizeof(float);
     const size_t t_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(k_pad) * sizeof(float);
     const uint32_t max_strips = choose_n_strips(slab_rows_cap, padded_n, k_pad);
+    const uint32_t partials_k = use_cuda_exact_k_adj(k) ? k : k_pad;
     const size_t partials_bytes = (k_tile == 1u)
         ? static_cast<size_t>(max_strips) * static_cast<size_t>(bytes_per_snp) * 4u * sizeof(float)
-        : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+        : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(partials_k) * sizeof(float);
     const size_t y_f64_bytes = v_elems * sizeof(double);
 
     if (!ensure_device_buffer(ctx->buf_v, ctx->cap_v, v_bytes, err_buf, err_cap) ||
@@ -3651,9 +4194,10 @@ static int run_gemm_adj_on_buffers(
 
     const size_t t_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(k_pad) * sizeof(float);
     const uint32_t max_strips = choose_n_strips(slab_rows_cap, padded_n, k_pad);
+    const uint32_t partials_k = use_cuda_exact_k_adj(k) ? k : k_pad;
     const size_t partials_bytes = (k_tile == 1u)
         ? static_cast<size_t>(max_strips) * static_cast<size_t>(bytes_per_snp) * 4u * sizeof(float)
-        : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+        : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(partials_k) * sizeof(float);
     const size_t y_elems = static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad);
     const size_t y_bytes = y_elems * sizeof(float);
 
@@ -3727,6 +4271,13 @@ static int run_gemm_adj_on_buffers(
             bed2bit_reduce_k1<<<(bytes_per_snp + 63u) / 64u, 64, 0, ctx->stream>>>(
                 static_cast<const float4*>(ctx->buf_partials),
                 static_cast<float4*>(ctx->buf_y), params
+            );
+        } else if (use_cuda_exact_k_adj(k)) {
+            launch_adj_exact_k(
+                k, ctx->stream,
+                slab_packed, slab_luts, static_cast<const float*>(ctx->buf_t),
+                ctx->buf_partials, static_cast<float*>(ctx->buf_y),
+                params, slab_ridx
             );
         } else {
             dim3 grid_zt((bytes_per_snp + 31u) / 32u, n_strips, k_pad / k_tile);
@@ -4032,14 +4583,16 @@ void jx_cuda_bed2bit_rsvd_scratch_peaks(
     const uint32_t max_slab_rows = choose_ztz_max_slab_rows(k_pad, ctx->max_grid_y);
     const size_t v_bytes = static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
     const size_t y_bytes = v_bytes;
+    const size_t y_f64_bytes = static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(double);
 
     auto slab_t_and_partials = [&](uint32_t rows, size_t& t_bytes, size_t& partials_bytes) {
         const uint32_t slab_cap = std::min(rows, max_slab_rows);
         t_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(k_pad) * sizeof(float);
         const uint32_t max_strips = choose_n_strips(slab_cap, padded_n, k_pad);
+        const uint32_t partials_k = use_cuda_exact_k_adj(k) ? k : k_pad;
         partials_bytes = (k_tile == 1u)
             ? static_cast<size_t>(max_strips) * static_cast<size_t>(bps) * 4u * sizeof(float)
-            : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+            : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(partials_k) * sizeof(float);
     };
 
     std::lock_guard<std::mutex> lock(ctx->staging_mu);
@@ -4053,6 +4606,7 @@ void jx_cuda_bed2bit_rsvd_scratch_peaks(
     size_t cap_t = ctx->cap_t;
     size_t cap_partials = ctx->cap_partials;
     size_t cap_y = ctx->cap_y;
+    size_t cap_y_f64 = ctx->cap_y_f64;
 
     auto sum_caps = [&]() -> uint64_t {
         return fixed_other
@@ -4062,7 +4616,8 @@ void jx_cuda_bed2bit_rsvd_scratch_peaks(
             + static_cast<uint64_t>(cap_v)
             + static_cast<uint64_t>(cap_t)
             + static_cast<uint64_t>(cap_partials)
-            + static_cast<uint64_t>(cap_y);
+            + static_cast<uint64_t>(cap_y)
+            + static_cast<uint64_t>(cap_y_f64);
     };
 
     uint64_t init_peak = sum_caps();
@@ -4094,7 +4649,7 @@ void jx_cuda_bed2bit_rsvd_scratch_peaks(
         sim_shared_buffer_step(cap_v, v_bytes, transient2);
         sim_shared_buffer_step(cap_t, t2, transient2);
         sim_shared_buffer_step(cap_partials, p2, transient2);
-        sim_shared_buffer_step(cap_y, y_bytes, transient2);
+        sim_shared_buffer_step(cap_y_f64, y_f64_bytes, transient2);
         ztz_peak = sum_caps() + transient2;
     }
 
@@ -6445,9 +7000,10 @@ int jx_cuda_bed2bit_pcg_resident_batch(
     const size_t y_f64_bytes = mat_elems * sizeof(double);
     const size_t t_bytes = static_cast<size_t>(slab_rows_cap) * static_cast<size_t>(k_pad) * sizeof(float);
     const uint32_t max_strips = choose_n_strips(slab_rows_cap, padded_n, k_pad);
+    const uint32_t partials_k = use_cuda_exact_k_adj(k) ? k : k_pad;
     const size_t partials_bytes = (k_tile == 1u)
         ? static_cast<size_t>(max_strips) * static_cast<size_t>(mat->bytes_per_snp) * 4u * sizeof(float)
-        : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(k_pad) * sizeof(float);
+        : static_cast<size_t>(max_strips) * static_cast<size_t>(padded_n) * static_cast<size_t>(partials_k) * sizeof(float);
 
     // Prepare initial host state matching Rust pcg_solve_into step-for-step.
     std::vector<uint8_t> h_mask(mat_elems, 0u);

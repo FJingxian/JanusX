@@ -3903,6 +3903,9 @@ impl<'a> RrblupDualFusedPcgOperator<'a> {
     where
         F: FnMut(usize, usize, f64) -> Result<(), String>,
     {
+        if !rrblup_allow_gpu_pcg_loop(self.n_train, self.m) {
+            return None;
+        }
         if self.gpu_resident_rows != self.m || self.m == 0 || self.n_train == 0 {
             return None;
         }
@@ -4906,55 +4909,114 @@ fn gpu_ztz_chunk_accumulate_sketch(
 /// Environment overrides:
 /// - `JANUSX_BLUP_PCG_PRECOND=identity|none|off|0`: disables Nyström preconditioning.
 /// - `JANUSX_BLUP_NYSTROM_RANK=<r>`: overrides rank `r` (0 disables).
-fn rrblup_dual_nystrom_forced_on() -> bool {
-    if let Ok(mode) = std::env::var("JANUSX_BLUP_PCG_PRECOND") {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RrblupDualNystromEnvConfig {
+    Disabled,
+    Forced { explicit_rank: Option<usize> },
+    Auto,
+}
+
+fn parse_rrblup_dual_nystrom_env(
+    precond_raw: Option<&str>,
+    rank_raw: Option<&str>,
+) -> RrblupDualNystromEnvConfig {
+    let mut forced_mode = false;
+    if let Some(mode) = precond_raw {
         let lower = mode.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "identity" | "none" | "off" | "0" | "false") {
+            return RrblupDualNystromEnvConfig::Disabled;
+        }
         if matches!(lower.as_str(), "nystrom" | "on" | "1" | "true") {
-            return true;
+            forced_mode = true;
         }
     }
-    if let Ok(rank_str) = std::env::var("JANUSX_BLUP_NYSTROM_RANK") {
+    if let Some(rank_str) = rank_raw {
         if let Ok(parsed) = rank_str.trim().parse::<usize>() {
-            if parsed > 0 {
-                return true;
+            if parsed == 0 {
+                return RrblupDualNystromEnvConfig::Disabled;
+            }
+            return RrblupDualNystromEnvConfig::Forced {
+                explicit_rank: Some(parsed),
+            };
+        }
+    }
+    if forced_mode {
+        RrblupDualNystromEnvConfig::Forced {
+            explicit_rank: None,
+        }
+    } else {
+        RrblupDualNystromEnvConfig::Auto
+    }
+}
+
+fn rrblup_dual_nystrom_env_config() -> RrblupDualNystromEnvConfig {
+    let precond = std::env::var("JANUSX_BLUP_PCG_PRECOND").ok();
+    let rank = std::env::var("JANUSX_BLUP_NYSTROM_RANK").ok();
+    parse_rrblup_dual_nystrom_env(precond.as_deref(), rank.as_deref())
+}
+
+fn resolve_rrblup_dual_nystrom_from_env_config(
+    cfg: RrblupDualNystromEnvConfig,
+    n_train: usize,
+    m: usize,
+) -> Option<usize> {
+    if n_train < 8 || m < 16 {
+        return None;
+    }
+    match cfg {
+        RrblupDualNystromEnvConfig::Disabled => None,
+        RrblupDualNystromEnvConfig::Forced {
+            explicit_rank: Some(parsed),
+        } => Some(parsed.min(n_train.saturating_sub(1)).max(1)),
+        RrblupDualNystromEnvConfig::Forced {
+            explicit_rank: None,
+        }
+        | RrblupDualNystromEnvConfig::Auto => adaptive_nystrom_rank(n_train, m),
+    }
+}
+
+/// Returns whether the Identity-only device-side PCG loop is permitted.
+/// Explicit Nyström overrides (`JANUSX_BLUP_PCG_PRECOND=nystrom` or `JANUSX_BLUP_NYSTROM_RANK>0`,
+/// when not disabled by `PRECOND=identity` or `RANK=0` and eligible for `(n_train, m)`)
+/// always take precedence over the device-side PCG loop; if `JX_RRBLUP_PCG_GPU_LOOP=1` was also
+/// explicitly set, emit a one-time warning through the unified native notice channel.
+fn rrblup_allow_gpu_pcg_loop(n_train: usize, m: usize) -> bool {
+    let cfg = rrblup_dual_nystrom_env_config();
+    let forced_nystrom_active = matches!(cfg, RrblupDualNystromEnvConfig::Forced { .. })
+        && resolve_rrblup_dual_nystrom_from_env_config(cfg, n_train, m).is_some();
+    if !forced_nystrom_active {
+        return true;
+    }
+    if let Ok(raw) = std::env::var("JX_RRBLUP_PCG_GPU_LOOP") {
+        if matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        ) {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::bed2bit_gpu::emit_native_notice(
+                    "warning",
+                    "[rrBLUP-PCG] JX_RRBLUP_PCG_GPU_LOOP=1 conflicts with explicit Nystrom preconditioner; using host PCG loop with Nystrom.",
+                );
             }
         }
     }
     false
 }
 
-fn rrblup_dual_nystrom_rank_from_env(n_train: usize, m: usize) -> Option<usize> {
-    if n_train < 8 || m < 16 {
-        return None;
-    }
-    if let Ok(mode) = std::env::var("JANUSX_BLUP_PCG_PRECOND") {
-        let lower = mode.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "identity" | "none" | "off" | "0" | "false") {
-            return None;
-        }
-    }
-    if let Ok(rank_str) = std::env::var("JANUSX_BLUP_NYSTROM_RANK") {
-        if let Ok(parsed) = rank_str.trim().parse::<usize>() {
-            if parsed == 0 {
-                return None;
-            }
-            return Some(parsed.min(n_train.saturating_sub(1)).max(1));
-        }
-    }
-    adaptive_nystrom_rank(n_train, m)
-}
-
 /// Unified Nyström gating decision shared across GPU batch, single-task Dual PCG,
 /// and CPU fallback paths so resource-constrained fallbacks never turn Nyström back
 /// on unexpectedly. Explicit env overrides (`JANUSX_BLUP_PCG_PRECOND=nystrom` or
-/// `JANUSX_BLUP_NYSTROM_RANK=<r>`) always win.
+/// `JANUSX_BLUP_NYSTROM_RANK=<r>`) always win unless explicitly disabled.
 fn resolve_rrblup_dual_nystrom_rank(
     n_train: usize,
     m: usize,
     gpu_ctx: Option<&crate::bed2bit_gpu::Bed2BitGpuContext>,
 ) -> Option<usize> {
-    let rank = rrblup_dual_nystrom_rank_from_env(n_train, m)?;
-    if rrblup_dual_nystrom_forced_on() {
+    let cfg = rrblup_dual_nystrom_env_config();
+    let rank = resolve_rrblup_dual_nystrom_from_env_config(cfg, n_train, m)?;
+    if matches!(cfg, RrblupDualNystromEnvConfig::Forced { .. }) {
         return Some(rank);
     }
     // On moderate-M panels (m <= 100k), building an r=512 Nyström sketch (~16k SNPs)
@@ -12891,7 +12953,15 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
         let mut chunk_precond_rank = 0usize;
         let mut gpu_cg_ok = true;
         let mut gpu_loop_done = false;
-        if !need_stream_tail && !active.is_empty() {
+        let max_chunk_n_train = chunk_tasks
+            .iter()
+            .map(|t| t.train_idx.len())
+            .max()
+            .unwrap_or(0);
+        if !need_stream_tail
+            && !active.is_empty()
+            && rrblup_allow_gpu_pcg_loop(max_chunk_n_train, m)
+        {
             if let Some(ref resident) = resident_arc {
                 let all_binary = train_mults.iter().all(|mult| mult.iter().all(|&v| v <= 1));
                 if all_binary {
@@ -19402,5 +19472,39 @@ mod tests {
                 "case={case_idx} pred_rel_err={pred_rel_err}"
             );
         }
+    }
+
+    #[test]
+    fn test_rrblup_dual_nystrom_env_config_consistency() {
+        let n = 1000usize;
+        let m = 200_000usize;
+
+        // auto + rank=64 => Forced(64) => active Nystrom
+        let cfg = parse_rrblup_dual_nystrom_env(Some("auto"), Some("64"));
+        assert_eq!(cfg, RrblupDualNystromEnvConfig::Forced { explicit_rank: Some(64) });
+        assert_eq!(resolve_rrblup_dual_nystrom_from_env_config(cfg, n, m), Some(64));
+
+        // nystrom + unset rank => Forced(None) => adaptive rank
+        let cfg = parse_rrblup_dual_nystrom_env(Some("nystrom"), None);
+        assert_eq!(cfg, RrblupDualNystromEnvConfig::Forced { explicit_rank: None });
+        assert!(resolve_rrblup_dual_nystrom_from_env_config(cfg, n, m).is_some());
+
+        // identity + rank=64 => Disabled => Identity (must NOT be treated as forced Nystrom)
+        let cfg = parse_rrblup_dual_nystrom_env(Some("identity"), Some("64"));
+        assert_eq!(cfg, RrblupDualNystromEnvConfig::Disabled);
+        assert_eq!(resolve_rrblup_dual_nystrom_from_env_config(cfg, n, m), None);
+
+        // nystrom + rank=0 => Disabled => Identity (must NOT be treated as forced Nystrom)
+        let cfg = parse_rrblup_dual_nystrom_env(Some("nystrom"), Some("0"));
+        assert_eq!(cfg, RrblupDualNystromEnvConfig::Disabled);
+        assert_eq!(resolve_rrblup_dual_nystrom_from_env_config(cfg, n, m), None);
+
+        // nystrom + unset rank on tiny n_train => resolved None (no false conflict)
+        let cfg = parse_rrblup_dual_nystrom_env(Some("nystrom"), None);
+        assert_eq!(resolve_rrblup_dual_nystrom_from_env_config(cfg, 4, m), None);
+
+        // unset + unset => Auto
+        let cfg = parse_rrblup_dual_nystrom_env(None, None);
+        assert_eq!(cfg, RrblupDualNystromEnvConfig::Auto);
     }
 }

@@ -955,6 +955,8 @@ class ProgressManager:
                 return
             raw_stage = str(stage).strip() if stage else (task.active_stage or "")
             stage_key = "" if _is_redundant_stage_name(task.name, raw_stage) else raw_stage
+            if stage_key:
+                task.active_stage = stage_key
             st = task.stages.get(stage_key)
             if st is None:
                 st = _StageProgressState(
@@ -1491,6 +1493,10 @@ class TaskReporter:
         self._stage_elapsed: dict[str, float] = {}
         self._active_stage: Optional[str] = None
         self._closed = False
+
+    @property
+    def progress_mode(self) -> str:
+        return str(self._run.progress_mode)
 
     def stage(self, name: str, *, metric_key: Optional[str] = None) -> StageReporter:
         return StageReporter(self, name, metric_key=metric_key)

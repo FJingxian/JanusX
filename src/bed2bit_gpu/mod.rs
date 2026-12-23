@@ -3751,14 +3751,15 @@ impl Bed2BitGpuContext {
     where
         F: FnMut(usize, f64, bool) -> Result<(), String>,
     {
-        let enabled = matches!(
-            std::env::var("JX_RRBLUP_PCG_GPU_LOOP")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "1" | "true" | "on" | "yes"
-        );
+        let enabled = match std::env::var("JX_RRBLUP_PCG_GPU_LOOP") {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "yes" => true,
+                "0" | "false" | "off" | "no" => false,
+                "" => self.backend_tag() == "ascend",
+                _ => self.backend_tag() == "ascend",
+            },
+            Err(_) => self.backend_tag() == "ascend",
+        };
         if !enabled {
             return None;
         }

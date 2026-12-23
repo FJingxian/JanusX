@@ -2557,10 +2557,11 @@ static int run_ztz_stream_slabs_locked(
     const uint32_t unpack_blocks = (use_hbm_unpack || use_stream_unpack) ? parse_ascend_unpack_blocks_env() : 0u;
     // Keep choose_panel_slab_rows when staging_budget_cap_bytes > 0 (e.g. rSVD / jx pca)
     // so slab allocation stays strictly aligned with ascend_rsvd_peaks_impl.
-    // Cap default use_hbm_unpack panel to L2-friendly 128 MiB (overridable via JX_ASCEND_PANEL_MIB)
-    // so unpacked Z stays hot in Ascend L2 cache across Z*V and Z^T*T.
+    // Cap default use_hbm_unpack panel to 256 MiB (910B3 measured optimum, overridable via
+    // JX_ASCEND_PANEL_MIB) to balance L2 reuse against slab dispatch overhead without hitting
+    // the 512+ MiB MM2 cliff.
     const uint32_t slab_cap = (use_hbm_unpack && staging_budget_cap_bytes == 0u)
-        ? std::min(m_rows, choose_adaptive_panel_slab_rows(api, ctx->cap_panel, n, sizeof(float), 1u, 128u * 1024u * 1024u))
+        ? std::min(m_rows, choose_adaptive_panel_slab_rows(api, ctx->cap_panel, n, sizeof(float), 1u, 256u * 1024u * 1024u))
         : std::min(m_rows, choose_panel_slab_rows(n, sizeof(float)));
     const size_t panel_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(n) * sizeof(float);
     const size_t packed_slab_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(bytes_per_snp);
@@ -9617,13 +9618,14 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     const uint32_t fused_blocks = parse_ascend_unpack_blocks_env();
     constexpr size_t MAX_FUSED_T_BYTES = 128u * 1024u * 1024u;
     // Account for 7 local PCG vector buffers (d_mask..d_tmp2) + buf_v + buf_y when sizing panel.
-    // Cap default use_hbm_unpack panel to L2-friendly 128 MiB (overridable via JX_ASCEND_PANEL_MIB)
-    // so unpacked Z stays hot in Ascend L2 cache across Z*V and Z^T*T.
+    // Cap default use_hbm_unpack panel to 256 MiB (910B3 measured optimum, overridable via
+    // JX_ASCEND_PANEL_MIB) to balance L2 reuse against slab dispatch overhead without hitting
+    // the 512+ MiB MM2 cliff.
     const size_t pcg_vec_reserve_bytes = 9u * vec_bytes;
     const uint32_t slab_cap = use_fused
         ? std::min<uint32_t>(m_rows, static_cast<uint32_t>(std::max<size_t>(1024u, MAX_FUSED_T_BYTES / std::max<size_t>(static_cast<size_t>(k) * sizeof(float), 4u))))
         : (use_hbm_unpack
-            ? std::min<uint32_t>(m_rows, choose_adaptive_panel_slab_rows(api, ctx->cap_panel, n, sizeof(float), 1u, 128u * 1024u * 1024u, pcg_vec_reserve_bytes))
+            ? std::min<uint32_t>(m_rows, choose_adaptive_panel_slab_rows(api, ctx->cap_panel, n, sizeof(float), 1u, 256u * 1024u * 1024u, pcg_vec_reserve_bytes))
             : std::min<uint32_t>(m_rows, choose_panel_slab_rows(n, sizeof(float))));
     const size_t t_bytes = static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * sizeof(float);
     const size_t panel_bytes = use_hbm_unpack

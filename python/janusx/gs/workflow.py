@@ -17520,6 +17520,7 @@ def _run_methods_parallel(
                             if stage_key == "cv" and cv_total > 0:
                                 task_rep.progress(cv_done_folds, cv_total, stage=sname)
                             elif stage_key == "joint_pcg":
+                                stage_starts.pop("_pcg_iter_entered", None)
                                 task_rep.begin_stage("PCG (staging)")
                             else:
                                 task_rep.begin_stage(sname)
@@ -17578,7 +17579,16 @@ def _run_methods_parallel(
                                 res_f = float(res_raw) if res_raw is not None else float("nan")
                             except Exception:
                                 res_f = float("nan")
-                            st_txt = f"PCG (res {res_f:.1e})" if np.isfinite(res_f) else "PCG"
+                            rep_mode = str(getattr(task_rep, "progress_mode", ""))
+                            if rep_mode == "plain":
+                                # Non-TTY ProgressManager keys stage state by stage string;
+                                # keep stage stable so PROG throttling and HEARTBEAT stay accurate.
+                                st_txt = "PCG"
+                                if "_pcg_iter_entered" not in stage_starts:
+                                    stage_starts["_pcg_iter_entered"] = time.perf_counter()
+                                    task_rep.begin_stage(st_txt)
+                            else:
+                                st_txt = f"PCG (res {res_f:.1e})" if np.isfinite(res_f) else "PCG"
                             if tot > 0:
                                 task_rep.progress(min(it, tot), tot, stage=st_txt, kind="bounded")
                             else:

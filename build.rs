@@ -1337,29 +1337,13 @@ fn configure_ascend_bed2bit_backend() {
     );
 }
 
-fn utc_today_iso() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
-    let z = secs.div_euclid(86_400) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    format!("{year:04}-{m:02}-{d:02}")
-}
-
-fn git_output(args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git").args(args).output().ok()?;
+fn git_output_in(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1371,39 +1355,204 @@ fn git_output(args: &[&str]) -> Option<String> {
     }
 }
 
-fn emit_git_rerun_hints() {
-    let head = Path::new(".git/HEAD");
+fn is_own_git_repo(manifest_dir: &Path) -> bool {
+    let Some(top) = git_output_in(manifest_dir, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    match (fs::canonicalize(manifest_dir), fs::canonicalize(Path::new(&top))) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn is_valid_calendar_date(year: u32, month: u32, day: u32) -> bool {
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    day <= max_day
+}
+
+fn normalize_build_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("$Format:")
+        || trimmed.eq_ignore_ascii_case("unknown")
+    {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 10 {
+        return None;
+    }
+    if !(bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let year: u32 = trimmed[0..4].parse().ok()?;
+    let month: u32 = trimmed[5..7].parse().ok()?;
+    let day: u32 = trimmed[8..10].parse().ok()?;
+    if !is_valid_calendar_date(year, month, day) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn normalize_git_hash(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("$Format:")
+        || trimmed.eq_ignore_ascii_case("unknown")
+    {
+        return None;
+    }
+    if (7..=40).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed[..7].to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn read_cargo_metadata_build_info(manifest_dir: &Path) -> Option<(String, String)> {
+    let path = manifest_dir.join("Cargo.toml");
+    let content = fs::read_to_string(&path).ok()?;
+    let mut in_section = false;
+    let mut date: Option<String> = None;
+    let mut hash: Option<String> = None;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line == "[package.metadata.janusx]";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((key, val_raw)) = line.split_once('=') else {
+            continue;
+        };
+        let val = val_raw.split('#').next().unwrap_or("").trim();
+        let unquoted = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(val);
+        match key.trim() {
+            "build_date" => date = normalize_build_date(unquoted),
+            "git_hash" => hash = normalize_git_hash(unquoted),
+            _ => {}
+        }
+    }
+    match (date, hash) {
+        (Some(d), Some(h)) => Some((d, h)),
+        _ => None,
+    }
+}
+
+fn resolve_git_head_build_info(manifest_dir: &Path) -> Option<(String, String)> {
+    if !is_own_git_repo(manifest_dir) {
+        return None;
+    }
+    let date = git_output_in(manifest_dir, &["log", "-1", "--format=%cs"])
+        .and_then(|v| normalize_build_date(&v))?;
+    let hash = git_output_in(manifest_dir, &["rev-parse", "HEAD"])
+        .and_then(|v| normalize_git_hash(&v))?;
+    Some((date, hash))
+}
+
+fn emit_git_rerun_hints(manifest_dir: &Path) {
+    if !is_own_git_repo(manifest_dir) {
+        return;
+    }
+    let git_dir = manifest_dir.join(".git");
+    let head = git_dir.join("HEAD");
     if !head.is_file() {
         return;
     }
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    if let Ok(content) = fs::read_to_string(head) {
+    println!("cargo:rerun-if-changed={}", head.display());
+    if let Ok(content) = fs::read_to_string(&head) {
         if let Some(rel_ref) = content.trim().strip_prefix("ref:") {
             let rel_ref = rel_ref.trim();
             if !rel_ref.is_empty() {
-                let ref_path = Path::new(".git").join(rel_ref);
+                let ref_path = git_dir.join(rel_ref);
                 if ref_path.is_file() {
                     println!("cargo:rerun-if-changed={}", ref_path.display());
                 }
             }
         }
     }
-    if Path::new(".git/packed-refs").is_file() {
-        println!("cargo:rerun-if-changed=.git/packed-refs");
+    let packed_refs = git_dir.join("packed-refs");
+    if packed_refs.is_file() {
+        println!("cargo:rerun-if-changed={}", packed_refs.display());
     }
 }
 
 fn emit_build_metadata() {
     println!("cargo:rerun-if-env-changed=JX_BUILD_DATE");
     println!("cargo:rerun-if-env-changed=JX_BUILD_GIT_HASH");
-    emit_git_rerun_hints();
+    println!("cargo:rerun-if-changed=Cargo.toml");
 
-    let build_date = env_value("JX_BUILD_DATE")
-        .or_else(|| git_output(&["log", "-1", "--date=format:%Y-%m-%d", "--format=%cd"]))
-        .unwrap_or_else(utc_today_iso);
-    let git_hash = env_value("JX_BUILD_GIT_HASH")
-        .or_else(|| git_output(&["rev-parse", "--short=7", "HEAD"]))
-        .unwrap_or_default();
+    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    emit_git_rerun_hints(&manifest_dir);
+
+    // Atomic source-pair priority (never mixes date from one source with hash from another):
+    //   1) Explicit env vars (both JX_BUILD_DATE and JX_BUILD_GIT_HASH must be valid)
+    //   2) Valid own Git repository HEAD (rev-parse --show-toplevel == CARGO_MANIFEST_DIR)
+    //   3) Embedded [package.metadata.janusx] in Cargo.toml (git archive export-subst / sdist)
+    //   4) Explicit ("unknown", "unknown") marker with cargo:warning
+    let env_date_raw = env_value("JX_BUILD_DATE");
+    let env_hash_raw = env_value("JX_BUILD_GIT_HASH");
+    let resolved = if env_date_raw.is_some() || env_hash_raw.is_some() {
+        match (
+            env_date_raw.as_deref().and_then(normalize_build_date),
+            env_hash_raw.as_deref().and_then(normalize_git_hash),
+        ) {
+            (Some(d), Some(h)) => Some((d, h)),
+            _ => {
+                println!(
+                    "cargo:warning=Partial or invalid JX_BUILD_DATE/JX_BUILD_GIT_HASH env override; \
+                     ignoring env override to avoid mixing metadata sources"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    }
+    .or_else(|| resolve_git_head_build_info(&manifest_dir))
+    .or_else(|| read_cargo_metadata_build_info(&manifest_dir));
+
+    let (build_date, git_hash) = match resolved {
+        Some(pair) => pair,
+        None => {
+            println!(
+                "cargo:warning=Build metadata could not be resolved from env, own git HEAD, \
+                 or Cargo.toml [package.metadata.janusx]; embedding 'unknown'"
+            );
+            ("unknown".to_string(), "unknown".to_string())
+        }
+    };
 
     println!("cargo:rustc-env=JX_BUILD_DATE={build_date}");
     println!("cargo:rustc-env=JX_BUILD_GIT_HASH={git_hash}");

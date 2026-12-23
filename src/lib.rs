@@ -729,8 +729,8 @@ fn emit_imp_progress_callback(
 #[pyfunction]
 fn build_info() -> (&'static str, &'static str) {
     (
-        option_env!("JX_BUILD_DATE").unwrap_or(""),
-        option_env!("JX_BUILD_GIT_HASH").unwrap_or(""),
+        option_env!("JX_BUILD_DATE").unwrap_or("unknown"),
+        option_env!("JX_BUILD_GIT_HASH").unwrap_or("unknown"),
     )
 }
 

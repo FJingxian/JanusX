@@ -6,6 +6,7 @@ import ctypes
 import hashlib
 import http.client
 import importlib
+import io
 import json
 import os
 import platform
@@ -2202,13 +2203,269 @@ def _ensure_pax_sdist(sdist_path: Path) -> None:
         raise
 
 
+def _normalize_build_date(raw: str | None) -> str | None:
+    s = str(raw or "").strip()
+    if not s or "$Format:" in s or s.lower() == "unknown":
+        return None
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return None
+    try:
+        from datetime import date as _date
+
+        _date.fromisoformat(s)
+    except ValueError:
+        return None
+    return s
+
+
+def _normalize_git_hash(raw: str | None) -> str | None:
+    s = str(raw or "").strip()
+    if not s or "$Format:" in s or s.lower() == "unknown":
+        return None
+    if re.fullmatch(r"[0-9a-fA-F]{7,40}", s):
+        return s[:7].lower()
+    return None
+
+
+def _is_own_git_repo(project_root: Path) -> bool:
+    try:
+        top = subprocess.check_output(
+            ["git", "-C", str(project_root), "rev-parse", "--show-toplevel"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+        ).strip()
+        if not top:
+            return False
+        return Path(top).resolve() == project_root.resolve()
+    except Exception:
+        return False
+
+
+def _read_cargo_metadata_build_info(cargo_text: str) -> tuple[str, str] | None:
+    in_section = False
+    build_date: str | None = None
+    git_hash: str | None = None
+    for raw_line in cargo_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_section = line == "[package.metadata.janusx]"
+            continue
+        if not in_section or "=" not in line:
+            continue
+        k, v_raw = line.split("=", 1)
+        val = v_raw.split("#", 1)[0].strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        key = k.strip()
+        if key == "build_date":
+            build_date = _normalize_build_date(val)
+        elif key == "git_hash":
+            git_hash = _normalize_git_hash(val)
+    if build_date and git_hash:
+        return build_date, git_hash
+    return None
+
+
+def _stamp_cargo_toml_metadata(cargo_text: str, build_date: str, git_hash: str) -> str:
+    """Replace build_date and git_hash under [package.metadata.janusx] in Cargo.toml."""
+    lines = cargo_text.splitlines(keepends=True)
+    in_section = False
+    found_section = False
+    replaced_date = False
+    replaced_hash = False
+    out: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_section:
+                if not replaced_date:
+                    out.append(f'build_date = "{build_date}"\n')
+                    replaced_date = True
+                if not replaced_hash:
+                    out.append(f'git_hash = "{git_hash}"\n')
+                    replaced_hash = True
+            in_section = stripped == "[package.metadata.janusx]"
+            if in_section:
+                found_section = True
+            out.append(line)
+            continue
+        if in_section:
+            if re.match(r"^\s*build_date\s*=", line):
+                out.append(f'build_date = "{build_date}"\n')
+                replaced_date = True
+                continue
+            if re.match(r"^\s*git_hash\s*=", line):
+                out.append(f'git_hash = "{git_hash}"\n')
+                replaced_hash = True
+                continue
+        out.append(line)
+    if found_section:
+        if not replaced_date:
+            out.append(f'build_date = "{build_date}"\n')
+        if not replaced_hash:
+            out.append(f'git_hash = "{git_hash}"\n')
+    else:
+        if out and not out[-1].endswith("\n"):
+            out[-1] = out[-1] + "\n"
+        out.append(
+            "\n[package.metadata.janusx]\n"
+            f'build_date = "{build_date}"\n'
+            f'git_hash = "{git_hash}"\n'
+        )
+    return "".join(out)
+
+
+def _resolve_source_build_info(project_root: Path) -> tuple[str, str]:
+    """Resolve atomic (build_date, git_hash) pair: env -> own git HEAD -> Cargo.toml -> unknown."""
+    env_date_raw = os.environ.get("JX_BUILD_DATE")
+    env_hash_raw = os.environ.get("JX_BUILD_GIT_HASH")
+    if (env_date_raw and env_date_raw.strip()) or (env_hash_raw and env_hash_raw.strip()):
+        d = _normalize_build_date(env_date_raw)
+        h = _normalize_git_hash(env_hash_raw)
+        if d and h:
+            return d, h
+
+    if _is_own_git_repo(project_root):
+        try:
+            d_raw = subprocess.check_output(
+                ["git", "-C", str(project_root), "log", "-1", "--format=%cs"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+            ).strip()
+            h_raw = subprocess.check_output(
+                ["git", "-C", str(project_root), "rev-parse", "HEAD"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+            ).strip()
+            d = _normalize_build_date(d_raw)
+            h = _normalize_git_hash(h_raw)
+            if d and h:
+                return d, h
+        except Exception:
+            pass
+
+    cargo_path = project_root / "Cargo.toml"
+    if cargo_path.is_file():
+        emb = _read_cargo_metadata_build_info(cargo_path.read_text(encoding="utf-8", errors="ignore"))
+        if emb is not None:
+            return emb
+
+    return "unknown", "unknown"
+
+
+def _finalize_sdist_with_build_info(sdist_path: Path, project_root: Path) -> None:
+    """Validate raw sdist integrity, stamp Cargo.toml [package.metadata.janusx],
+    normalize to POSIX pax format, and verify full member/content parity before replacing.
+    """
+    if not sdist_path.is_file():
+        return
+
+    # 1. Validate raw source archive integrity BEFORE any repacking.
+    _needs_repack, raw_member_count = _scan_sdist_tar_stream(sdist_path)
+    src_manifest = _sdist_member_manifest(sdist_path)
+    if len(src_manifest) != raw_member_count:
+        raise RuntimeError(
+            f"Corrupted sdist {sdist_path.name}: tarfile read {len(src_manifest)} members "
+            f"but raw tar stream contains {raw_member_count} members"
+        )
+
+    build_date, git_hash = _resolve_source_build_info(project_root)
+
+    top_prefix: str | None = None
+    for name, *_ in src_manifest:
+        if "/" in name:
+            top_prefix = name.split("/", 1)[0]
+            break
+    target_cargo = f"{top_prefix}/Cargo.toml" if top_prefix else "Cargo.toml"
+
+    repacked = sdist_path.with_name(f".{sdist_path.name}.final.tmp")
+    try:
+        expected_manifest: list[tuple[str, bytes, int, str, str]] = []
+        stamped_cargo = False
+        with (
+            tarfile.open(sdist_path, "r:gz") as zin,
+            tarfile.open(repacked, "w:gz", format=tarfile.PAX_FORMAT, compresslevel=9) as zout,
+        ):
+            src_by_name = {entry[0]: entry for entry in src_manifest}
+            for member in zin.getmembers():
+                info = tarfile.TarInfo(name=member.name)
+                info.size = member.size
+                info.mtime = member.mtime
+                info.mode = member.mode
+                info.type = member.type
+                info.linkname = member.linkname
+                info.uid = member.uid
+                info.gid = member.gid
+                info.uname = member.uname
+                info.gname = member.gname
+                if member.isreg() and member.name == target_cargo:
+                    fobj = zin.extractfile(member)
+                    assert fobj is not None
+                    raw_text = fobj.read().decode("utf-8")
+                    fobj.close()
+                    stamped_bytes = _stamp_cargo_toml_metadata(raw_text, build_date, git_hash).encode("utf-8")
+                    info.size = len(stamped_bytes)
+                    zout.addfile(info, io.BytesIO(stamped_bytes))
+                    expected_manifest.append((
+                        member.name,
+                        member.type,
+                        len(stamped_bytes),
+                        member.linkname,
+                        hashlib.sha256(stamped_bytes).hexdigest(),
+                    ))
+                    stamped_cargo = True
+                elif member.isreg():
+                    fileobj = zin.extractfile(member)
+                    try:
+                        zout.addfile(info, fileobj)
+                    finally:
+                        if fileobj is not None:
+                            fileobj.close()
+                    expected_manifest.append(src_by_name[member.name])
+                else:
+                    zout.addfile(info)
+                    expected_manifest.append(src_by_name[member.name])
+
+        if not stamped_cargo:
+            raise RuntimeError(f"Expected {target_cargo} inside sdist {sdist_path.name}")
+
+        still_needs_repack, dst_raw_count = _scan_sdist_tar_stream(repacked)
+        if still_needs_repack:
+            raise RuntimeError(
+                f"Repacked sdist still contains non-PAX tar headers: {sdist_path.name}"
+            )
+        dst_manifest = _sdist_member_manifest(repacked)
+        if dst_raw_count != len(dst_manifest) or dst_manifest != expected_manifest:
+            raise RuntimeError(
+                f"Repacked sdist member/content mismatch for {sdist_path.name}: "
+                f"expected={len(expected_manifest)} members, repacked={len(dst_manifest)} members"
+            )
+
+        repacked.replace(sdist_path)
+        print(
+            f"[build-backend] finalized POSIX pax sdist with Cargo.toml metadata: "
+            f"{sdist_path.name} ({len(dst_manifest)} members verified, "
+            f"build_date={build_date}, git_hash={git_hash})",
+            flush=True,
+        )
+    except Exception:
+        repacked.unlink(missing_ok=True)
+        raise
+
+
 def build_sdist(
     sdist_directory: str,
     config_settings: dict[str, Any] | None = None,
 ) -> str:
     _ensure_maturin_on_path()
     sdist_name = _MATURIN.build_sdist(sdist_directory, config_settings)
-    _ensure_pax_sdist(Path(sdist_directory).resolve() / sdist_name)
+    sdist_path = Path(sdist_directory).resolve() / sdist_name
+    _finalize_sdist_with_build_info(sdist_path, _project_root())
     return sdist_name
 
 

@@ -73,6 +73,7 @@ jobs:
     outputs:
       package_version: ${{ steps.resolve.outputs.package_version }}
       base_version: ${{ steps.resolve.outputs.base_version }}
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v6
@@ -89,6 +90,7 @@ jobs:
           python - <<'PY'
           import os
           import re
+          import subprocess
           import tomllib
           import urllib.error
           import urllib.request
@@ -137,13 +139,20 @@ jobs:
                       f"Exhausted TestPyPI dev suffixes for {base_version}"
                   )
 
+          source_sha = subprocess.check_output(
+              ["git", "rev-parse", "HEAD"], text=True
+          ).strip().lower()
+          if not re.fullmatch(r"[0-9a-f]{40}", source_sha):
+              raise SystemExit(f"Invalid checked-out HEAD SHA: {source_sha!r}")
+
           output = os.environ["GITHUB_OUTPUT"]
           with open(output, "a", encoding="utf-8") as handle:
               handle.write(f"base_version={base_version}\n")
               handle.write(f"package_version={package_version}\n")
+              handle.write(f"source_sha={source_sha}\n")
           print(
               f"[version-resolve] index={target_index} ref={raw_ref} "
-              f"base={base_version} package={package_version}"
+              f"sha={source_sha} base={base_version} package={package_version}"
           )
           PY
 
@@ -156,7 +165,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/build-wheel.yml
     with:
-      source_ref: ${{ inputs.source }}
+      source_ref: ${{ needs.resolve-package-version.outputs.source_sha }}
       package_version: ${{ needs.resolve-package-version.outputs.package_version }}
       target: all
       include_sdist: true

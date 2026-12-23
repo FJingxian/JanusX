@@ -125,7 +125,41 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
+      source_sha: ${{ steps.source_meta.outputs.source_sha }}
+      build_date: ${{ steps.source_meta.outputs.build_date }}
+      build_git_hash: ${{ steps.source_meta.outputs.build_git_hash }}
     steps:
+      - name: Checkout source ref to lock commit SHA
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ inputs.source_repository != '' && inputs.source_repository || github.repository }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.checkout_token != '' && secrets.checkout_token || github.token }}
+
+      - name: Resolve locked source SHA and build metadata
+        id: source_meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess
+          from datetime import date
+
+          source_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip().lower()
+          build_date = subprocess.check_output(["git", "log", "-1", "--format=%cs"], text=True).strip()
+          if not re.fullmatch(r"[0-9a-f]{40}", source_sha):
+              raise SystemExit(f"Invalid HEAD SHA: {source_sha!r}")
+          if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", build_date):
+              raise SystemExit(f"Invalid commit date: {build_date!r}")
+          date.fromisoformat(build_date)
+          build_git_hash = source_sha[:7]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"source_sha={source_sha}\n")
+              f.write(f"build_date={build_date}\n")
+              f.write(f"build_git_hash={build_git_hash}\n")
+          print(f"[source-meta] source_sha={source_sha} build_date={build_date} build_git_hash={build_git_hash}")
+          PY
+
       - name: Select target matrix
         id: select
         shell: bash
@@ -255,12 +289,14 @@ jobs:
     env:
       JANUSX_REQUIRE_OPENBLAS: ${{ matrix.require_openblas }}
       JANUSX_MACOS_PREFER_ACCELERATE: ${{ matrix.prefer_accelerate }}
+      JX_BUILD_DATE: ${{ needs.prepare-matrix.outputs.build_date }}
+      JX_BUILD_GIT_HASH: ${{ needs.prepare-matrix.outputs.build_git_hash }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
           repository: ${{ inputs.source_repository != '' && inputs.source_repository || github.repository }}
-          ref: ${{ inputs.source_ref }}
+          ref: ${{ needs.prepare-matrix.outputs.source_sha }}
           token: ${{ secrets.checkout_token != '' && secrets.checkout_token || github.token }}
 
       - name: Checkout workflow CI helpers
@@ -474,6 +510,8 @@ jobs:
           INTERP="${{ matrix.interpreter }}"
 
           docker run --rm \
+            -e JX_BUILD_DATE="${JX_BUILD_DATE}" \
+            -e JX_BUILD_GIT_HASH="${JX_BUILD_GIT_HASH}" \
             -v "$PWD:/io" \
             -v "${RUNNER_TEMP}/janusx-openblas-cache:/openblas-cache" \
             -v "${RUNNER_TEMP}/janusx-cuda-cache:/cuda-cache:ro" \
@@ -518,7 +556,9 @@ jobs:
               CXX=/bin/false ${INTERP} /io/.ci-helpers/scripts/ci/check_installed_runtime.py \
                 --require-openblas \
                 --require-pthreads-openblas \
-                --check-kmc-load
+                --check-kmc-load \
+                --expect-build-date "\${JX_BUILD_DATE}" \
+                --expect-build-git-hash "\${JX_BUILD_GIT_HASH}"
             "
 
       - name: Build wheels (macOS/Windows)
@@ -690,7 +730,10 @@ jobs:
           "$PY" -m pip install --upgrade pip
           "$PY" -m pip install --force-reinstall --no-deps dist/*.whl
           "$PY" .ci-helpers/scripts/ci/check_wheel_kmc.py --exactly-one
-          "$PY" .ci-helpers/scripts/ci/check_installed_runtime.py --check-kmc-load
+          "$PY" .ci-helpers/scripts/ci/check_installed_runtime.py \
+            --check-kmc-load \
+            --expect-build-date "${JX_BUILD_DATE}" \
+            --expect-build-git-hash "${JX_BUILD_GIT_HASH}"
 
       - name: Wheel runtime smoke test
         if: ${{ matrix.run_smoke_test == 'true' }}
@@ -913,6 +956,7 @@ jobs:
   verify-windows-arm64:
     name: Verify Windows ARM64 wheel
     needs:
+      - prepare-matrix
       - build-wheels
     if: ${{ inputs.target == 'all' || inputs.target == 'windows-arm64' }}
     runs-on: windows-11-arm
@@ -929,8 +973,11 @@ jobs:
           python-version: "3.12"
           architecture: arm64
 
-      - name: Verify Windows ARM64 runtime (import, OpenBLAS threading, LAPACK eigh)
+      - name: Verify Windows ARM64 runtime (import, build_info, OpenBLAS threading, LAPACK eigh)
         shell: bash
+        env:
+          EXPECTED_BUILD_DATE: ${{ needs.prepare-matrix.outputs.build_date }}
+          EXPECTED_BUILD_GIT_HASH: ${{ needs.prepare-matrix.outputs.build_git_hash }}
         run: |
           set -euo pipefail
           PY=python
@@ -952,6 +999,22 @@ jobs:
           print(f"[windows-arm64] platform.machine()={arch}")
           if "arm" not in arch and "aarch64" not in arch:
               raise SystemExit(f"Expected ARM64 Python runtime, got {arch!r}")
+
+          expected_date = (os.environ.get("EXPECTED_BUILD_DATE") or "").strip()
+          expected_hash = (os.environ.get("EXPECTED_BUILD_GIT_HASH") or "").strip().lower()
+          if not expected_date or not expected_hash:
+              raise SystemExit(
+                  f"Missing expected build metadata env: date={expected_date!r} hash={expected_hash!r}"
+              )
+          got_date, got_hash = _jx.build_info()
+          got_date = str(got_date or "").strip()
+          got_hash = str(got_hash or "").strip().lower()
+          print(f"[windows-arm64] build_info=({got_date!r}, {got_hash!r})")
+          if got_date != expected_date or got_hash != expected_hash:
+              raise SystemExit(
+                  f"Strict mode failed: build_info() mismatch on Windows ARM64: "
+                  f"expected ({expected_date!r}, {expected_hash!r}), got ({got_date!r}, {got_hash!r})"
+              )
 
           pkg_dir = pathlib.Path(janusx.__file__).resolve().parent
           ob_dll = pkg_dir / "openblas.dll"
@@ -1070,14 +1133,19 @@ jobs:
 
   build-sdist:
     name: Build source distribution
+    needs:
+      - prepare-matrix
     if: ${{ inputs.include_sdist }}
     runs-on: ubuntu-latest
+    env:
+      JX_BUILD_DATE: ${{ needs.prepare-matrix.outputs.build_date }}
+      JX_BUILD_GIT_HASH: ${{ needs.prepare-matrix.outputs.build_git_hash }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
           repository: ${{ inputs.source_repository != '' && inputs.source_repository || github.repository }}
-          ref: ${{ inputs.source_ref }}
+          ref: ${{ needs.prepare-matrix.outputs.source_sha }}
           token: ${{ secrets.checkout_token != '' && secrets.checkout_token || github.token }}
 
       - name: Checkout workflow CI helpers
@@ -1124,13 +1192,74 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install "maturin>=1.15.0,<2"
 
-      - name: Build sdist
+      - name: Stamp Cargo.toml build metadata and build sdist
+        shell: bash
         run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          build_date = os.environ["JX_BUILD_DATE"].strip()
+          git_hash = os.environ["JX_BUILD_GIT_HASH"].strip().lower()
+          cargo_path = Path("Cargo.toml")
+          lines = cargo_path.read_text(encoding="utf-8").splitlines(keepends=True)
+          in_section = False
+          found_section = False
+          replaced_date = False
+          replaced_hash = False
+          out = []
+          for line in lines:
+              stripped = line.strip()
+              if stripped.startswith("[") and stripped.endswith("]"):
+                  if in_section:
+                      if not replaced_date:
+                          out.append(f'build_date = "{build_date}"\n')
+                          replaced_date = True
+                      if not replaced_hash:
+                          out.append(f'git_hash = "{git_hash}"\n')
+                          replaced_hash = True
+                  in_section = stripped == "[package.metadata.janusx]"
+                  if in_section:
+                      found_section = True
+                  out.append(line)
+                  continue
+              if in_section:
+                  if re.match(r"^\s*build_date\s*=", line):
+                      out.append(f'build_date = "{build_date}"\n')
+                      replaced_date = True
+                      continue
+                  if re.match(r"^\s*git_hash\s*=", line):
+                      out.append(f'git_hash = "{git_hash}"\n')
+                      replaced_hash = True
+                      continue
+              out.append(line)
+          if found_section:
+              if not replaced_date:
+                  out.append(f'build_date = "{build_date}"\n')
+              if not replaced_hash:
+                  out.append(f'git_hash = "{git_hash}"\n')
+          else:
+              if out and not out[-1].endswith("\n"):
+                  out[-1] = out[-1] + "\n"
+              out.append(
+                  "\n[package.metadata.janusx]\n"
+                  f'build_date = "{build_date}"\n'
+                  f'git_hash = "{git_hash}"\n'
+              )
+          cargo_path.write_text("".join(out), encoding="utf-8")
+          print(f"[sdist-metadata] stamped Cargo.toml: build_date={build_date} git_hash={git_hash}")
+          PY
           maturin sdist --out dist
 
-      - name: Verify sdist uses POSIX pax tar format
+      - name: Verify sdist uses POSIX pax tar format and embedded Cargo.toml metadata
+        shell: bash
         run: |
-          python "${RUNNER_TEMP}/check_sdist_tar_format.py" --exactly-one dist/*.tar.gz
+          python "${RUNNER_TEMP}/check_sdist_tar_format.py" \
+            --exactly-one \
+            --expect-build-date "${JX_BUILD_DATE}" \
+            --expect-build-git-hash "${JX_BUILD_GIT_HASH}" \
+            dist/*.tar.gz
 
       - name: Upload sdist artifact
         if: ${{ inputs.retention_days != '' }}

@@ -944,7 +944,7 @@ def _detect_git_short_commit() -> Optional[str]:
         else:
             sha = head
         if len(sha) >= 7 and all(c in "0123456789abcdefABCDEF" for c in sha[:7]):
-            return sha[:8].lower()
+            return sha[:7].lower()
     except Exception:
         pass
     return None
@@ -954,48 +954,66 @@ _JANUSX_BUILD_INFO_CACHE: Optional[tuple[Optional[str], Optional[str]]] = None
 
 
 def detect_janusx_build_info() -> tuple[Optional[str], Optional[str]]:
-    """Return ``(build_date, git_short_hash)`` from native extension or git metadata."""
+    """Return atomic ``(build_date, git_short_hash)`` from native extension or own git repo."""
     global _JANUSX_BUILD_INFO_CACHE
     if _JANUSX_BUILD_INFO_CACHE is not None:
         return _JANUSX_BUILD_INFO_CACHE
 
-    build_date: Optional[str] = None
-    git_hash: Optional[str] = None
+    def _valid(val: Optional[str]) -> Optional[str]:
+        s = str(val or "").strip()
+        if not s or s.lower() == "unknown":
+            return None
+        return s
+
     try:
         from janusx import janusx as _native_jx  # type: ignore
 
         probe = getattr(_native_jx, "build_info", None)
         if callable(probe):
             native_date, native_hash = probe()
-            if native_date and str(native_date).strip():
-                build_date = str(native_date).strip()
-            if native_hash and str(native_hash).strip():
-                git_hash = str(native_hash).strip()
+            nd = _valid(native_date)
+            nh = _valid(native_hash)
+            if nd and nh:
+                _JANUSX_BUILD_INFO_CACHE = (nd, nh[:7].lower())
+                return _JANUSX_BUILD_INFO_CACHE
     except Exception:
         pass
 
-    if not git_hash:
-        git_hash = _detect_git_short_commit()
+    try:
+        import subprocess
+        from pathlib import Path
 
-    if not build_date:
-        try:
-            import subprocess
-            from pathlib import Path
-
-            repo_root = Path(__file__).resolve().parents[4]
-            if (repo_root / ".git").exists():
-                out = subprocess.check_output(
-                    ["git", "-C", str(repo_root), "log", "-1", "--date=format:%Y-%m-%d", "--format=%cd"],
+        repo_root = Path(__file__).resolve().parents[4]
+        top = subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", "--show-toplevel"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        ).strip()
+        if top and Path(top).resolve() == repo_root.resolve():
+            git_date = _valid(
+                subprocess.check_output(
+                    ["git", "-C", str(repo_root), "log", "-1", "--format=%cs"],
                     text=True,
                     stderr=subprocess.DEVNULL,
                     timeout=1.5,
-                ).strip()
-                if out:
-                    build_date = out
-        except Exception:
-            pass
+                )
+            )
+            git_full = _valid(
+                subprocess.check_output(
+                    ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                )
+            )
+            if git_date and git_full and len(git_full) >= 7:
+                _JANUSX_BUILD_INFO_CACHE = (git_date, git_full[:7].lower())
+                return _JANUSX_BUILD_INFO_CACHE
+    except Exception:
+        pass
 
-    _JANUSX_BUILD_INFO_CACHE = (build_date, git_hash)
+    _JANUSX_BUILD_INFO_CACHE = ("unknown", "unknown")
     return _JANUSX_BUILD_INFO_CACHE
 
 

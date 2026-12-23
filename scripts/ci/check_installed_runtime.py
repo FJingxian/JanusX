@@ -299,13 +299,28 @@ def main() -> int:
             "bundled dylibs, and probe ctypes.CDLL load for bundled OpenBLAS."
         ),
     )
+    parser.add_argument(
+        "--expect-build-date",
+        default="",
+        help="Require janusx.janusx.build_info()[0] to exactly match this YYYY-MM-DD date.",
+    )
+    parser.add_argument(
+        "--expect-build-git-hash",
+        default="",
+        help="Require janusx.janusx.build_info()[1] to exactly match this 7-char git hash.",
+    )
     args = parser.parse_args()
+
+    expect_build_date = str(args.expect_build_date or "").strip()
+    expect_build_git_hash = str(args.expect_build_git_hash or "").strip().lower()
 
     need_native_import = (
         args.require_openblas
         or args.require_threaded_openblas
         or args.require_pthreads_openblas
         or args.check_kmc_load
+        or bool(expect_build_date)
+        or bool(expect_build_git_hash)
     )
     if need_native_import:
         import janusx.janusx as jx
@@ -314,6 +329,25 @@ def main() -> int:
         print(f"[check_installed_runtime] rust_sgemm_backend={backend}")
         if args.require_openblas and backend != "openblas":
             raise SystemExit(f"Strict mode failed: expected openblas backend, got {backend!r}")
+
+        if expect_build_date or expect_build_git_hash:
+            probe = getattr(jx, "build_info", None)
+            if not callable(probe):
+                raise SystemExit("Strict mode failed: janusx.janusx lacks build_info()")
+            got_date, got_hash = probe()
+            got_date = str(got_date or "").strip()
+            got_hash = str(got_hash or "").strip().lower()
+            print(f"[check_installed_runtime] build_info=({got_date!r}, {got_hash!r})")
+            if expect_build_date and (not got_date or got_date == "unknown" or got_date != expect_build_date):
+                raise SystemExit(
+                    f"Strict mode failed: build_info() date mismatch: "
+                    f"expected {expect_build_date!r}, got {got_date!r}"
+                )
+            if expect_build_git_hash and (not got_hash or got_hash == "unknown" or got_hash != expect_build_git_hash):
+                raise SystemExit(
+                    f"Strict mode failed: build_info() git hash mismatch: "
+                    f"expected {expect_build_git_hash!r}, got {got_hash!r}"
+                )
 
     if args.require_threaded_openblas or args.require_pthreads_openblas:
         if args.require_pthreads_openblas:

@@ -68,3 +68,9 @@ lto = "thin"
 # macOS strip=debuginfo path can produce cdylibs rejected by newer dyld loaders.
 # Keep the Mach-O symbol/string tables intact so Git and wheel builds stay loadable.
 strip = "none"
+
+[package.metadata.janusx]
+# Automatically populated by `git archive` (via `.gitattributes` `export-subst`)
+# and stamped into sdist archives by `scripts/build_backend.py` and CI.
+build_date = "$Format:%cs$"
+git_hash = "$Format:%H$"

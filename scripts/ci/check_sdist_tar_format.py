@@ -217,6 +217,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Require exactly one sdist archive after glob expansion.",
     )
     parser.add_argument(
+        "--expect-build-date",
+        default="",
+        help="Require BUILD_INFO inside the sdist to contain this exact JX_BUILD_DATE.",
+    )
+    parser.add_argument(
+        "--expect-build-git-hash",
+        default="",
+        help="Require BUILD_INFO inside the sdist to contain this exact JX_BUILD_GIT_HASH.",
+    )
+    parser.add_argument(
         "sdists",
         nargs="+",
         help="Paths or glob patterns for sdist .tar.gz files.",
@@ -239,6 +249,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    expect_date = str(args.expect_build_date or "").strip()
+    expect_hash = str(args.expect_build_git_hash or "").strip().lower()
+
     failed = False
     for path in paths:
         if not path.is_file():
@@ -246,6 +259,55 @@ def main(argv: list[str] | None = None) -> int:
             failed = True
             continue
         member_count, issues = inspect_sdist_tar_headers(path)
+        if expect_date or expect_hash:
+            import tarfile as _tarfile
+
+            found_cargo = False
+            got_date = ""
+            got_hash = ""
+            with _tarfile.open(path, "r:gz") as tf:
+                for member in tf.getmembers():
+                    parts = member.name.split("/")
+                    is_root_cargo = member.isfile() and (
+                        member.name == "Cargo.toml" or (len(parts) == 2 and parts[1] == "Cargo.toml")
+                    )
+                    if is_root_cargo:
+                        found_cargo = True
+                        fobj = tf.extractfile(member)
+                        if fobj is not None:
+                            text = fobj.read().decode("utf-8", errors="replace")
+                            in_section = False
+                            for raw_line in text.splitlines():
+                                line = raw_line.strip()
+                                if not line or line.startswith("#"):
+                                    continue
+                                if line.startswith("[") and line.endswith("]"):
+                                    in_section = line == "[package.metadata.janusx]"
+                                    continue
+                                if not in_section or "=" not in line:
+                                    continue
+                                k, v_raw = line.split("=", 1)
+                                val = v_raw.split("#", 1)[0].strip()
+                                if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                                    val = val[1:-1]
+                                if k.strip() == "build_date":
+                                    got_date = val.strip()
+                                elif k.strip() == "git_hash":
+                                    got_hash = val.strip().lower()
+                        break
+            if not found_cargo:
+                issues.append("missing Cargo.toml inside sdist archive")
+            else:
+                if expect_date and (not got_date or "$Format:" in got_date or got_date != expect_date):
+                    issues.append(
+                        f"Cargo.toml [package.metadata.janusx] build_date mismatch: "
+                        f"expected {expect_date!r}, got {got_date!r}"
+                    )
+                if expect_hash and (not got_hash or "$Format:" in got_hash or got_hash[:7] != expect_hash[:7]):
+                    issues.append(
+                        f"Cargo.toml [package.metadata.janusx] git_hash mismatch: "
+                        f"expected {expect_hash!r}, got {got_hash!r}"
+                    )
         if issues:
             failed = True
             print(
@@ -257,8 +319,9 @@ def main(argv: list[str] | None = None) -> int:
             if len(issues) > 20:
                 print(f"  ... and {len(issues) - 20} more issue(s)", file=sys.stderr)
         else:
+            meta_msg = f", Cargo.toml metadata=({expect_date}, {expect_hash})" if (expect_date or expect_hash) else ""
             print(
-                f"[sdist-tar-check] OK: {path.name} ({member_count} POSIX/pax members, checksums & EOF valid)"
+                f"[sdist-tar-check] OK: {path.name} ({member_count} POSIX/pax members, checksums & EOF valid{meta_msg})"
             )
 
     return 1 if failed else 0

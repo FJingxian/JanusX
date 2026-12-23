@@ -108,44 +108,47 @@ def _git_stdout(repo_root: Path, args: list[str]) -> str:
         return ""
 
 
+def _is_valid_build_field(value: str) -> bool:
+    s = str(value or "").strip()
+    return bool(s) and s.lower() != "unknown"
+
+
 def _resolve_build_info() -> tuple[str, str]:
     """
-    Resolve (build_date, git_short_hash) from a single unified source.
+    Resolve (build_date, git_short_hash) as an atomic pair from a single source.
     Preference order:
       1) compile-time metadata embedded in the native Rust extension
-      2) local git repository HEAD (fallback when extension is older)
-      3) release-tag-updated __BUILD_DATE_FALLBACK__ / local current date
+      2) own local git repository HEAD (only when show-toplevel == repo_root)
+      3) explicit ("unknown", "unknown") marker
     """
     global _BUILD_INFO_CACHE
     if _BUILD_INFO_CACHE is not None:
         return _BUILD_INFO_CACHE
 
-    build_date = ""
-    git_hash = ""
     try:
         from janusx import janusx as _native_jx
 
         probe = getattr(_native_jx, "build_info", None)
         if callable(probe):
             native_date, native_hash = probe()
-            build_date = str(native_date or "").strip()
-            git_hash = str(native_hash or "").strip()
+            nd = str(native_date or "").strip()
+            nh = str(native_hash or "").strip().lower()
+            if _is_valid_build_field(nd) and _is_valid_build_field(nh):
+                _BUILD_INFO_CACHE = (nd, nh[:7])
+                return _BUILD_INFO_CACHE
     except Exception:
         pass
 
-    if not build_date or not git_hash:
-        repo_root = Path(__file__).resolve().parents[3]
-        if not build_date:
-            build_date = _git_stdout(
-                repo_root, ["log", "-1", "--date=format:%Y-%m-%d", "--format=%cd"]
-            )
-        if not git_hash:
-            git_hash = _git_stdout(repo_root, ["rev-parse", "--short=7", "HEAD"])
+    repo_root = Path(__file__).resolve().parents[3]
+    top = _git_stdout(repo_root, ["rev-parse", "--show-toplevel"])
+    if top and Path(top).resolve() == repo_root.resolve():
+        git_date = _git_stdout(repo_root, ["log", "-1", "--format=%cs"])
+        git_full = _git_stdout(repo_root, ["rev-parse", "HEAD"])
+        if git_date and git_full and len(git_full) >= 7:
+            _BUILD_INFO_CACHE = (git_date, git_full[:7].lower())
+            return _BUILD_INFO_CACHE
 
-    if not build_date:
-        build_date = __BUILD_DATE_FALLBACK__ or date.today().isoformat()
-
-    _BUILD_INFO_CACHE = (build_date, git_hash)
+    _BUILD_INFO_CACHE = ("unknown", "unknown")
     return _BUILD_INFO_CACHE
 
 

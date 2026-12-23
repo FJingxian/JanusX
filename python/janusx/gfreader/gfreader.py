@@ -917,8 +917,8 @@ def _ensure_plink_cache_at(
     missing_rate: Union[float, None] = None,
     het: Union[float, None] = None,
     threads: int = 0,
-) -> None:
-    _ensure_plink_cache_from_source_at(
+) -> str:
+    return _ensure_plink_cache_from_source_at(
         cache_prefix,
         prefix,
         vcf_path,
@@ -926,6 +926,40 @@ def _ensure_plink_cache_at(
         snps_only=snps_only,
         threads=threads,
     )
+
+
+def _convert_genotypes_pgen_cache(
+    source_path: str,
+    cache_prefix: str,
+    *,
+    threads: int,
+    snps_only: bool,
+    preserve_phase: bool,
+) -> None:
+    try:
+        convert_genotypes(
+            source_path,
+            cache_prefix,
+            out_fmt="pgen",
+            threads=int(threads),
+            snps_only=bool(snps_only),
+            preserve_alt_orientation=True,
+            preserve_phase=bool(preserve_phase),
+            compress_pvar=True,
+        )
+    except TypeError as ex:
+        msg = str(ex).lower()
+        if ("keyword" not in msg) and ("argument" not in msg) and ("unexpected" not in msg):
+            raise
+        # Backward compatibility with older compiled extensions that do not yet
+        # expose preserve_alt_orientation / preserve_phase / compress_pvar.
+        convert_genotypes(
+            source_path,
+            cache_prefix,
+            out_fmt="pgen",
+            threads=int(threads),
+            snps_only=bool(snps_only),
+        )
 
 
 def _ensure_plink_cache_from_source_at(
@@ -936,8 +970,84 @@ def _ensure_plink_cache_from_source_at(
     source_label: str,
     snps_only: bool = True,
     threads: int = 0,
-) -> None:
+) -> str:
     eff_threads = 0 if threads is None else max(0, int(threads))
+    source_upper = str(source_label).upper()
+    use_pgen = source_upper in {"VCF", "HMP"}
+    if use_pgen:
+        pgen_path = f"{cache_prefix}.pgen"
+        pvar_candidates = (f"{cache_prefix}.pvar.zst", f"{cache_prefix}.pvar")
+        psam_path = f"{cache_prefix}.psam"
+        with _cache_lock(cache_prefix):
+            any_pgen_file = (
+                os.path.exists(pgen_path)
+                or os.path.exists(psam_path)
+                or any(os.path.exists(p) for p in pvar_candidates)
+            )
+            if any_pgen_file:
+                rebuild_reason = None
+                if not _is_pgen_prefix(pgen_path):
+                    rebuild_reason = (
+                        f"Incomplete {source_label} PGEN cache detected for '{prefix}' at '{cache_prefix}'. "
+                        "Removing cache files and rebuilding."
+                    )
+                else:
+                    pvar_existing = next((p for p in pvar_candidates if os.path.isfile(p)), None)
+                    src_mtime = os.path.getmtime(source_path)
+                    cache_mtime = min(
+                        os.path.getmtime(p)
+                        for p in (pgen_path, pvar_existing, psam_path)
+                        if p is not None
+                    )
+                    if cache_mtime >= src_mtime:
+                        return pgen_path
+                    rebuild_reason = (
+                        f"Detected stale {source_label} PGEN cache for '{prefix}': cache files are older than "
+                        f"source '{source_path}'. Removing and rebuilding."
+                    )
+                if rebuild_reason is not None:
+                    warnings.warn(rebuild_reason, RuntimeWarning, stacklevel=2)
+                    _remove_plink_cache_files(pgen_path)
+
+            try:
+                _convert_genotypes_pgen_cache(
+                    source_path,
+                    cache_prefix,
+                    threads=eff_threads,
+                    snps_only=bool(snps_only),
+                    preserve_phase=(source_upper == "VCF"),
+                )
+            except Exception as ex:
+                ex_msg = str(ex).lower()
+                source_low = str(source_path).lower()
+                hmp_src = (source_upper == "HMP") or source_low.endswith((".hmp", ".hmp.gz"))
+                looks_like_old_hmp_bug = (
+                    "plink prefix not found or missing .bed/.bim/.fam" in ex_msg
+                    and hmp_src
+                )
+                if (source_upper == "HMP") and looks_like_old_hmp_bug:
+                    warnings.warn(
+                        (
+                            "Current Rust extension does not support direct HMP->PGEN conversion "
+                            "in convert_genotypes; falling back to streaming HMP conversion."
+                        ),
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    _convert_hmp_to_plink_streaming(
+                        source_path=source_path,
+                        out_prefix=cache_prefix,
+                        snps_only=bool(snps_only),
+                        fmt="pgen",
+                    )
+                else:
+                    raise
+            if not _is_pgen_prefix(pgen_path):
+                raise RuntimeError(
+                    f"PGEN cache not created: {cache_prefix}.pgen/.pvar[.zst]/.psam"
+                )
+            return pgen_path
+
     cache_files = [f"{cache_prefix}.bed", f"{cache_prefix}.bim", f"{cache_prefix}.fam"]
     with _cache_lock(cache_prefix):
         cache_present = any(os.path.exists(p) for p in cache_files)
@@ -952,14 +1062,14 @@ def _ensure_plink_cache_from_source_at(
                 src_mtime = os.path.getmtime(source_path)
                 cache_mtime = min(os.path.getmtime(p) for p in cache_files)
                 if cache_mtime >= src_mtime:
-                    return
+                    return cache_prefix
                 rebuild_reason = (
                     f"Detected stale {source_label} cache for '{prefix}': cache files are older than "
                     f"source '{source_path}'. Removing and rebuilding."
                 )
             if rebuild_reason is not None:
                 warnings.warn(rebuild_reason, RuntimeWarning, stacklevel=2)
-                _remove_plink_cache_files(cache_prefix)
+                _remove_plink_cache_files(f"{cache_prefix}.bed")
 
         try:
             convert_genotypes(
@@ -970,38 +1080,14 @@ def _ensure_plink_cache_from_source_at(
                 snps_only=bool(snps_only),
             )
         except Exception as ex:
-            # Backward-compat fallback:
-            # older Rust extension builds may not support HMP as convert_genotypes input.
-            # In that case convert_genotypes misinterprets '*.hmp' as a PLINK prefix.
             ex_msg = str(ex).lower()
             source_low = str(source_path).lower()
-            hmp_src = (str(source_label).upper() == "HMP") or source_low.endswith((".hmp", ".hmp.gz"))
             txt_src = source_low.endswith((".txt", ".tsv", ".csv", ".npy", ".bin"))
-            looks_like_old_hmp_bug = (
-                "plink prefix not found or missing .bed/.bim/.fam" in ex_msg
-                and hmp_src
-            )
             looks_like_txt_unsupported = (
                 "plink prefix not found or missing .bed/.bim/.fam" in ex_msg
                 and txt_src
             )
-            if (str(source_label).upper() == "HMP") and looks_like_old_hmp_bug:
-                warnings.warn(
-                    (
-                        "Current Rust extension does not support direct HMP->PLINK conversion "
-                        "in convert_genotypes; falling back to streaming HMP conversion."
-                    ),
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-                _convert_hmp_to_plink_streaming(
-                    source_path=source_path,
-                    out_prefix=cache_prefix,
-                    snps_only=bool(snps_only),
-                )
-            elif (str(source_label).upper() == "TXT") and looks_like_txt_unsupported:
-                # TXT->PLINK direct conversion is unavailable in some builds.
-                # Fall back to a stable streaming conversion path.
+            if (source_upper == "TXT") and looks_like_txt_unsupported:
                 delim = "," if source_low.endswith(".csv") else None
                 _convert_txt_to_plink_streaming(
                     source_path=source_path,
@@ -1015,6 +1101,7 @@ def _ensure_plink_cache_from_source_at(
             raise RuntimeError(
                 f"PLINK cache not created: {cache_prefix}.bed/.bim/.fam"
             )
+        return cache_prefix
 
 
 def _convert_hmp_to_plink_streaming(
@@ -1023,6 +1110,7 @@ def _convert_hmp_to_plink_streaming(
     out_prefix: str,
     snps_only: bool,
     chunk_size: int = 50000,
+    fmt: str = "plink",
 ) -> None:
     """
     Python-side HMP -> PLINK streaming converter used as compatibility fallback.
@@ -1072,13 +1160,14 @@ def _convert_hmp_to_plink_streaming(
                 continue
             yield geno_np, sites_list
 
+    fmt_norm = str(fmt).strip().lower() or "plink"
     save_genotype_streaming(
         str(out_prefix),
         sample_ids,
         _iter_chunks(),
-        fmt="plink",
+        fmt=fmt_norm,
         total_snps=None,
-        desc="Caching HMP as PLINK",
+        desc=f"Caching HMP as {'PGEN' if fmt_norm == 'pgen' else 'PLINK'}",
     )
 
 
@@ -1178,7 +1267,7 @@ def _ensure_plink_cache(
                 str(cache_dir),
             ),
         )
-        _ensure_plink_cache_at(
+        return _ensure_plink_cache_at(
             fallback,
             prefix,
             vcf_path,
@@ -1187,10 +1276,9 @@ def _ensure_plink_cache(
             missing_rate=missing_rate,
             het=het,
         )
-        return fallback
 
     try:
-        _ensure_plink_cache_at(
+        return _ensure_plink_cache_at(
             primary,
             prefix,
             vcf_path,
@@ -1199,7 +1287,6 @@ def _ensure_plink_cache(
             missing_rate=missing_rate,
             het=het,
         )
-        return primary
     except Exception as ex:
         if fallback is None or (fallback == primary) or (not _looks_like_permission_error(ex)):
             raise
@@ -1207,7 +1294,7 @@ def _ensure_plink_cache(
             f"vcf-perm:{prefix}:{cache_dir}",
             _genotype_cache_permission_retry_message(primary, str(cache_dir)),
         )
-        _ensure_plink_cache_at(
+        return _ensure_plink_cache_at(
             fallback,
             prefix,
             vcf_path,
@@ -1216,7 +1303,6 @@ def _ensure_plink_cache(
             missing_rate=missing_rate,
             het=het,
         )
-        return fallback
 
 
 def _ensure_plink_cache_for_cli_source(
@@ -1248,7 +1334,7 @@ def _ensure_plink_cache_for_cli_source(
                 str(cache_dir),
             ),
         )
-        _ensure_plink_cache_from_source_at(
+        return _ensure_plink_cache_from_source_at(
             fallback,
             prefix,
             source_path,
@@ -1256,10 +1342,9 @@ def _ensure_plink_cache_for_cli_source(
             snps_only=bool(snps_only),
             threads=threads,
         )
-        return fallback
 
     try:
-        _ensure_plink_cache_from_source_at(
+        return _ensure_plink_cache_from_source_at(
             primary,
             prefix,
             source_path,
@@ -1267,7 +1352,6 @@ def _ensure_plink_cache_for_cli_source(
             snps_only=bool(snps_only),
             threads=threads,
         )
-        return primary
     except Exception as ex:
         if fallback is None or (fallback == primary) or (not _looks_like_permission_error(ex)):
             raise
@@ -1275,7 +1359,7 @@ def _ensure_plink_cache_for_cli_source(
             f"{source_label.lower()}-perm:{prefix}:{cache_dir}",
             _genotype_cache_permission_retry_message(primary, str(cache_dir)),
         )
-        _ensure_plink_cache_from_source_at(
+        return _ensure_plink_cache_from_source_at(
             fallback,
             prefix,
             source_path,
@@ -1283,7 +1367,6 @@ def _ensure_plink_cache_for_cli_source(
             snps_only=bool(snps_only),
             threads=threads,
         )
-        return fallback
 
 
 def _ensure_txt_npy_cache_for_cli(
@@ -1395,8 +1478,18 @@ def prepare_cli_input_cache(
 
 
 def _remove_plink_cache_files(cache_prefix: str) -> None:
-    for ext in ("bed", "bim", "fam"):
-        path = f"{cache_prefix}.{ext}"
+    low = str(cache_prefix).lower()
+    if low.endswith(".pgen"):
+        base = str(cache_prefix)[:-5]
+        exts: tuple[str, ...] = ("pgen", "pvar", "pvar.zst", "psam")
+    elif low.endswith(".bed"):
+        base = str(cache_prefix)[:-4]
+        exts = ("bed", "bim", "fam")
+    else:
+        base = _strip_known_suffix(str(cache_prefix))
+        exts = ("bed", "bim", "fam", "pgen", "pvar", "pvar.zst", "psam")
+    for ext in exts:
+        path = f"{base}.{ext}"
         if os.path.exists(path):
             os.remove(path)
 
@@ -1410,6 +1503,11 @@ def _is_likely_broken_plink_cache_error(exc: Exception) -> bool:
         "bim row count mismatch",
         "invalid bed",
         "bed magic",
+        "invalid pgen",
+        "pgen magic",
+        "malformed pvar",
+        "malformed psam",
+        "zstd",
         "not enough bytes",
         "unexpected eof",
         "truncated",
@@ -1541,7 +1639,7 @@ _PLINK_INDENTED_LINE = re.compile(rb"\n[ \t\v\f\x1c-\x1f]")
 _PLINK_LINE_WHITESPACE = b"\n \t\v\f\x1c\x1d\x1e\x1f"
 
 
-def _count_plink_bim_rows(prefix: str) -> int:
+def _count_plink_bim_rows(prefix: str, *, strict_pgen_header: bool = False) -> int:
     resolved = detect_existing_plink_kind(str(prefix))
     if resolved is None:
         raise FileNotFoundError(f"Cannot resolve PLINK variant metadata for {prefix}")
@@ -1556,7 +1654,9 @@ def _count_plink_bim_rows(prefix: str) -> int:
             n_snps = int(reader.n_snps)
             if n_snps > 0:
                 return n_snps
-        except Exception:
+        except Exception as ex:
+            if strict_pgen_header and _is_likely_broken_plink_cache_error(ex):
+                raise
             # Keep a compatibility fallback for wheels built before the
             # native PGEN header-count path was available.
             pass
@@ -2464,8 +2564,10 @@ def inspect_genotype_file(
             het=float(het),
         )
         try:
-            reader = BedChunkReader(cache_prefix, 0.0, 1.0)
-            return reader.sample_ids, reader.n_snps
+            return _read_plink_fam_sample_ids(cache_prefix), _count_plink_bim_rows(
+                cache_prefix,
+                strict_pgen_header=True,
+            )
         except Exception as ex:
             if not _is_likely_broken_plink_cache_error(ex):
                 raise
@@ -2486,8 +2588,10 @@ def inspect_genotype_file(
                 missing_rate=float(missing_rate),
                 het=float(het),
             )
-            reader = BedChunkReader(cache_prefix, 0.0, 1.0)
-            return reader.sample_ids, reader.n_snps
+            return _read_plink_fam_sample_ids(cache_prefix), _count_plink_bim_rows(
+                cache_prefix,
+                strict_pgen_header=True,
+            )
 
     if kind == "hmp":
         if src_path is None:
@@ -2499,8 +2603,10 @@ def inspect_genotype_file(
                 source_label="HMP",
                 snps_only=bool(snps_only),
             )
-            reader = BedChunkReader(cache_prefix, 0.0, 1.0)
-            return reader.sample_ids, reader.n_snps
+            return _read_plink_fam_sample_ids(cache_prefix), _count_plink_bim_rows(
+                cache_prefix,
+                strict_pgen_header=True,
+            )
         except Exception:
             # Compatibility fallback: keep direct HMP inspect available.
             reader = HmpChunkReader(

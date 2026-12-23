@@ -458,6 +458,13 @@ def _prepare_adamixture_input(
         threads=max(1, int(threads)),
     )
     cache_prefix = str(cache_prefix)
+    if cache_prefix.lower().endswith(".pgen"):
+        if not Path(cache_prefix).is_file():
+            raise RuntimeError(
+                "ADAMIXTURE genotype cache was not created: "
+                f"{cache_prefix}"
+            )
+        return cache_prefix, "PFILE"
     bed_path = cache_prefix if cache_prefix.lower().endswith(".bed") else f"{cache_prefix}.bed"
     if not Path(bed_path).is_file():
         raise RuntimeError(

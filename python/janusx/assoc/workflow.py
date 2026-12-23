@@ -3120,7 +3120,12 @@ def _detect_cache_need(
             max_missing_rate=float(max_missing_rate),
             het_threshold=float(het_threshold),
         )
-        targets = [f"{cprefix}.bed", f"{cprefix}.bim", f"{cprefix}.fam"]
+        pvar_path = (
+            f"{cprefix}.pvar.zst"
+            if os.path.isfile(f"{cprefix}.pvar.zst")
+            else f"{cprefix}.pvar"
+        )
+        targets = [f"{cprefix}.pgen", pvar_path, f"{cprefix}.psam"]
         all_exist = all(os.path.isfile(p) for p in targets)
         stale = False
         if all_exist and os.path.isfile(genofile):
@@ -3130,10 +3135,13 @@ def _detect_cache_need(
         return (not all_exist) or stale, "vcf", targets
 
     if kind_forced == "hmp" or low.endswith(".hmp.gz") or low.endswith(".hmp"):
-        # HMP caching currently uses the non-parameterized PLINK cache prefix (~base)
-        # from gfreader's source-cache path.
         cprefix = f"{genotype_cache_prefix(genofile, snps_only=bool(snps_only))}.snp{1 if bool(snps_only) else 0}"
-        targets = [f"{cprefix}.bed", f"{cprefix}.bim", f"{cprefix}.fam"]
+        pvar_path = (
+            f"{cprefix}.pvar.zst"
+            if os.path.isfile(f"{cprefix}.pvar.zst")
+            else f"{cprefix}.pvar"
+        )
+        targets = [f"{cprefix}.pgen", pvar_path, f"{cprefix}.psam"]
         all_exist = all(os.path.isfile(p) for p in targets)
         stale = False
         if all_exist and os.path.isfile(genofile):
@@ -3851,13 +3859,13 @@ def load_or_build_grm_with_cache(
                 "GRM cache materialization to PLINK BED failed; "
                 f"input={genofile_for_grm}, reason={ex}",
             )
-        cached_prefix = _as_plink_prefix(cached_candidate) if cached_candidate != "" else None
+        cached_prefix = _as_plink_input_path(cached_candidate) if cached_candidate != "" else None
         if cached_prefix is not None:
             genofile_for_grm = str(cached_prefix)
             _log_file_only(
                 logger,
                 logging.INFO,
-                f"GRM input switched to PLINK cache prefix: {genofile_for_grm}",
+                f"GRM input switched to PLINK cache: {genofile_for_grm}",
             )
 
     if ids_preloaded is not None and n_snps_preloaded is not None:
@@ -4698,8 +4706,15 @@ def prepare_streaming_context(
         # Keep parameterized candidate for forward compatibility.
         cache_candidates.append(str(cache_prefix))
     for cp in cache_candidates:
+        if (
+            os.path.isfile(f"{cp}.pgen")
+            and (os.path.isfile(f"{cp}.pvar.zst") or os.path.isfile(f"{cp}.pvar"))
+            and os.path.isfile(f"{cp}.psam")
+        ):
+            stream_genofile = f"{cp}.pgen"
+            break
         if all(os.path.isfile(f"{cp}.{ext}") for ext in ("bed", "bim", "fam")):
-            stream_genofile = str(cp)
+            stream_genofile = f"{cp}.bed"
             break
 
     need_bed_cache_now = bool(
@@ -4721,7 +4736,7 @@ def prepare_streaming_context(
                     threads=int(max(1, int(threads))),
                 )
             )
-            cached_prefix = _as_plink_prefix(cached_cli)
+            cached_prefix = _as_plink_input_path(cached_cli)
             if cached_prefix is not None:
                 stream_genofile = str(cached_prefix)
                 _log_file_only(
@@ -4902,8 +4917,21 @@ def prepare_streaming_context(
     # Re-check once so downstream full-rust packed routes can use it.
     if _as_plink_prefix(stream_genofile) is None and len(cache_candidates) > 0:
         for cp in cache_candidates:
+            has_pgen_cache = (
+                os.path.isfile(f"{cp}.pgen")
+                and os.path.isfile(f"{cp}.psam")
+                and (os.path.isfile(f"{cp}.pvar.zst") or os.path.isfile(f"{cp}.pvar"))
+            )
+            if has_pgen_cache:
+                stream_genofile = f"{cp}.pgen"
+                _log_file_only(
+                    logger,
+                    logging.INFO,
+                    f"Streaming genotype switched to packed cache: {stream_genofile}",
+                )
+                break
             if all(os.path.isfile(f"{cp}.{ext}") for ext in ("bed", "bim", "fam")):
-                stream_genofile = str(cp)
+                stream_genofile = f"{cp}.bed"
                 _log_file_only(
                     logger,
                     logging.INFO,
@@ -7966,15 +7994,13 @@ def _prepare_qtn_packed_preload(
                 force_kind=force_kind,
                 threads=int(args.thread),
             )
-            prefix = canonical_plink_input_path(cache_path, "bfile")
-            if _as_plink_prefix(prefix) is None:
-                prefix = None
+            prefix = _as_plink_input_path(cache_path)
         except ValueError as ex:
             _abort_cli_input_error(logger, ex)
         if prefix is None:
             _abort_cli_input_error(
                 logger,
-                ValueError(f"Unable to materialize QTN input as PLINK BED: {path}"),
+                ValueError(f"Unable to materialize QTN input as PLINK BED/PGEN: {path}"),
             )
     with CliStatus(
         "Loading QTN genotype (Full packed)...",

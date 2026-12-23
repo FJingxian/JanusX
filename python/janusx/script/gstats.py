@@ -1119,7 +1119,7 @@ def main() -> None:
         if not (args.bfile or args.pfile):
             delim = "," if (args.file and str(gfile).lower().endswith(".csv")) else None
             t_cache = time.monotonic()
-            with reporter.prep_stage("Caching genotype as PLINK BED"):
+            with reporter.prep_stage("Caching genotype"):
                 cache_path = prepare_cli_input_cache(
                     str(gfile),
                     snps_only=False,
@@ -1127,9 +1127,16 @@ def main() -> None:
                     prefer_plink_for_txt=True,
                     threads=int(args.threads),
                 )
-            plink_input_path = canonical_plink_input_path(str(cache_path), "bfile")
+            resolved_cache = detect_existing_plink_kind(str(cache_path))
+            cache_kind = (
+                resolved_cache[0]
+                if resolved_cache is not None
+                else ("pfile" if str(cache_path).lower().endswith(".pgen") else "bfile")
+            )
+            plink_input_path = canonical_plink_input_path(str(cache_path), cache_kind)
+            cache_label = "PLINK 2 PGEN" if cache_kind == "pfile" else "PLINK BED"
             reporter.prep(
-                f"Cached genotype as PLINK BED: {os.path.basename(plink_input_path)} "
+                f"Cached genotype as {cache_label}: {os.path.basename(plink_input_path)} "
                 f"[{format_elapsed(time.monotonic() - t_cache)}]"
             )
         else:

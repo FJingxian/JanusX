@@ -5226,6 +5226,43 @@ pub(crate) fn extract_vcf_sample_gt_code(sample_bytes: &[u8], gt_idx: usize) -> 
         .unwrap_or(-9)
 }
 
+/// Parse a diploid biallelic VCF GT token into `(dosage_code, het_phase_state)`:
+/// - `dosage_code`: `0` (`0/0` or `0|0`), `1` (`0/1`, `1/0`, `0|1`, `1|0`), `2` (`1/1` or `1|1`), `-9` (missing/other)
+/// - `het_phase_state`: `0` (not a phased het), `1` (`0|1`), `2` (`1|0`)
+#[inline]
+pub(crate) fn parse_vcf_gt_code_and_phase(gt_bytes: &[u8]) -> (i8, u8) {
+    if gt_bytes.len() == 3 {
+        match (gt_bytes[0], gt_bytes[1], gt_bytes[2]) {
+            (b'0', b'/' | b'|', b'0') => (0, 0),
+            (b'0', b'/', b'1') | (b'1', b'/', b'0') => (1, 0),
+            (b'0', b'|', b'1') => (1, 1),
+            (b'1', b'|', b'0') => (1, 2),
+            (b'1', b'/' | b'|', b'1') => (2, 0),
+            _ => (-9, 0),
+        }
+    } else {
+        (-9, 0)
+    }
+}
+
+#[inline]
+pub(crate) fn extract_vcf_sample_gt_code_and_phase(
+    sample_bytes: &[u8],
+    gt_idx: usize,
+) -> (i8, u8) {
+    if gt_idx == 0 {
+        if sample_bytes.len() >= 3 && (sample_bytes.len() == 3 || sample_bytes[3] == b':') {
+            return parse_vcf_gt_code_and_phase(&sample_bytes[..3]);
+        }
+        return (-9, 0);
+    }
+    sample_bytes
+        .split(|&b| b == b':')
+        .nth(gt_idx)
+        .map(parse_vcf_gt_code_and_phase)
+        .unwrap_or((-9, 0))
+}
+
 // ======================================================================
 // HMP SNP iterator (single SNP each time)
 // Supports HapMap text files (.hmp / .hmp.gz).

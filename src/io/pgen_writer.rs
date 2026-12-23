@@ -107,6 +107,14 @@ impl PgenWriter {
         Self::create_with_options(prefix, samples, false, true)
     }
 
+    pub(crate) fn create_overwrite_with_options(
+        prefix: &Path,
+        samples: &[String],
+        compress_pvar: bool,
+    ) -> Result<Self, String> {
+        Self::create_with_options(prefix, samples, compress_pvar, true)
+    }
+
     fn create_with_options(
         prefix: &Path,
         samples: &[String],
@@ -277,15 +285,14 @@ impl PgenWriter {
             ));
         }
 
-        let mut hardcalls = vec![0u8; self.n_samples.div_ceil(4)];
-        let phase_info = encode_phase_track(calls)?;
+        let mut row = Vec::with_capacity(self.n_samples);
         for (sample, call) in calls.iter().enumerate() {
             call.validate_alleles(meta.allele_count())?;
-            let category = match call.alleles {
-                [Some(0), Some(0)] => 0,
-                [Some(0), Some(1)] | [Some(1), Some(0)] => 1,
-                [Some(1), Some(1)] => 2,
-                [None, None] => 3,
+            let g = match call.alleles {
+                [Some(0), Some(0)] => 0i8,
+                [Some(0), Some(1)] | [Some(1), Some(0)] => 1i8,
+                [Some(1), Some(1)] => 2i8,
+                [None, None] => -9i8,
                 _ => {
                     return Err(format!(
                         "PGEN output requires complete biallelic hard calls at {}:{} sample {}",
@@ -295,25 +302,31 @@ impl PgenWriter {
                     ));
                 }
             };
-            let bit_offset = (sample & 3) * 2;
-            hardcalls[sample >> 2] |= category << bit_offset;
+            row.push(g);
         }
 
-        // Aux2 header bit 0 clear means phase information is present for every
-        // heterozygote; remaining bits encode the 1|0 orientation.
-        let mut record = hardcalls;
-        record.extend_from_slice(&phase_info);
-        self.hardcall_state.has_anchor = false;
-        self.hardcall_state.ld_chain_len = 0;
-        self.write_encoded_record(0x10, &record, meta)?;
-        Ok(())
+        let phase_info = encode_optional_phase_track(calls);
+        let id = if meta.id.is_empty() {
+            "."
+        } else {
+            meta.id.as_str()
+        };
+        self.write_hardcall_row_with_phase(
+            meta.chrom.as_str(),
+            meta.pos,
+            id,
+            meta.ref_allele.as_str(),
+            meta.alt_alleles[0].as_str(),
+            &row,
+            phase_info.as_deref(),
+        )
     }
 
     /// Write an unphased biallelic hard-call row from JanusX's compact
     /// genotype coding (0, 1, 2, and a negative value for missing).
     ///
-    /// Emits PLINK 2 spec-compliant unphased Mode `0x10` records (types
-    /// `0..=7`: all-0, sparse difflist, 1-bit + difflist, LD-compressed
+    /// Emits PLINK 2 spec-compliant Mode `0x10` records (types `0..=7`:
+    /// all-0, sparse difflist, 1-bit + difflist, LD-compressed
     /// direct/inverted, and uncompressed 2-bit fallback) with no phase
     /// auxiliary track.
     pub(crate) fn write_hardcall_row(
@@ -324,6 +337,24 @@ impl PgenWriter {
         ref_allele: &str,
         alt_allele: &str,
         row: &[i8],
+    ) -> Result<(), String> {
+        self.write_hardcall_row_with_phase(chrom, pos, id, ref_allele, alt_allele, row, None)
+    }
+
+    /// Write a biallelic hard-call row with an optional PLINK 2 aux2 phase
+    /// track. When `phase_track` is `Some(bytes)` and non-empty, bit `0x10` is
+    /// set on the compressed record type and `bytes` are appended immediately
+    /// after the compressed hard-call payload. When `None`, zero extra phase
+    /// bytes are emitted so unphased files stay in 4-bit type table mode.
+    pub(crate) fn write_hardcall_row_with_phase(
+        &mut self,
+        chrom: &str,
+        pos: u64,
+        id: &str,
+        ref_allele: &str,
+        alt_allele: &str,
+        row: &[i8],
+        phase_track: Option<&[u8]>,
     ) -> Result<(), String> {
         if row.len() != self.n_samples {
             return Err(format!(
@@ -355,12 +386,25 @@ impl PgenWriter {
         }
 
         let allow_ld = (self.variant_count % PGEN_BLOCK_VARIANTS) != 0;
-        let record_type = encode_hardcall_row_compressed(row, allow_ld, &mut self.hardcall_state);
-        let record_len = self.hardcall_state.best_record.len();
+        let hc_type = encode_hardcall_row_compressed(row, allow_ld, &mut self.hardcall_state);
+        let phase_opt = phase_track.filter(|b| !b.is_empty());
+        let (record_type, record_len) = if let Some(phase_bytes) = phase_opt {
+            (
+                hc_type | 0x10,
+                self.hardcall_state.best_record.len() + phase_bytes.len(),
+            )
+        } else {
+            (hc_type, self.hardcall_state.best_record.len())
+        };
         self.start_record(record_type, record_len)?;
         self.data
             .write_all(&self.hardcall_state.best_record)
             .map_err(|err| format!("write {}: {err}", self.temp_data.display()))?;
+        if let Some(phase_bytes) = phase_opt {
+            self.data
+                .write_all(phase_bytes)
+                .map_err(|err| format!("write {}: {err}", self.temp_data.display()))?;
+        }
         self.write_pvar_row(
             chrom.as_bytes(),
             pos,
@@ -490,35 +534,6 @@ impl PgenWriter {
             .flush()
             .map_err(|err| format!("flush {}: {err}", self.temp_psam.display()))?;
         Ok(())
-    }
-
-    fn write_encoded_record(
-        &mut self,
-        record_type: u8,
-        record: &[u8],
-        meta: &VariantMeta,
-    ) -> Result<(), String> {
-        self.write_record_payload(record_type, record)?;
-        let id = if meta.id.is_empty() {
-            b".".as_slice()
-        } else {
-            meta.id.as_bytes()
-        };
-        self.write_pvar_row(
-            meta.chrom.as_bytes(),
-            meta.pos,
-            id,
-            meta.ref_allele.as_bytes(),
-            meta.alt_alleles[0].as_bytes(),
-        )
-    }
-
-    fn write_record_payload(&mut self, record_type: u8, record: &[u8]) -> Result<(), String> {
-        let record_len = record.len();
-        self.start_record(record_type, record_len)?;
-        self.data
-            .write_all(record)
-            .map_err(|err| format!("write {}: {err}", self.temp_data.display()))
     }
 
     fn start_record(&mut self, record_type: u8, record_len: usize) -> Result<(), String> {
@@ -1479,6 +1494,32 @@ pub(crate) fn encode_hardcall_rows_parallel<'a, F>(
 where
     F: Fn(usize) -> &'a [i8] + Sync,
 {
+    encode_hardcall_rows_with_phase_parallel(
+        n_samples,
+        start_variant_idx,
+        n_rows,
+        get_row,
+        |_| None,
+    )
+}
+
+/// Encode a batch of biallelic hard-call rows with optional per-row PLINK 2
+/// aux2 phase tracks into compressed Mode `0x10` chunks in parallel.
+///
+/// Rows with `None` (or empty) phase tracks omit the aux2 track and keep
+/// `record_type` in `0..=7`; rows with a non-empty phase track set bit `0x10`
+/// and append the phase bytes immediately after the compressed hard-call track.
+pub(crate) fn encode_hardcall_rows_with_phase_parallel<'a, F, P>(
+    n_samples: usize,
+    start_variant_idx: usize,
+    n_rows: usize,
+    get_row: F,
+    get_phase: P,
+) -> Result<Vec<EncodedHardcallChunk>, String>
+where
+    F: Fn(usize) -> &'a [i8] + Sync,
+    P: Fn(usize) -> Option<&'a [u8]> + Sync,
+{
     if n_rows == 0 {
         return Ok(Vec::new());
     }
@@ -1515,13 +1556,21 @@ where
                 }
                 let global_idx = start_variant_idx + row_idx;
                 let allow_ld = local_idx > 0 && (global_idx % PGEN_BLOCK_VARIANTS) != 0;
-                let record_type = encode_hardcall_row_compressed(row, allow_ld, &mut state);
-                let record_len = state.best_record.len();
+                let hc_type = encode_hardcall_row_compressed(row, allow_ld, &mut state);
+                let phase_opt = get_phase(row_idx).filter(|b| !b.is_empty());
+                let (record_type, record_len) = if let Some(phase_bytes) = phase_opt {
+                    (hc_type | 0x10, state.best_record.len() + phase_bytes.len())
+                } else {
+                    (hc_type, state.best_record.len())
+                };
                 if record_len > u32::MAX as usize {
                     return Err("PGEN record exceeds the 32-bit record-length limit".to_owned());
                 }
                 let encoded_len = record_len as u32;
                 payload.extend_from_slice(&state.best_record);
+                if let Some(phase_bytes) = phase_opt {
+                    payload.extend_from_slice(phase_bytes);
+                }
                 types.push(record_type);
                 lengths.push(encoded_len);
                 max_record_len = max_record_len.max(encoded_len);
@@ -2086,28 +2135,30 @@ fn write_pgen_from_parts(
         .map_err(|err| format!("flush {}: {err}", temp_pgen.display()))
 }
 
-fn encode_phase_track(calls: &DiploidCalls) -> Result<Vec<u8>, String> {
-    let heterozygote_count = calls.iter().filter(|call| call.is_heterozygous()).count();
+/// Encode a PLINK 2 aux2 phase track from per-heterozygote state codes:
+///   - `0`: unphased heterozygote (`0/1` or `1/0`)
+///   - `1`: phased `0|1`
+///   - `2`: phased `1|0`
+///
+/// Returns `None` when the row has zero phased heterozygotes so callers can
+/// omit the aux2 track completely and keep 4-bit record types.
+pub(crate) fn encode_phase_track_from_het_states(het_states: &[u8]) -> Option<Vec<u8>> {
+    let heterozygote_count = het_states.len();
     if heterozygote_count == 0 {
-        return Ok(vec![0]);
+        return None;
     }
-    let phased_count = calls
-        .iter()
-        .filter(|call| call.is_heterozygous() && call.phased)
-        .count();
-    let all_phased = phased_count == heterozygote_count;
-    if all_phased {
+    let phased_count = het_states.iter().filter(|&&st| st != 0).count();
+    if phased_count == 0 {
+        return None;
+    }
+    if phased_count == heterozygote_count {
         let mut bytes = vec![0u8; (heterozygote_count + 1).div_ceil(8)];
-        for (index, call) in calls
-            .iter()
-            .filter(|call| call.is_heterozygous())
-            .enumerate()
-        {
-            if call.alleles == [Some(1), Some(0)] {
+        for (index, &st) in het_states.iter().enumerate() {
+            if st == 2 {
                 set_bit(&mut bytes, index + 1);
             }
         }
-        return Ok(bytes);
+        return Some(bytes);
     }
 
     let presence_bytes = (heterozygote_count + 1).div_ceil(8);
@@ -2115,21 +2166,40 @@ fn encode_phase_track(calls: &DiploidCalls) -> Result<Vec<u8>, String> {
     let mut bytes = vec![0u8; presence_bytes + orientation_bytes];
     bytes[0] |= 1;
     let mut phase_index = 0usize;
-    for (het_index, call) in calls
-        .iter()
-        .filter(|call| call.is_heterozygous())
-        .enumerate()
-    {
-        if !call.phased {
+    for (het_index, &st) in het_states.iter().enumerate() {
+        if st == 0 {
             continue;
         }
         set_bit(&mut bytes, het_index + 1);
-        if call.alleles == [Some(1), Some(0)] {
+        if st == 2 {
             set_bit(&mut bytes[presence_bytes..], phase_index);
         }
         phase_index += 1;
     }
-    Ok(bytes)
+    Some(bytes)
+}
+
+fn encode_optional_phase_track(calls: &DiploidCalls) -> Option<Vec<u8>> {
+    let mut het_states: Vec<u8> = Vec::new();
+    for call in calls.iter() {
+        if !call.is_heterozygous() {
+            continue;
+        }
+        let st = if !call.phased {
+            0u8
+        } else if call.alleles == [Some(1), Some(0)] {
+            2u8
+        } else {
+            1u8
+        };
+        het_states.push(st);
+    }
+    encode_phase_track_from_het_states(&het_states)
+}
+
+#[cfg(test)]
+fn encode_phase_track(calls: &DiploidCalls) -> Result<Vec<u8>, String> {
+    Ok(encode_optional_phase_track(calls).unwrap_or_else(|| vec![0]))
 }
 
 fn set_bit(bytes: &mut [u8], bit: usize) {
@@ -2640,6 +2710,349 @@ mod tests {
                 expected.as_slice(),
                 "parallel batch row {row_idx} mismatch"
             );
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn compressed_hardcalls_with_phase_roundtrip_all_modes_including_ld_and_diploid_calls() {
+        use super::{
+            encode_phase_track_from_het_states, PgenWriter,
+        };
+        use crate::imp::types::{DiploidCall, DiploidCalls, VariantMeta};
+        use crate::pgen::PgenReader;
+
+        let n_samples = 128usize;
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "janusx-pgen-compressed-phase-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let prefix = root.join("phased_compressed");
+        let samples: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+
+        // Helper: compute expected (phase_present, phase_orient) bitvectors for a row
+        // given per-sample het phase state (0=unphased, 1=0|1, 2=1|0; non-het ignored).
+        let build_phase = |row: &[i8], per_sample_phase: &[u8]| -> Option<Vec<u8>> {
+            let mut het_states = Vec::new();
+            for (&g, &st) in row.iter().zip(per_sample_phase.iter()) {
+                if g == 1 {
+                    het_states.push(st);
+                }
+            }
+            encode_phase_track_from_het_states(&het_states)
+        };
+
+        // Row 0: sparse common-0 (type 4 | 0x10) with all-phased hets
+        let mut r0 = vec![0i8; n_samples];
+        let mut p0 = vec![0u8; n_samples];
+        r0[5] = 1;
+        p0[5] = 1; // 0|1
+        r0[19] = 1;
+        p0[19] = 2; // 1|0
+        r0[80] = 2;
+
+        // Row 1: 1-bit + difflist (type 1 | 0x10) with mixed phased/unphased hets
+        let mut r1: Vec<i8> = (0..n_samples).map(|i| if i % 3 == 0 { 2 } else { 0 }).collect();
+        let mut p1 = vec![0u8; n_samples];
+        r1[4] = 1;
+        p1[4] = 2; // 1|0
+        r1[17] = 1;
+        p1[17] = 0; // 0/1 unphased
+        r1[99] = 1;
+        p1[99] = 1; // 0|1
+
+        // Row 2: direct LD copy of Row 1 (type 2 | 0x10) with different phase orientations
+        let mut r2 = r1.clone();
+        let mut p2 = vec![0u8; n_samples];
+        r2[10] = 1;
+        p2[4] = 1; // 0|1
+        p2[10] = 2; // 1|0
+        p2[17] = 2; // 1|0
+        p2[99] = 0; // unphased
+
+        // Row 3: inverted LD copy of Row 1 (type 3 | 0x10) with all-phased hets
+        let mut r3: Vec<i8> = r1
+            .iter()
+            .map(|&g| match g {
+                0 => 2,
+                2 => 0,
+                other => other,
+            })
+            .collect();
+        let mut p3 = vec![0u8; n_samples];
+        r3[4] = 1;
+        p3[4] = 2; // 1|0
+        r3[17] = 1;
+        p3[17] = 1; // 0|1
+        r3[99] = 1;
+        p3[99] = 2; // 1|0
+
+        // Row 4: dense 2-bit (type 0 | 0x10) with mixed phase
+        let r4: Vec<i8> = (0..n_samples)
+            .map(|i| match i % 4 {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                _ => -9,
+            })
+            .collect();
+        let mut p4 = vec![0u8; n_samples];
+        for i in (1..n_samples).step_by(4) {
+            p4[i] = match (i / 4) % 3 {
+                0 => 0,
+                1 => 1,
+                _ => 2,
+            };
+        }
+
+        // Row 5: unphased hets (phase_track == None -> no 0x10 bit)
+        let mut r5 = vec![0i8; n_samples];
+        r5[2] = 1;
+        r5[60] = 1;
+        let p5 = vec![0u8; n_samples];
+
+        // Row 6: via write_row (DiploidCalls) with phased hets
+        let mut diploid_vec = Vec::with_capacity(n_samples);
+        let mut r6 = vec![0i8; n_samples];
+        let mut p6 = vec![0u8; n_samples];
+        for i in 0..n_samples {
+            if i == 7 {
+                diploid_vec.push(DiploidCall { alleles: [Some(1), Some(0)], phased: true });
+                r6[i] = 1;
+                p6[i] = 2;
+            } else if i == 33 {
+                diploid_vec.push(DiploidCall { alleles: [Some(0), Some(1)], phased: true });
+                r6[i] = 1;
+                p6[i] = 1;
+            } else if i == 90 {
+                diploid_vec.push(DiploidCall { alleles: [Some(0), Some(1)], phased: false });
+                r6[i] = 1;
+                p6[i] = 0;
+            } else if i % 5 == 0 {
+                diploid_vec.push(DiploidCall { alleles: [Some(1), Some(1)], phased: true });
+                r6[i] = 2;
+            } else {
+                diploid_vec.push(DiploidCall { alleles: [Some(0), Some(0)], phased: false });
+                r6[i] = 0;
+            }
+        }
+
+        let rows = vec![r0, r1, r2, r3, r4, r5, r6];
+        let phases = vec![p0, p1, p2, p3, p4, p5, p6];
+
+        let mut writer = PgenWriter::create_overwrite(&prefix, &samples).unwrap();
+        for idx in 0..6 {
+            let phase_bytes = build_phase(&rows[idx], &phases[idx]);
+            writer
+                .write_hardcall_row_with_phase(
+                    "1",
+                    (idx + 1) as u64 * 100,
+                    &format!("snp{idx}"),
+                    "A",
+                    "G",
+                    &rows[idx],
+                    phase_bytes.as_deref(),
+                )
+                .unwrap();
+        }
+        let meta6 = VariantMeta {
+            chrom: "1".to_owned(),
+            pos: 700,
+            id: "snp6".to_owned(),
+            ref_allele: "C".to_owned(),
+            alt_alleles: vec!["T".to_owned()],
+        };
+        writer
+            .write_row(&meta6, &DiploidCalls::from_calls(diploid_vec), None)
+            .unwrap();
+        writer.finish().unwrap();
+
+        let pgen_path = prefix.with_extension("pgen");
+        let mut reader = PgenReader::open(&pgen_path, n_samples, rows.len()).unwrap();
+        let mut decoded_f32 = vec![0.0_f32; rows.len() * n_samples];
+        assert_eq!(
+            reader
+                .read_source_block_f32(0, rows.len(), &mut decoded_f32)
+                .unwrap(),
+            rows.len()
+        );
+        let bytes_per_var = n_samples.div_ceil(4);
+        let mut packed_hc = vec![0u8; rows.len() * bytes_per_var];
+        assert_eq!(
+            reader
+                .read_source_block(0, rows.len(), &mut packed_hc)
+                .unwrap(),
+            rows.len()
+        );
+        let words_per_row = n_samples.div_ceil(64);
+        let mut phase_present = vec![0u64; rows.len() * words_per_row];
+        let mut phase_orient = vec![0u64; rows.len() * words_per_row];
+        assert_eq!(
+            reader
+                .read_source_block_phase_bits(
+                    0,
+                    rows.len(),
+                    &packed_hc,
+                    &mut phase_present,
+                    &mut phase_orient,
+                )
+                .unwrap(),
+            rows.len()
+        );
+
+        for row_idx in 0..rows.len() {
+            let expected_hc: Vec<f32> = rows[row_idx]
+                .iter()
+                .map(|&g| match g {
+                    0 => 0.0,
+                    1 => 1.0,
+                    2 => 2.0,
+                    _ => -9.0,
+                })
+                .collect();
+            assert_eq!(
+                &decoded_f32[row_idx * n_samples..(row_idx + 1) * n_samples],
+                expected_hc.as_slice(),
+                "hardcall mismatch at row {row_idx}"
+            );
+            for s in 0..n_samples {
+                let word = row_idx * words_per_row + (s >> 6);
+                let bit = 1u64 << (s & 63);
+                let got_present = (phase_present[word] & bit) != 0;
+                let got_orient = (phase_orient[word] & bit) != 0;
+                let st = if rows[row_idx][s] == 1 {
+                    phases[row_idx][s]
+                } else {
+                    0
+                };
+                assert_eq!(
+                    got_present,
+                    st != 0,
+                    "phase_present mismatch at row {row_idx} sample {s}"
+                );
+                assert_eq!(
+                    got_orient,
+                    st == 2,
+                    "phase_orient mismatch at row {row_idx} sample {s}"
+                );
+            }
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn parallel_batch_with_optional_phase_and_zstd_pvar_roundtrips() {
+        use super::{
+            encode_hardcall_rows_with_phase_parallel, encode_phase_track_from_het_states,
+            HardcallRowMeta, PgenWriter,
+        };
+        use crate::pgen::PgenReader;
+
+        let n_samples = 96usize;
+        let n_rows = 140usize;
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "janusx-pgen-par-phase-zst-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let prefix = root.join("par_phased");
+        let samples: Vec<String> = (0..n_samples).map(|i| format!("S{i}")).collect();
+
+        let mut rows: Vec<Vec<i8>> = Vec::with_capacity(n_rows);
+        let mut phase_states: Vec<Vec<u8>> = Vec::with_capacity(n_rows);
+        let mut phase_tracks: Vec<Option<Vec<u8>>> = Vec::with_capacity(n_rows);
+        for r in 0..n_rows {
+            let row: Vec<i8> = (0..n_samples)
+                .map(|i| match (i + r) % 5 {
+                    0 | 1 => 0,
+                    2 => 1,
+                    3 => 2,
+                    _ => -9,
+                })
+                .collect();
+            let mut st = vec![0u8; n_samples];
+            let mut het_st = Vec::new();
+            for i in 0..n_samples {
+                if row[i] == 1 {
+                    let code = if r % 3 == 0 {
+                        0 // unphased row
+                    } else if r % 3 == 1 {
+                        if (i + r) % 2 == 0 { 1 } else { 2 } // all-phased row
+                    } else {
+                        ((i + r) % 3) as u8 // mixed row
+                    };
+                    st[i] = code;
+                    het_st.push(code);
+                }
+            }
+            phase_tracks.push(encode_phase_track_from_het_states(&het_st));
+            rows.push(row);
+            phase_states.push(st);
+        }
+
+        let ids: Vec<String> = (0..n_rows).map(|i| format!("rs{i}")).collect();
+        let metas: Vec<HardcallRowMeta<'_>> = (0..n_rows)
+            .map(|i| HardcallRowMeta {
+                chrom: "1",
+                pos: (i as u64 + 1) * 10,
+                id: ids[i].as_str(),
+                ref_allele: "A",
+                alt_allele: "T",
+            })
+            .collect();
+
+        let mut writer = PgenWriter::create_overwrite_with_options(&prefix, &samples, true).unwrap();
+        let chunks = encode_hardcall_rows_with_phase_parallel(
+            n_samples,
+            0,
+            n_rows,
+            |i| rows[i].as_slice(),
+            |i| phase_tracks[i].as_deref(),
+        )
+        .unwrap();
+        writer.write_encoded_hardcall_chunks(&chunks, &metas).unwrap();
+        writer.finish().unwrap();
+
+        assert!(prefix.with_extension("pvar.zst").is_file());
+        let pgen_path = prefix.with_extension("pgen");
+        let mut reader = PgenReader::open(&pgen_path, n_samples, n_rows).unwrap();
+        let bytes_per_var = n_samples.div_ceil(4);
+        let mut packed_hc = vec![0u8; n_rows * bytes_per_var];
+        assert_eq!(reader.read_source_block(0, n_rows, &mut packed_hc).unwrap(), n_rows);
+        let words_per_row = n_samples.div_ceil(64);
+        let mut phase_present = vec![0u64; n_rows * words_per_row];
+        let mut phase_orient = vec![0u64; n_rows * words_per_row];
+        assert_eq!(
+            reader
+                .read_source_block_phase_bits(
+                    0,
+                    n_rows,
+                    &packed_hc,
+                    &mut phase_present,
+                    &mut phase_orient,
+                )
+                .unwrap(),
+            n_rows
+        );
+        for r in 0..n_rows {
+            for s in 0..n_samples {
+                let word = r * words_per_row + (s >> 6);
+                let bit = 1u64 << (s & 63);
+                let st = if rows[r][s] == 1 { phase_states[r][s] } else { 0 };
+                assert_eq!((phase_present[word] & bit) != 0, st != 0, "r={r} s={s}");
+                assert_eq!((phase_orient[word] & bit) != 0, st == 2, "r={r} s={s}");
+            }
         }
 
         fs::remove_dir_all(&root).unwrap();

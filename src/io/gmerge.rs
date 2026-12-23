@@ -13,10 +13,11 @@ use rayon::prelude::*;
 use rayon::ThreadPoolBuilder;
 
 use crate::gfcore::{
-    extract_vcf_sample_gt_code, find_vcf_gt_format_index, hmp_gt_bytes_to_code,
-    infer_hmp_ref_alt_from_bytes, normalize_genotype_prefix, open_text_maybe_gz,
-    parse_hmp_alleles_bytes, parse_i32_bytes_or_zero, process_snp_row, read_bim, trim_ascii_bytes,
-    trim_line_end_bytes, HmpSnpIter, RawTextChunkReader, SiteInfo,
+    extract_vcf_sample_gt_code, extract_vcf_sample_gt_code_and_phase, find_vcf_gt_format_index,
+    hmp_gt_bytes_to_code, infer_hmp_ref_alt_from_bytes, normalize_genotype_prefix,
+    open_text_maybe_gz, parse_hmp_alleles_bytes, parse_i32_bytes_or_zero, process_snp_row,
+    process_snp_row_with_stats_preserve_alt, read_bim,
+    trim_ascii_bytes, trim_line_end_bytes, HmpSnpIter, RawTextChunkReader, SiteInfo,
 };
 use crate::gfreader::build_sample_selection;
 use crate::gload::read_file_exact_at;
@@ -24,7 +25,10 @@ use crate::gwriter::{HmpWriter, PlinkBfileWriter, SampleRecord, VcfWriter};
 use crate::pgen::{
     normalize_pgen_prefix, path_uses_pgen, read_psam_fid_iids, read_pvar_sites, PgenReader,
 };
-use crate::pgen_writer::{encode_hardcall_rows_parallel, HardcallRowMeta, PgenWriter};
+use crate::pgen_writer::{
+    encode_hardcall_rows_parallel, encode_hardcall_rows_with_phase_parallel,
+    encode_phase_track_from_het_states, HardcallRowMeta, PgenWriter,
+};
 
 // ============================================================
 // Output format
@@ -146,6 +150,57 @@ fn write_pgen_batch_parallel(
             encode_hardcall_rows_parallel(n_samples, start_variant_idx, kept.len(), |i| {
                 kept[i].3.as_slice()
             })
+        })
+    })?;
+    writer.write_encoded_hardcall_chunks(&chunks, &metas)
+}
+
+fn write_pgen_batch_with_phase_parallel(
+    py: Python<'_>,
+    pool: &rayon::ThreadPool,
+    writer: &mut PgenWriter,
+    kept: &[(SiteInfo, String, String, Vec<i8>, Option<Vec<u8>>)],
+) -> Result<(), String> {
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let n_samples = kept[0].3.len();
+    let fallback_ids: Vec<Option<String>> = kept
+        .iter()
+        .map(|(site, _, _, _, _)| {
+            let trimmed = site.snp.trim();
+            if trimmed.is_empty() || trimmed == "." {
+                Some(format!("{}_{}", site.chrom, site.pos))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut metas: Vec<HardcallRowMeta<'_>> = Vec::with_capacity(kept.len());
+    for (idx, (site, gref, galt, _, _)) in kept.iter().enumerate() {
+        let pos = u64::try_from(site.pos)
+            .map_err(|_| format!("PGEN position {}:{} must be positive", site.chrom, site.pos))?;
+        let id = fallback_ids[idx]
+            .as_deref()
+            .unwrap_or_else(|| site.snp.trim());
+        metas.push(HardcallRowMeta {
+            chrom: &site.chrom,
+            pos,
+            id,
+            ref_allele: gref.as_str(),
+            alt_allele: galt.as_str(),
+        });
+    }
+    let start_variant_idx = writer.variant_count();
+    let chunks = py.detach(|| {
+        pool.install(|| {
+            encode_hardcall_rows_with_phase_parallel(
+                n_samples,
+                start_variant_idx,
+                kept.len(),
+                |i| kept[i].3.as_slice(),
+                |i| kept[i].4.as_deref(),
+            )
         })
     })?;
     writer.write_encoded_hardcall_chunks(&chunks, &metas)
@@ -702,7 +757,7 @@ mod tests {
             vcf_line, 5, &[], true, true, 0.0, 1.0, false, false, 1.0,
         );
         let pgen_out = super::process_vcf_bytes_for_pgen_output(
-            vcf_line, 5, &[], true, true, 0.0, 1.0, false, false, 1.0,
+            vcf_line, 5, &[], true, true, 0.0, 1.0, false, false, 1.0, false, false,
         );
         match (plink_out, pgen_out) {
             (
@@ -716,12 +771,14 @@ mod tests {
                     gref: g_ref,
                     galt: g_alt,
                     row_i8,
+                    phase_track,
                     ..
                 },
             ) => {
                 assert_eq!((p_ref.as_str(), p_alt.as_str()), ("G", "A"));
                 assert_eq!((g_ref.as_str(), g_alt.as_str()), ("G", "A"));
                 assert_eq!(row_i8, vec![0, 0, 1, -9, 2]);
+                assert!(phase_track.is_none());
                 // Check packed BED bytes match flipped row_i8: [0(00), 0(00), 1(10), miss(01)] -> 0b01_10_00_00 = 0x60; [2(11), pad(01), pad(01), pad(01)] -> 0b01_01_01_11 = 0x57
                 assert_eq!(row_bed, vec![0x60, 0x57]);
             }
@@ -734,7 +791,7 @@ mod tests {
             hmp_line, 5, &[], true, true, 0.0, 1.0, false, false, 1.0,
         );
         let hmp_pgen = super::process_hmp_bytes_for_pgen_output(
-            hmp_line, 5, &[], true, true, 0.0, 1.0, false, false, 1.0,
+            hmp_line, 5, &[], true, true, 0.0, 1.0, false, false, 1.0, false,
         );
         match (hmp_plink, hmp_pgen) {
             (
@@ -748,15 +805,94 @@ mod tests {
                     gref: g_ref,
                     galt: g_alt,
                     row_i8,
+                    phase_track,
                     ..
                 },
             ) => {
                 assert_eq!((p_ref.as_str(), p_alt.as_str()), ("G", "A"));
                 assert_eq!((g_ref.as_str(), g_alt.as_str()), ("G", "A"));
                 assert_eq!(row_i8, vec![0, 0, 1, -9, 2]);
+                assert!(phase_track.is_none());
                 assert_eq!(row_bed, vec![0x60, 0x57]);
             }
             _ => panic!("expected HMP Keep outcomes"),
+        }
+    }
+
+    #[test]
+    fn fast_text_pgen_preserve_alt_orientation_and_phase() {
+        // alt_freq > 0.5 (1|1, 1|1, 0|1, 1|0, 0/1) -> with preserve_alt_orientation=true,
+        // REF/ALT stay A/G, genotypes stay [2, 2, 1, 1, 1], and phase preserves mixed hets.
+        let vcf_phased =
+            b"1\t100\trs1\tA\tG\t.\tPASS\t.\tGT\t1|1\t1|1\t0|1\t1|0\t0/1";
+        match super::process_vcf_bytes_for_pgen_output(
+            vcf_phased, 5, &[], true, true, 0.0, 1.0, false, false, 1.0, true, true,
+        ) {
+            super::TextI8RowOutcome::Keep {
+                gref,
+                galt,
+                row_i8,
+                phase_track,
+                ..
+            } => {
+                assert_eq!((gref.as_str(), galt.as_str()), ("A", "G"));
+                assert_eq!(row_i8, vec![2, 2, 1, 1, 1]);
+                // 3 hets: [0|1 (phased 0), 1|0 (phased 1), 0/1 (unphased)]
+                // presence byte: bit0=1 (mixed), bit1=1 (het0 phased), bit2=1 (het1 phased), bit3=0 -> 0b0000_0111
+                // orientation byte: bit0=0 (het0 is 0|1), bit1=1 (het1 is 1|0) -> 0b0000_0010
+                assert_eq!(phase_track, Some(vec![0b0000_0111, 0b0000_0010]));
+            }
+            _ => panic!("expected VCF Keep outcome"),
+        }
+
+        // Same row with preserve_alt_orientation=false, preserve_phase=true -> flips REF/ALT
+        // AND flips 0|1 <-> 1|0 so phase orientation byte becomes 0b0000_0001.
+        match super::process_vcf_bytes_for_pgen_output(
+            vcf_phased, 5, &[], true, true, 0.0, 1.0, false, false, 1.0, false, true,
+        ) {
+            super::TextI8RowOutcome::Keep {
+                gref,
+                galt,
+                row_i8,
+                phase_track,
+                ..
+            } => {
+                assert_eq!((gref.as_str(), galt.as_str()), ("G", "A"));
+                assert_eq!(row_i8, vec![0, 0, 1, 1, 1]);
+                assert_eq!(phase_track, Some(vec![0b0000_0111, 0b0000_0001]));
+            }
+            _ => panic!("expected VCF Keep outcome"),
+        }
+
+        // Unphased VCF row with preserve_phase=true -> phase_track is None (zero overhead).
+        let vcf_unphased =
+            b"1\t200\trs2\tA\tG\t.\tPASS\t.\tGT\t0/0\t0/1\t1/0\t1/1\t./.";
+        match super::process_vcf_bytes_for_pgen_output(
+            vcf_unphased, 5, &[], true, true, 0.0, 1.0, false, false, 1.0, true, true,
+        ) {
+            super::TextI8RowOutcome::Keep { phase_track, .. } => {
+                assert!(phase_track.is_none());
+            }
+            _ => panic!("expected VCF Keep outcome"),
+        }
+
+        // HMP row with alt_freq > 0.5 and preserve_alt_orientation=true keeps A/G & [2, 2, 1, -9, 0].
+        let hmp_line = b"rs1\tA/G\t1\t100\t+\t.\t.\t.\t.\t.\t.\tGG\tGG\tR\tNN\tAA";
+        match super::process_hmp_bytes_for_pgen_output(
+            hmp_line, 5, &[], true, true, 0.0, 1.0, false, false, 1.0, true,
+        ) {
+            super::TextI8RowOutcome::Keep {
+                gref,
+                galt,
+                row_i8,
+                phase_track,
+                ..
+            } => {
+                assert_eq!((gref.as_str(), galt.as_str()), ("A", "G"));
+                assert_eq!(row_i8, vec![2, 2, 1, -9, 0]);
+                assert!(phase_track.is_none());
+            }
+            _ => panic!("expected HMP Keep outcome"),
         }
     }
 }
@@ -1463,6 +1599,7 @@ enum TextI8RowOutcome {
         gref: String,
         galt: String,
         row_i8: Vec<i8>,
+        phase_track: Option<Vec<u8>>,
     },
     SkipInput,
     DropMulti,
@@ -1695,6 +1832,8 @@ fn process_vcf_bytes_for_pgen_output(
     impute: bool,
     apply_het_filter: bool,
     het_f32: f32,
+    preserve_alt_orientation: bool,
+    preserve_phase: bool,
 ) -> TextI8RowOutcome {
     let line = trim_line_end_bytes(raw_line);
     if line.is_empty() || line[0] == b'#' {
@@ -1719,27 +1858,51 @@ fn process_vcf_bytes_for_pgen_output(
 
     if !impute && full_sample_selection {
         let mut row_i8 = Vec::with_capacity(expected_input_samples);
+        let mut het_states: Vec<u8> = Vec::new();
         let mut non_missing = 0usize;
         let mut alt_sum = 0usize;
         let mut het_count = 0usize;
-        for tok in samples_tail.split(|&b| b == b'\t') {
-            let g = extract_vcf_sample_gt_code(tok, gt_idx);
-            match g {
-                0 => {
-                    non_missing += 1;
+        if preserve_phase {
+            for tok in samples_tail.split(|&b| b == b'\t') {
+                let (g, phase_st) = extract_vcf_sample_gt_code_and_phase(tok, gt_idx);
+                match g {
+                    0 => {
+                        non_missing += 1;
+                    }
+                    1 => {
+                        non_missing += 1;
+                        alt_sum += 1;
+                        het_count += 1;
+                        het_states.push(phase_st);
+                    }
+                    2 => {
+                        non_missing += 1;
+                        alt_sum += 2;
+                    }
+                    _ => {}
                 }
-                1 => {
-                    non_missing += 1;
-                    alt_sum += 1;
-                    het_count += 1;
-                }
-                2 => {
-                    non_missing += 1;
-                    alt_sum += 2;
-                }
-                _ => {}
+                row_i8.push(g);
             }
-            row_i8.push(g);
+        } else {
+            for tok in samples_tail.split(|&b| b == b'\t') {
+                let g = extract_vcf_sample_gt_code(tok, gt_idx);
+                match g {
+                    0 => {
+                        non_missing += 1;
+                    }
+                    1 => {
+                        non_missing += 1;
+                        alt_sum += 1;
+                        het_count += 1;
+                    }
+                    2 => {
+                        non_missing += 1;
+                        alt_sum += 2;
+                    }
+                    _ => {}
+                }
+                row_i8.push(g);
+            }
         }
         if row_i8.len() != expected_input_samples {
             return TextI8RowOutcome::Error(format!(
@@ -1759,7 +1922,8 @@ fn process_vcf_bytes_for_pgen_output(
         ) else {
             return TextI8RowOutcome::DropFiltered;
         };
-        if should_flip {
+        let do_flip = should_flip && !preserve_alt_orientation;
+        if do_flip {
             for g in row_i8.iter_mut() {
                 if *g == 0 {
                     *g = 2;
@@ -1767,21 +1931,45 @@ fn process_vcf_bytes_for_pgen_output(
                     *g = 0;
                 }
             }
+            if preserve_phase {
+                for st in het_states.iter_mut() {
+                    if *st == 1 {
+                        *st = 2;
+                    } else if *st == 2 {
+                        *st = 1;
+                    }
+                }
+            }
             std::mem::swap(&mut gref, &mut galt);
         }
+        let phase_track = if preserve_phase {
+            encode_phase_track_from_het_states(&het_states)
+        } else {
+            None
+        };
         let site = build_vcf_site_info(chrom_b, pos_b, id_b, &ref_str, &alt_str);
         return TextI8RowOutcome::Keep {
             site,
             gref,
             galt,
             row_i8,
+            phase_track,
         };
     }
 
+    let collect_phase = preserve_phase && !impute;
+    let mut het_states: Vec<u8> = Vec::new();
     let mut row_f32: Vec<f32> = if full_sample_selection {
         let mut v = Vec::with_capacity(expected_input_samples);
         for tok in samples_tail.split(|&b| b == b'\t') {
-            let g = extract_vcf_sample_gt_code(tok, gt_idx);
+            let (g, phase_st) = if collect_phase {
+                extract_vcf_sample_gt_code_and_phase(tok, gt_idx)
+            } else {
+                (extract_vcf_sample_gt_code(tok, gt_idx), 0)
+            };
+            if collect_phase && g == 1 {
+                het_states.push(phase_st);
+            }
             v.push(if g < 0 { -9.0 } else { g as f32 });
         }
         if v.len() != expected_input_samples {
@@ -1806,25 +1994,67 @@ fn process_vcf_bytes_for_pgen_output(
                     "sample index out of range while converting row".into(),
                 );
             }
-            let g = extract_vcf_sample_gt_code(sample_slices[idx], gt_idx);
+            let (g, phase_st) = if collect_phase {
+                extract_vcf_sample_gt_code_and_phase(sample_slices[idx], gt_idx)
+            } else {
+                (extract_vcf_sample_gt_code(sample_slices[idx], gt_idx), 0)
+            };
+            if collect_phase && g == 1 {
+                het_states.push(phase_st);
+            }
             v.push(if g < 0 { -9.0 } else { g as f32 });
         }
         v
     };
 
-    let keep = process_snp_row(
-        &mut row_f32,
-        &mut gref,
-        &mut galt,
-        maf_f32,
-        geno_f32,
-        impute,
-        apply_het_filter,
-        het_f32,
-    );
+    let orig_ref = if collect_phase && !preserve_alt_orientation {
+        Some(gref.clone())
+    } else {
+        None
+    };
+    let keep = if preserve_alt_orientation {
+        process_snp_row_with_stats_preserve_alt(
+            &mut row_f32,
+            &mut gref,
+            &mut galt,
+            maf_f32,
+            geno_f32,
+            impute,
+            apply_het_filter,
+            het_f32,
+        )
+        .is_some()
+    } else {
+        process_snp_row(
+            &mut row_f32,
+            &mut gref,
+            &mut galt,
+            maf_f32,
+            geno_f32,
+            impute,
+            apply_het_filter,
+            het_f32,
+        )
+    };
     if !keep {
         return TextI8RowOutcome::DropFiltered;
     }
+    if let Some(prev_ref) = orig_ref {
+        if prev_ref != gref {
+            for st in het_states.iter_mut() {
+                if *st == 1 {
+                    *st = 2;
+                } else if *st == 2 {
+                    *st = 1;
+                }
+            }
+        }
+    }
+    let phase_track = if collect_phase {
+        encode_phase_track_from_het_states(&het_states)
+    } else {
+        None
+    };
     let mut row_i8 = Vec::with_capacity(row_f32.len());
     row_i8.extend(row_f32.iter().map(|&g| dosage_to_i8_rounded(g)));
     let site = build_vcf_site_info(chrom_b, pos_b, id_b, &ref_str, &alt_str);
@@ -1833,6 +2063,7 @@ fn process_vcf_bytes_for_pgen_output(
         gref,
         galt,
         row_i8,
+        phase_track,
     }
 }
 
@@ -2095,6 +2326,7 @@ fn process_hmp_bytes_for_pgen_output(
     impute: bool,
     apply_het_filter: bool,
     het_f32: f32,
+    preserve_alt_orientation: bool,
 ) -> TextI8RowOutcome {
     let trimmed = trim_ascii_bytes(raw_line);
     if trimmed.is_empty() || trimmed[0] == b'#' {
@@ -2200,7 +2432,7 @@ fn process_hmp_bytes_for_pgen_output(
         ) else {
             return TextI8RowOutcome::DropFiltered;
         };
-        if should_flip {
+        if should_flip && !preserve_alt_orientation {
             for g in row_i8.iter_mut() {
                 if *g == 0 {
                     *g = 2;
@@ -2216,6 +2448,7 @@ fn process_hmp_bytes_for_pgen_output(
             gref,
             galt,
             row_i8,
+            phase_track: None,
         };
     }
 
@@ -2251,16 +2484,30 @@ fn process_hmp_bytes_for_pgen_output(
         }
         v
     };
-    let keep = process_snp_row(
-        &mut row_f32,
-        &mut gref,
-        &mut galt,
-        maf_f32,
-        geno_f32,
-        impute,
-        apply_het_filter,
-        het_f32,
-    );
+    let keep = if preserve_alt_orientation {
+        process_snp_row_with_stats_preserve_alt(
+            &mut row_f32,
+            &mut gref,
+            &mut galt,
+            maf_f32,
+            geno_f32,
+            impute,
+            apply_het_filter,
+            het_f32,
+        )
+        .is_some()
+    } else {
+        process_snp_row(
+            &mut row_f32,
+            &mut gref,
+            &mut galt,
+            maf_f32,
+            geno_f32,
+            impute,
+            apply_het_filter,
+            het_f32,
+        )
+    };
     if !keep {
         return TextI8RowOutcome::DropFiltered;
     }
@@ -2272,6 +2519,7 @@ fn process_hmp_bytes_for_pgen_output(
         gref,
         galt,
         row_i8,
+        phase_track: None,
     }
 }
 
@@ -2944,8 +3192,12 @@ pub fn merge_genotypes(
     het=1.0,
     sample_ids=None,
     sample_indices=None,
-    snp_name_template=None
+    snp_name_template=None,
+    preserve_alt_orientation=false,
+    preserve_phase=false,
+    compress_pvar=false
 ))]
+#[allow(clippy::too_many_arguments)]
 pub fn convert_genotypes(
     py: Python<'_>,
     input: String,
@@ -2963,6 +3215,9 @@ pub fn convert_genotypes(
     sample_ids: Option<Vec<String>>,
     sample_indices: Option<Vec<usize>>,
     snp_name_template: Option<String>,
+    preserve_alt_orientation: bool,
+    preserve_phase: bool,
+    compress_pvar: bool,
 ) -> PyResult<PyConvertStats> {
     if !(0.0..=0.5).contains(&maf) {
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -3054,8 +3309,12 @@ pub fn convert_genotypes(
         }
         OutFmt::Pgen => {
             pgen_w = Some(
-                PgenWriter::create_overwrite(Path::new(&out), &selected_sample_ids)
-                    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?,
+                PgenWriter::create_overwrite_with_options(
+                    Path::new(&out),
+                    &selected_sample_ids,
+                    compress_pvar,
+                )
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err)?,
             );
         }
     }
@@ -3656,7 +3915,8 @@ pub fn convert_genotypes(
 
         let loop_res: PyResult<()> = (|| {
             let selected_indices_ref = &selected_indices;
-            let mut pgen_kept: Vec<(SiteInfo, String, String, Vec<i8>)> = Vec::new();
+            let mut pgen_kept: Vec<(SiteInfo, String, String, Vec<i8>, Option<Vec<u8>>)> =
+                Vec::new();
             loop {
                 let recv_res = py.detach(|| rx.lock().unwrap().recv());
                 let chunk = match recv_res {
@@ -3693,6 +3953,8 @@ pub fn convert_genotypes(
                                             impute,
                                             apply_het_filter,
                                             het_f32,
+                                            preserve_alt_orientation,
+                                            preserve_phase,
                                         )
                                     } else {
                                         process_hmp_bytes_for_pgen_output(
@@ -3706,6 +3968,7 @@ pub fn convert_genotypes(
                                             impute,
                                             apply_het_filter,
                                             het_f32,
+                                            preserve_alt_orientation,
                                         )
                                     }
                                 })
@@ -3727,6 +3990,8 @@ pub fn convert_genotypes(
                                         impute,
                                         apply_het_filter,
                                         het_f32,
+                                        preserve_alt_orientation,
+                                        preserve_phase,
                                     )
                                 } else {
                                     process_hmp_bytes_for_pgen_output(
@@ -3740,6 +4005,7 @@ pub fn convert_genotypes(
                                         impute,
                                         apply_het_filter,
                                         het_f32,
+                                        preserve_alt_orientation,
                                     )
                                 }
                             })
@@ -3756,6 +4022,7 @@ pub fn convert_genotypes(
                             gref,
                             galt,
                             row_i8,
+                            phase_track,
                         } => {
                             let mut site = site;
                             apply_snp_name_template(&mut site, snp_name_template_ref);
@@ -3768,7 +4035,7 @@ pub fn convert_genotypes(
                                 }
                                 last_report = stats.n_sites_seen;
                             }
-                            pgen_kept.push((site, gref, galt, row_i8));
+                            pgen_kept.push((site, gref, galt, row_i8, phase_track));
                             stats.n_sites_written += 1;
                         }
                         TextI8RowOutcome::DropMulti => {
@@ -3812,7 +4079,7 @@ pub fn convert_genotypes(
                     }
                 }
                 if !pgen_kept.is_empty() {
-                    write_pgen_batch_parallel(
+                    write_pgen_batch_with_phase_parallel(
                         py,
                         pool.as_ref(),
                         pgen_w.as_mut().unwrap(),

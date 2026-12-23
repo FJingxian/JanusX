@@ -907,7 +907,7 @@ pub(crate) fn normalize_genotype_prefix(path_or_prefix: &str) -> String {
     prefix
 }
 
-fn genotype_prefix_uses_pgen(path_or_prefix: &str) -> bool {
+pub(crate) fn genotype_prefix_uses_pgen(path_or_prefix: &str) -> bool {
     crate::pgen::path_uses_pgen(path_or_prefix)
 }
 

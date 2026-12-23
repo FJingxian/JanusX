@@ -782,6 +782,73 @@ def _run_rsvd_direct(
     )
 
 
+def _maybe_preload_pca_genotypes(
+    genotype_path: str,
+    *,
+    preload_genotypes: bool,
+    threads: int,
+    logger: Optional[logging.Logger],
+    reporter: Any = None,
+) -> Optional[int]:
+    if not bool(preload_genotypes):
+        return None
+    register_fn = getattr(jxrs, "gwas_memload_register", None)
+    if register_fn is None:
+        return None
+    from contextlib import nullcontext
+    from ._common.preload import (
+        estimate_resident_genotype_bytes,
+        evaluate_resident_preload_budget,
+    )
+
+    def _emit_warn(message: str) -> None:
+        if reporter is not None and hasattr(reporter, "warn"):
+            reporter.warn(message)
+        elif logger is not None:
+            logger.warning("%s", message)
+
+    src_path, est_bytes = estimate_resident_genotype_bytes(str(genotype_path))
+    if src_path is None:
+        return None
+    decision = evaluate_resident_preload_budget(est_bytes)
+    if not decision.allowed:
+        if decision.skip_reason:
+            _emit_warn(str(decision.skip_reason))
+        return None
+
+    src_label = os.path.basename(src_path)
+    stage_ctx = (
+        reporter.prep_stage(f"Preloading genotype from {src_label}", kind="indeterminate")
+        if (reporter is not None and hasattr(reporter, "prep_stage"))
+        else nullcontext()
+    )
+    t_pre = time.monotonic()
+    try:
+        with stage_ctx:
+            reg = register_fn(str(src_path), int(max(1, int(threads))))
+        if not (isinstance(reg, (tuple, list)) and len(reg) >= 4):
+            raise RuntimeError(f"unexpected gwas_memload_register return value: {type(reg).__name__}")
+        token = int(reg[3])
+        total_bytes = int(reg[2])
+    except Exception as ex:
+        _emit_warn(
+            f"Failed to preload genotype '{src_label}' into RAM ({ex}); "
+            "falling back to streaming from disk."
+        )
+        return None
+
+    elapsed_s = max(0.0, time.monotonic() - t_pre)
+    msg = (
+        f"Preloaded genotype: {src_label} "
+        f"({total_bytes / (1024.0 ** 2):.1f} MiB) [{elapsed_s:.1f}s]"
+    )
+    if reporter is not None:
+        reporter.prep(msg)
+    elif logger is not None:
+        logger.info("%s", msg)
+    return token
+
+
 def _use_rsvd_subprocess(*, interactive: bool = False) -> bool:
     raw = str(
         os.environ.get(
@@ -1234,6 +1301,17 @@ def main(log: bool = True):
             "(defaults: power=3, tol=0.1)."
         ),
     )
+    optional_group.add_argument(
+        "-pg",
+        "--preload-genotypes",
+        dest="preload_genotypes",
+        action="store_true",
+        default=False,
+        help=(
+            "Preload packed PLINK BED/PGEN genotypes into host RAM before multi-pass PCA/RSVD "
+            "(skipped with a warning if estimated footprint exceeds 95%% of available/limited host RAM)."
+        ),
+    )
 
     args = parser.parse_args()
     resolve_common_runtime(args, parser)
@@ -1672,78 +1750,99 @@ def main(log: bool = True):
                         if (memory_mb is not None and float(memory_mb) > 0.0)
                         else 0
                     )
-                    _ensure_tasks_started()
-                    with reporter.task(algo_name) as task:
-                        t_task = time.monotonic()
-                        task.begin_stage("RSVD")
-                        with _bed_block_target_env(memory_mb):
-                            use_subproc = _use_rsvd_subprocess(
-                                interactive=bool(reporter.interactive and reporter.progress_mode == "live")
+                    preload_token: Optional[int] = None
+                    try:
+                        preload_token = _maybe_preload_pca_genotypes(
+                            str(rsvd_input),
+                            preload_genotypes=bool(getattr(args, "preload_genotypes", False)),
+                            threads=int(args.thread),
+                            logger=logger,
+                            reporter=reporter,
+                        )
+                        _ensure_tasks_started()
+                        with reporter.task(algo_name) as task:
+                            t_task = time.monotonic()
+                            task.begin_stage("RSVD")
+                            with _bed_block_target_env(memory_mb):
+                                use_subproc = (
+                                    False
+                                    if preload_token is not None
+                                    else _use_rsvd_subprocess(
+                                        interactive=bool(reporter.interactive and reporter.progress_mode == "live")
+                                    )
+                                )
+                                run_fn = _run_rsvd_subprocess if use_subproc else _run_rsvd_direct
+                                call_kwargs = dict(
+                                    genotype_path=str(rsvd_input),
+                                    dim=int(args.dim),
+                                    seed=int(args.rsvd_seed),
+                                    power=int(args.rsvd_power),
+                                    tol=float(args.rsvd_tol),
+                                    snps_only=bool(rsvd_snps_only),
+                                    maf=float(args.maf),
+                                    missing_rate=float(args.geno),
+                                    mmap_window_mb=int(mmap_window_mb) if mmap_window_mb is not None else 0,
+                                    memory_mb=int(rsvd_memory_mb),
+                                    force_packed_bed=bool(_is_plink_prefix_path(rsvd_input)),
+                                    threads=int(args.thread),
+                                )
+                                rsvd_worker_rss: list[int] = []
+                                if run_fn is _run_rsvd_subprocess:
+                                    call_kwargs["progress_callback"] = None
+                                    call_kwargs["rss_out"] = rsvd_worker_rss
+                                eigenval, eigenvec, rsvd_total_variance = run_fn(**call_kwargs)
+                            if eigenvec.shape[0] != samples.shape[0]:
+                                samples = samples[: eigenvec.shape[0]]
+                            algo_n = int(samples.shape[0])
+                            out_vec = f"{outprefix}.eigenvec"
+                            out_val = f"{outprefix}.eigenval"
+                            df_vec = pd.DataFrame(
+                                np.column_stack([samples.astype(str), eigenvec[:, : args.dim]])
                             )
-                            run_fn = _run_rsvd_subprocess if use_subproc else _run_rsvd_direct
-                            call_kwargs = dict(
-                                genotype_path=str(rsvd_input),
-                                dim=int(args.dim),
-                                seed=int(args.rsvd_seed),
-                                power=int(args.rsvd_power),
-                                tol=float(args.rsvd_tol),
-                                snps_only=bool(rsvd_snps_only),
-                                maf=float(args.maf),
-                                missing_rate=float(args.geno),
-                                mmap_window_mb=int(mmap_window_mb) if mmap_window_mb is not None else 0,
-                                memory_mb=int(rsvd_memory_mb),
-                                force_packed_bed=bool(_is_plink_prefix_path(rsvd_input)),
-                                threads=int(args.thread),
+                            df_vec.to_csv(
+                                out_vec,
+                                sep="\t",
+                                header=False,
+                                index=False,
+                                float_format="%.6f",
                             )
-                            rsvd_worker_rss: list[int] = []
-                            if run_fn is _run_rsvd_subprocess:
-                                call_kwargs["progress_callback"] = None
-                                call_kwargs["rss_out"] = rsvd_worker_rss
-                            eigenval, eigenvec, rsvd_total_variance = run_fn(**call_kwargs)
-                        if eigenvec.shape[0] != samples.shape[0]:
-                            samples = samples[: eigenvec.shape[0]]
-                        algo_n = int(samples.shape[0])
-                        out_vec = f"{outprefix}.eigenvec"
-                        out_val = f"{outprefix}.eigenval"
-                        df_vec = pd.DataFrame(
-                            np.column_stack([samples.astype(str), eigenvec[:, : args.dim]])
-                        )
-                        df_vec.to_csv(
-                            out_vec,
-                            sep="\t",
-                            header=False,
-                            index=False,
-                            float_format="%.6f",
-                        )
-                        explained_ratio = _compute_explained_ratio(
-                            eigenval,
-                            total_variance=rsvd_total_variance,
-                        )
-                        _write_eigenval_table(
-                            out_val,
-                            eigenval,
-                            total_variance=rsvd_total_variance,
-                        )
-                        task.artifact(out_vec, "Eigenvec")
-                        task.artifact(out_val, "Eigenval")
-                        rss_now = _sample_rss()
-                        if rsvd_worker_rss:
-                            worker_peak = max(rsvd_worker_rss)
-                            combined_rss = int(rss_now or 0) + worker_peak
-                            peak_rss_bytes = (
-                                combined_rss
-                                if peak_rss_bytes is None
-                                else max(peak_rss_bytes, combined_rss)
+                            explained_ratio = _compute_explained_ratio(
+                                eigenval,
+                                total_variance=rsvd_total_variance,
                             )
-                            rss_now = combined_rss
-                        task.result(
-                            task=algo_name,
-                            samples=algo_n,
-                            snps=int(algo_snp),
-                            pcs=int(args.dim),
-                            time_s=max(0.0, time.monotonic() - t_task),
-                            rss_bytes=rss_now,
-                        )
+                            _write_eigenval_table(
+                                out_val,
+                                eigenval,
+                                total_variance=rsvd_total_variance,
+                            )
+                            task.artifact(out_vec, "Eigenvec")
+                            task.artifact(out_val, "Eigenval")
+                            rss_now = _sample_rss()
+                            if rsvd_worker_rss:
+                                worker_peak = max(rsvd_worker_rss)
+                                combined_rss = int(rss_now or 0) + worker_peak
+                                peak_rss_bytes = (
+                                    combined_rss
+                                    if peak_rss_bytes is None
+                                    else max(peak_rss_bytes, combined_rss)
+                                )
+                                rss_now = combined_rss
+                            task.result(
+                                task=algo_name,
+                                samples=algo_n,
+                                snps=int(algo_snp),
+                                pcs=int(args.dim),
+                                time_s=max(0.0, time.monotonic() - t_task),
+                                rss_bytes=rss_now,
+                            )
+                    finally:
+                        if preload_token is not None:
+                            from ._common.preload import release_resident_genotypes
+
+                            release_resident_genotypes(
+                                preload_token,
+                                clear_fn=getattr(jxrs, "gwas_memload_clear", None),
+                            )
             else:
                 t_p0 = time.monotonic()
                 rust_input = _resolve_rust_grm_input_for_pca(

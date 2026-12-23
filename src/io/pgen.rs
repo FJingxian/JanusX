@@ -3114,7 +3114,7 @@ pub(crate) fn count_psam_samples(path_or_prefix: &str) -> Result<usize, String> 
     Ok(count)
 }
 
-pub(crate) fn read_pvar_sites(path_or_prefix: &str) -> Result<Vec<PgenSite>, String> {
+pub(crate) fn open_pvar_reader(path_or_prefix: &str) -> Result<(PathBuf, Box<dyn BufRead>), String> {
     let prefix = normalize_pgen_prefix(path_or_prefix);
     let path = pvar_path_for_prefix(&prefix);
     let reader = if let Some(resident_reader) =
@@ -3124,6 +3124,11 @@ pub(crate) fn read_pvar_sites(path_or_prefix: &str) -> Result<Vec<PgenSite>, Str
     } else {
         open_text_reader(&path)?
     };
+    Ok((path, reader))
+}
+
+pub(crate) fn read_pvar_sites(path_or_prefix: &str) -> Result<Vec<PgenSite>, String> {
+    let (path, reader) = open_pvar_reader(path_or_prefix)?;
     let mut header: Option<Vec<String>> = None;
     let mut sites = Vec::new();
     for (line_idx, line) in reader.lines().enumerate() {

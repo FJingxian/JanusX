@@ -7032,7 +7032,7 @@ def _compute_ld_from_bed_rust(
                 )
             plink_source = ""
 
-    if plink_source and _is_existing_bed_prefix(plink_source) and hasattr(
+    if plink_source and _is_existing_plink_prefix(plink_source) and hasattr(
         jxrs, "bed_ldblock_r2_rust"
     ):
         chrom_ranges = [str(x[0]) for x in bimrange_tuples]
@@ -7068,13 +7068,9 @@ def _compute_ld_from_bed_rust(
             )
         return ld_mat, ld_keys
 
-    if logger is not None and plink_source and _is_existing_pgen_prefix(plink_source):
-        logger.info(
-            "LD backend: reading PGEN input through the native genotype reader."
-        )
-    elif logger is not None:
+    if logger is not None:
         logger.warning(
-            "Warning: Rust LD matrix backend requires PLINK BED/BIM/FAM input; "
+            "Warning: Rust LD matrix backend requires PLINK BED or PGEN input; "
             "falling back to generic genotype LD computation."
         )
     return _compute_ld_from_genotype_generic(

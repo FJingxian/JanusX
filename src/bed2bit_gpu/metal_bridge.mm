@@ -1155,6 +1155,7 @@ struct JxMetalRhsColStrip {
 
 struct JxMetalRhsMatrix {
     id<MTLBuffer> buf = nil;
+    id<MTLBuffer> buf_cm = nil; // Pre-transposed [k, padded_n] for zero-transpose Exact-K Fwd (k = 2..5)
     uint32_t n = 0;
     uint32_t padded_n = 0;
     uint32_t k = 0;
@@ -1321,14 +1322,13 @@ static void metal_readback_y_f32_to_f64(
     }
 }
 
-static void encode_metal_fwd_exact_k(
-    JxMetalBed2BitCtx* ctx,
+static void encode_metal_fwd_exact_k_cm(
+    const JxMetalBed2BitCtx* ctx,
     id<MTLComputeCommandEncoder> enc,
     id<MTLBuffer> buf_packed,
     NSUInteger packed_off,
     id<MTLBuffer> buf_luts,
     NSUInteger luts_off,
-    id<MTLBuffer> buf_v_rm,
     id<MTLBuffer> buf_q_cm,
     id<MTLBuffer> buf_t_out,
     id<MTLBuffer> buf_row_idx,
@@ -1336,13 +1336,6 @@ static void encode_metal_fwd_exact_k(
     const BedGemmParams& params
 ) {
     const uint32_t idx = params.K - 2u;
-    [enc setComputePipelineState:ctx->pso_tr_cm_k[idx]];
-    [enc setBuffer:buf_v_rm offset:0 atIndex:0];
-    [enc setBuffer:buf_q_cm offset:0 atIndex:1];
-    [enc setBytes:&params length:sizeof(params) atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake((params.padded_n + 255u) / 256u, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
     [enc setComputePipelineState:ctx->pso_fwd_exact_k[idx]];
     [enc setBuffer:buf_packed offset:packed_off atIndex:0];
     [enc setBuffer:buf_luts offset:luts_off atIndex:1];
@@ -1364,6 +1357,34 @@ static void encode_metal_fwd_exact_k(
         [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
+}
+
+static void encode_metal_fwd_exact_k(
+    const JxMetalBed2BitCtx* ctx,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> buf_packed,
+    NSUInteger packed_off,
+    id<MTLBuffer> buf_luts,
+    NSUInteger luts_off,
+    id<MTLBuffer> buf_v_rm,
+    id<MTLBuffer> buf_q_cm,
+    id<MTLBuffer> buf_t_out,
+    id<MTLBuffer> buf_row_idx,
+    NSUInteger ridx_off,
+    const BedGemmParams& params
+) {
+    const uint32_t idx = params.K - 2u;
+    [enc setComputePipelineState:ctx->pso_tr_cm_k[idx]];
+    [enc setBuffer:buf_v_rm offset:0 atIndex:0];
+    [enc setBuffer:buf_q_cm offset:0 atIndex:1];
+    [enc setBytes:&params length:sizeof(params) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((params.padded_n + 255u) / 256u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    encode_metal_fwd_exact_k_cm(
+        ctx, enc, buf_packed, packed_off, buf_luts, luts_off,
+        buf_q_cm, buf_t_out, buf_row_idx, ridx_off, params
+    );
 }
 
 static void encode_metal_adj_exact_k(
@@ -2148,8 +2169,37 @@ JxMetalRhsMatrix* jx_metal_bed2bit_prepare_rhs(
             }
         }
 
+        id<MTLBuffer> buf_cm = nil;
+        if (k >= 2u && k <= 5u) {
+            const size_t cm_elems = static_cast<size_t>(k) * static_cast<size_t>(padded_n);
+            const size_t cm_alloc_bytes = std::max<size_t>(cm_elems * sizeof(float), 64u);
+            buf_cm = [ctx->device newBufferWithLength:cm_alloc_bytes
+                                              options:MTLResourceStorageModeShared];
+            if (buf_cm != nil) {
+                float* dst_cm = static_cast<float*>([buf_cm contents]);
+                std::memset(dst_cm, 0, cm_alloc_bytes);
+                if (rhs_is_transposed != 0u) {
+                    for (uint32_t col = 0u; col < k; ++col) {
+                        std::memcpy(
+                            dst_cm + static_cast<size_t>(col) * static_cast<size_t>(padded_n),
+                            rhs_data + static_cast<size_t>(col) * static_cast<size_t>(n),
+                            static_cast<size_t>(n) * sizeof(float)
+                        );
+                    }
+                } else {
+                    for (uint32_t row = 0u; row < n; ++row) {
+                        const float* src_row = rhs_data + static_cast<size_t>(row) * static_cast<size_t>(k);
+                        for (uint32_t col = 0u; col < k; ++col) {
+                            dst_cm[static_cast<size_t>(col) * static_cast<size_t>(padded_n) + row] = src_row[col];
+                        }
+                    }
+                }
+            }
+        }
+
         auto* mat = new JxMetalRhsMatrix();
         mat->buf = buf;
+        mat->buf_cm = buf_cm;
         mat->n = n;
         mat->padded_n = padded_n;
         mat->k = k;
@@ -2956,6 +3006,11 @@ static int run_metal_gemm_fwd_on_buffers(
         NSUInteger n_tgs = (m_rows + simds_per_tg - 1u) / simds_per_tg;
         [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(32 * simds_per_tg, 1, 1)];
+    } else if (use_metal_exact_k_fwd(rhs->k) && rhs->buf_cm != nil) {
+        encode_metal_fwd_exact_k_cm(
+            ctx, enc, buf_packed, packed_off, buf_luts, luts_off,
+            rhs->buf_cm, ctx->buf_out, buf_row_idx, ridx_off, params
+        );
     } else {
         id<MTLComputePipelineState> pso =
             (rhs->k_tile == 8u) ? ctx->pso_fwd_sg8
@@ -3191,6 +3246,11 @@ static void encode_fvlmm_proj_on_enc(
         NSUInteger n_tgs = (m_rows + simds_per_tg - 1u) / simds_per_tg;
         [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(32 * simds_per_tg, 1, 1)];
+    } else if (use_metal_exact_k_fwd(rhs_proj->k) && rhs_proj->buf_cm != nil) {
+        encode_metal_fwd_exact_k_cm(
+            ctx, enc, buf_packed, 0, buf_luts, 0,
+            rhs_proj->buf_cm, buf_proj_out, buf_row_idx, 0, p_proj
+        );
     } else {
         id<MTLComputePipelineState> pso_proj =
             (rhs_proj->k_tile == 8u) ? ctx->pso_fwd_sg8

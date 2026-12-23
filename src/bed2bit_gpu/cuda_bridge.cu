@@ -3713,6 +3713,70 @@ bool use_cuda_exact_k_adj(uint32_t k) {
 constexpr uint32_t kCudaFwdL2TileBytes = 16384u; // 65,536 samples -> Q_cm slice <= 1.25 MiB (K=5) / 2.0 MiB (K=8)
 
 template <uint32_t K_VAL>
+void launch_fwd_exact_k_cm_preloadq_impl(
+    cudaStream_t stream,
+    const uint8_t* packed,
+    const float4* row_luts,
+    const float4* q_cm4,
+    float* t_out,
+    const BedGemmParams& params,
+    const uint32_t* row_indices
+) {
+    const uint32_t fwd_blocks = (params.M + 15u) / 16u;
+    for (uint32_t b_start = 0u; b_start < params.bytes_per_snp; b_start += kCudaFwdL2TileBytes) {
+        const uint32_t b_end = std::min(b_start + kCudaFwdL2TileBytes, params.bytes_per_snp);
+        const uint32_t acc_flag = (b_start > 0u) ? 1u : 0u;
+        bed2bit_gemm_fwd_warp4_preloadq<K_VAL><<<fwd_blocks, 128, 0, stream>>>(
+            packed, row_luts, q_cm4, t_out, params, row_indices,
+            b_start, b_end, acc_flag
+        );
+    }
+}
+
+template <uint32_t K_VAL>
+void launch_fwd_exact_k_cm_lowreg_impl(
+    cudaStream_t stream,
+    const uint8_t* packed,
+    const float4* row_luts,
+    const float4* q_cm4,
+    float* t_out,
+    const BedGemmParams& params,
+    const uint32_t* row_indices
+) {
+    const uint32_t fwd_blocks = (params.M + 15u) / 16u;
+    for (uint32_t b_start = 0u; b_start < params.bytes_per_snp; b_start += kCudaFwdL2TileBytes) {
+        const uint32_t b_end = std::min(b_start + kCudaFwdL2TileBytes, params.bytes_per_snp);
+        const uint32_t acc_flag = (b_start > 0u) ? 1u : 0u;
+        bed2bit_gemm_fwd_warp4<K_VAL><<<fwd_blocks, 128, 0, stream>>>(
+            packed, row_luts, q_cm4, t_out, params, row_indices,
+            b_start, b_end, acc_flag
+        );
+    }
+}
+
+void launch_fwd_exact_k_cm(
+    uint32_t k,
+    cudaStream_t stream,
+    const uint8_t* packed,
+    const float4* row_luts,
+    const float4* q_cm4,
+    float* t_out,
+    const BedGemmParams& params,
+    const uint32_t* row_indices
+) {
+    switch (k) {
+        case 2u: launch_fwd_exact_k_cm_preloadq_impl<2u>(stream, packed, row_luts, q_cm4, t_out, params, row_indices); break;
+        case 3u: launch_fwd_exact_k_cm_preloadq_impl<3u>(stream, packed, row_luts, q_cm4, t_out, params, row_indices); break;
+        case 4u: launch_fwd_exact_k_cm_preloadq_impl<4u>(stream, packed, row_luts, q_cm4, t_out, params, row_indices); break;
+        case 5u: launch_fwd_exact_k_cm_preloadq_impl<5u>(stream, packed, row_luts, q_cm4, t_out, params, row_indices); break;
+        case 6u: launch_fwd_exact_k_cm_lowreg_impl<6u>(stream, packed, row_luts, q_cm4, t_out, params, row_indices); break;
+        case 7u: launch_fwd_exact_k_cm_lowreg_impl<7u>(stream, packed, row_luts, q_cm4, t_out, params, row_indices); break;
+        case 8u: launch_fwd_exact_k_cm_lowreg_impl<8u>(stream, packed, row_luts, q_cm4, t_out, params, row_indices); break;
+        default: break;
+    }
+}
+
+template <uint32_t K_VAL>
 void launch_fwd_exact_k_preloadq_impl(
     cudaStream_t stream,
     const uint8_t* packed,
@@ -3728,15 +3792,9 @@ void launch_fwd_exact_k_preloadq_impl(
     bed2bit_transpose_rm_to_cm<K_VAL><<<tr_blocks, 256, 0, stream>>>(
         v_rm, q_cm, params.padded_n, params.K_pad
     );
-    const uint32_t fwd_blocks = (params.M + 15u) / 16u;
-    for (uint32_t b_start = 0u; b_start < params.bytes_per_snp; b_start += kCudaFwdL2TileBytes) {
-        const uint32_t b_end = std::min(b_start + kCudaFwdL2TileBytes, params.bytes_per_snp);
-        const uint32_t acc_flag = (b_start > 0u) ? 1u : 0u;
-        bed2bit_gemm_fwd_warp4_preloadq<K_VAL><<<fwd_blocks, 128, 0, stream>>>(
-            packed, row_luts, reinterpret_cast<const float4*>(q_cm), t_out, params, row_indices,
-            b_start, b_end, acc_flag
-        );
-    }
+    launch_fwd_exact_k_cm_preloadq_impl<K_VAL>(
+        stream, packed, row_luts, reinterpret_cast<const float4*>(q_cm), t_out, params, row_indices
+    );
 }
 
 template <uint32_t K_VAL>
@@ -3755,15 +3813,9 @@ void launch_fwd_exact_k_lowreg_impl(
     bed2bit_transpose_rm_to_cm<K_VAL><<<tr_blocks, 256, 0, stream>>>(
         v_rm, q_cm, params.padded_n, params.K_pad
     );
-    const uint32_t fwd_blocks = (params.M + 15u) / 16u;
-    for (uint32_t b_start = 0u; b_start < params.bytes_per_snp; b_start += kCudaFwdL2TileBytes) {
-        const uint32_t b_end = std::min(b_start + kCudaFwdL2TileBytes, params.bytes_per_snp);
-        const uint32_t acc_flag = (b_start > 0u) ? 1u : 0u;
-        bed2bit_gemm_fwd_warp4<K_VAL><<<fwd_blocks, 128, 0, stream>>>(
-            packed, row_luts, reinterpret_cast<const float4*>(q_cm), t_out, params, row_indices,
-            b_start, b_end, acc_flag
-        );
-    }
+    launch_fwd_exact_k_cm_lowreg_impl<K_VAL>(
+        stream, packed, row_luts, reinterpret_cast<const float4*>(q_cm), t_out, params, row_indices
+    );
 }
 
 void launch_fwd_exact_k(
@@ -4112,6 +4164,7 @@ struct JxCudaRhsColStrip {
 
 struct JxCudaRhsMatrix {
     void* buf = nullptr;
+    void* buf_cm = nullptr; // Pre-transposed [k, padded_n] for zero-transpose Exact-K Fwd (k = 2..8)
     uint64_t version_id = 0;
     uint32_t n = 0;
     uint32_t padded_n = 0;
@@ -5041,9 +5094,52 @@ JxCudaRhsMatrix* jx_cuda_bed2bit_prepare_rhs(
         return nullptr;
     }
 
+    void* d_buf_cm = nullptr;
+    if (k >= 2u && k <= 8u) {
+        const size_t cm_elems = static_cast<size_t>(k) * static_cast<size_t>(padded_n);
+        const size_t cm_bytes = cm_elems * sizeof(float);
+        const size_t cm_alloc_bytes = std::max<size_t>(cm_bytes, 64u);
+        std::vector<float> host_cm(cm_elems, 0.0f);
+        if (rhs_is_transposed != 0u) {
+            for (uint32_t col = 0u; col < k; ++col) {
+                std::memcpy(
+                    host_cm.data() + static_cast<size_t>(col) * static_cast<size_t>(padded_n),
+                    rhs_data + static_cast<size_t>(col) * static_cast<size_t>(n),
+                    static_cast<size_t>(n) * sizeof(float)
+                );
+            }
+        } else {
+            for (uint32_t row = 0u; row < n; ++row) {
+                const float* src_row = rhs_data + static_cast<size_t>(row) * static_cast<size_t>(k);
+                for (uint32_t col = 0u; col < k; ++col) {
+                    host_cm[static_cast<size_t>(col) * static_cast<size_t>(padded_n) + row] = src_row[col];
+                }
+            }
+        }
+        bool cm_ok = false;
+        {
+            std::lock_guard<std::mutex> alloc_lock(cuda_device_alloc_mutex(ctx->device_id));
+            if (cuda_check_vram_budget_delta(cm_alloc_bytes, nullptr, 0u) &&
+                cudaMalloc(&d_buf_cm, cm_alloc_bytes) == cudaSuccess) {
+                cm_ok = true;
+            }
+        }
+        if (cm_ok) {
+            if (cudaMemcpy(d_buf_cm, host_cm.data(), cm_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFree(d_buf_cm);
+                d_buf_cm = nullptr;
+                (void)cudaGetLastError();
+            }
+        } else {
+            d_buf_cm = nullptr;
+            (void)cudaGetLastError();
+        }
+    }
+
     static std::atomic<uint64_t> next_rhs_version{1u};
     auto* mat = new JxCudaRhsMatrix();
     mat->buf = d_buf;
+    mat->buf_cm = d_buf_cm;
     mat->version_id = next_rhs_version.fetch_add(1u, std::memory_order_relaxed);
     mat->n = n;
     mat->padded_n = padded_n;
@@ -5100,6 +5196,7 @@ JxCudaRhsMatrix* jx_cuda_bed2bit_prepare_rhs(
 void jx_cuda_bed2bit_destroy_rhs(JxCudaRhsMatrix* rhs) {
     if (!rhs) return;
     if (rhs->buf) cudaFree(rhs->buf);
+    if (rhs->buf_cm) cudaFree(rhs->buf_cm);
     delete rhs;
 }
 
@@ -5688,6 +5785,16 @@ static int run_cuda_gemm_fwd_on_buffers(
                 params,
                 d_row_idx
             );
+        } else if (use_cuda_exact_k_fwd(rhs->k) && rhs->buf_cm != nullptr) {
+            launch_fwd_exact_k_cm(
+                rhs->k, ctx->stream,
+                d_packed,
+                d_luts,
+                static_cast<const float4*>(rhs->buf_cm),
+                static_cast<float*>(ctx->buf_out),
+                params,
+                d_row_idx
+            );
         } else {
             dim3 grid(rhs->k_pad / rhs->k_tile, (m_rows + 31u) / 32u, 1u);
             launch_fwd_tile(
@@ -6246,6 +6353,16 @@ int jx_cuda_bed2bit_fvlmm_fused_stats(
                 p_proj,
                 static_cast<const uint32_t*>(ctx->buf_row_idx)
             );
+        } else if (use_cuda_exact_k_fwd(rhs_proj->k) && rhs_proj->buf_cm != nullptr) {
+            launch_fwd_exact_k_cm(
+                rhs_proj->k, ctx->stream,
+                static_cast<const uint8_t*>(ctx->buf_packed),
+                static_cast<const float4*>(ctx->buf_luts),
+                static_cast<const float4*>(rhs_proj->buf_cm),
+                static_cast<float*>(ctx->buf_t),
+                p_proj,
+                static_cast<const uint32_t*>(ctx->buf_row_idx)
+            );
         } else {
             dim3 grid_proj(rhs_proj->k_pad / rhs_proj->k_tile, (m_rows + 31u) / 32u, 1u);
             launch_fwd_tile(
@@ -6601,6 +6718,16 @@ int jx_cuda_bed2bit_fvlmm_async_submit(
                 static_cast<const uint8_t*>(slot.buf_packed),
                 static_cast<const float4*>(slot.buf_luts),
                 static_cast<const float4*>(rhs_proj->buf),
+                static_cast<float*>(slot.buf_proj_out),
+                p_proj,
+                static_cast<const uint32_t*>(slot.buf_row_idx)
+            );
+        } else if (use_cuda_exact_k_fwd(rhs_proj->k) && rhs_proj->buf_cm != nullptr) {
+            launch_fwd_exact_k_cm(
+                rhs_proj->k, slot.stream,
+                static_cast<const uint8_t*>(slot.buf_packed),
+                static_cast<const float4*>(slot.buf_luts),
+                static_cast<const float4*>(rhs_proj->buf_cm),
                 static_cast<float*>(slot.buf_proj_out),
                 p_proj,
                 static_cast<const uint32_t*>(slot.buf_row_idx)

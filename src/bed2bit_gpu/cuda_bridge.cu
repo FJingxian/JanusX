@@ -1186,6 +1186,138 @@ __global__ void bed2bit_gemm_fwd_warp4(
 }
 
 template <uint32_t K_VAL>
+__global__ void bed2bit_zt_exact_k_strip_contig(
+    const uint8_t* __restrict__ packed,
+    const float4* __restrict__ row_luts,
+    const float* __restrict__ t_in,
+    float4* __restrict__ partials_cm4,
+    BedGemmParams p
+) {
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t strip = blockIdx.y;
+    if (b >= p.bytes_per_snp || strip >= p.n_strips) return;
+
+    const uint32_t r_start = strip * p.strip_rows;
+    const uint32_t r_end = (r_start + p.strip_rows < p.M) ? (r_start + p.strip_rows) : p.M;
+    const uint32_t bps = p.bytes_per_snp;
+    const uint32_t k_stride = p.K_pad;
+
+    float acc0[K_VAL];
+    float acc1[K_VAL];
+    float acc2[K_VAL];
+    float acc3[K_VAL];
+    #pragma unroll
+    for (uint32_t c = 0u; c < K_VAL; ++c) {
+        acc0[c] = 0.0f;
+        acc1[c] = 0.0f;
+        acc2[c] = 0.0f;
+        acc3[c] = 0.0f;
+    }
+
+    const uint64_t bps64 = static_cast<uint64_t>(bps);
+    const uint64_t k_stride64 = static_cast<uint64_t>(k_stride);
+    uint64_t p_off = static_cast<uint64_t>(r_start) * bps64 + static_cast<uint64_t>(b);
+    uint64_t t_off = static_cast<uint64_t>(r_start) * k_stride64;
+
+    #pragma unroll 1
+    for (uint32_t r = r_start; r < r_end; ++r) {
+        const float4 lut = row_luts[r];
+        const uint32_t byte_u8 = static_cast<uint32_t>(packed[p_off]);
+        const float z0 = decode_2bit(byte_u8 & 3u, lut);
+        const float z1 = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        const float z2 = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+        const float z3 = decode_2bit((byte_u8 >> 6u) & 3u, lut);
+
+        const float* t_row = t_in + t_off;
+        #pragma unroll
+        for (uint32_t c = 0u; c < K_VAL; ++c) {
+            const float tc = t_row[c];
+            acc0[c] = fmaf(z0, tc, acc0[c]);
+            acc1[c] = fmaf(z1, tc, acc1[c]);
+            acc2[c] = fmaf(z2, tc, acc2[c]);
+            acc3[c] = fmaf(z3, tc, acc3[c]);
+        }
+
+        p_off += bps64;
+        t_off += k_stride64;
+    }
+
+    const uint64_t strip_base = static_cast<uint64_t>(strip) * static_cast<uint64_t>(K_VAL);
+    #pragma unroll
+    for (uint32_t c = 0u; c < K_VAL; ++c) {
+        partials_cm4[(strip_base + static_cast<uint64_t>(c)) * bps64 + static_cast<uint64_t>(b)] =
+            make_float4(acc0[c], acc1[c], acc2[c], acc3[c]);
+    }
+}
+
+template <uint32_t K_VAL>
+__global__ void bed2bit_zt_exact_k_strip_indexed(
+    const uint8_t* __restrict__ packed,
+    const float4* __restrict__ row_luts,
+    const float* __restrict__ t_in,
+    float4* __restrict__ partials_cm4,
+    BedGemmParams p,
+    const uint32_t* __restrict__ row_indices
+) {
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t strip = blockIdx.y;
+    if (b >= p.bytes_per_snp || strip >= p.n_strips) return;
+
+    const uint32_t r_start = strip * p.strip_rows;
+    const uint32_t r_end = (r_start + p.strip_rows < p.M) ? (r_start + p.strip_rows) : p.M;
+    const uint32_t bps = p.bytes_per_snp;
+    const uint32_t k_stride = p.K_pad;
+
+    float acc0[K_VAL];
+    float acc1[K_VAL];
+    float acc2[K_VAL];
+    float acc3[K_VAL];
+    #pragma unroll
+    for (uint32_t c = 0u; c < K_VAL; ++c) {
+        acc0[c] = 0.0f;
+        acc1[c] = 0.0f;
+        acc2[c] = 0.0f;
+        acc3[c] = 0.0f;
+    }
+
+    const uint64_t bps64 = static_cast<uint64_t>(bps);
+    const uint64_t k_stride64 = static_cast<uint64_t>(k_stride);
+    uint64_t t_off = static_cast<uint64_t>(r_start) * k_stride64;
+
+    #pragma unroll 1
+    for (uint32_t r = r_start; r < r_end; ++r) {
+        const uint32_t src_r = row_indices[r];
+        const float4 lut = row_luts[r];
+        const uint32_t byte_u8 = static_cast<uint32_t>(
+            packed[static_cast<uint64_t>(src_r) * bps64 + static_cast<uint64_t>(b)]
+        );
+        const float z0 = decode_2bit(byte_u8 & 3u, lut);
+        const float z1 = decode_2bit((byte_u8 >> 2u) & 3u, lut);
+        const float z2 = decode_2bit((byte_u8 >> 4u) & 3u, lut);
+        const float z3 = decode_2bit((byte_u8 >> 6u) & 3u, lut);
+
+        const float* t_row = t_in + t_off;
+        #pragma unroll
+        for (uint32_t c = 0u; c < K_VAL; ++c) {
+            const float tc = t_row[c];
+            acc0[c] = fmaf(z0, tc, acc0[c]);
+            acc1[c] = fmaf(z1, tc, acc1[c]);
+            acc2[c] = fmaf(z2, tc, acc2[c]);
+            acc3[c] = fmaf(z3, tc, acc3[c]);
+        }
+
+        t_off += k_stride64;
+    }
+
+    const uint64_t strip_base = static_cast<uint64_t>(strip) * static_cast<uint64_t>(K_VAL);
+    #pragma unroll
+    for (uint32_t c = 0u; c < K_VAL; ++c) {
+        partials_cm4[(strip_base + static_cast<uint64_t>(c)) * bps64 + static_cast<uint64_t>(b)] =
+            make_float4(acc0[c], acc1[c], acc2[c], acc3[c]);
+    }
+}
+
+template <uint32_t K_VAL>
 __global__ void bed2bit_zt_exact_k_strip(
     const uint8_t* __restrict__ packed,
     const float4* __restrict__ row_luts,
@@ -3547,7 +3679,79 @@ void launch_fwd_exact_k(
     }
 }
 
+template <uint32_t K_VAL, bool USE_CONTIG_OPT>
+struct ZtExactKContigLauncher {
+    static void launch(
+        dim3 grid_zt,
+        cudaStream_t stream,
+        const uint8_t* packed,
+        const float4* row_luts,
+        const float* t_in,
+        float4* partials,
+        const BedGemmParams& params,
+        const uint32_t* row_indices
+    ) {
+        bed2bit_zt_exact_k_strip<K_VAL><<<grid_zt, 128, 0, stream>>>(
+            packed, row_luts, t_in, partials, params, row_indices
+        );
+    }
+};
+
 template <uint32_t K_VAL>
+struct ZtExactKContigLauncher<K_VAL, true> {
+    static void launch(
+        dim3 grid_zt,
+        cudaStream_t stream,
+        const uint8_t* packed,
+        const float4* row_luts,
+        const float* t_in,
+        float4* partials,
+        const BedGemmParams& params,
+        const uint32_t* /*row_indices*/
+    ) {
+        bed2bit_zt_exact_k_strip_contig<K_VAL><<<grid_zt, 128, 0, stream>>>(
+            packed, row_luts, t_in, partials, params
+        );
+    }
+};
+
+template <uint32_t K_VAL, bool USE_INDEXED_OPT>
+struct ZtExactKIndexedLauncher {
+    static void launch(
+        dim3 grid_zt,
+        cudaStream_t stream,
+        const uint8_t* packed,
+        const float4* row_luts,
+        const float* t_in,
+        float4* partials,
+        const BedGemmParams& params,
+        const uint32_t* row_indices
+    ) {
+        bed2bit_zt_exact_k_strip<K_VAL><<<grid_zt, 128, 0, stream>>>(
+            packed, row_luts, t_in, partials, params, row_indices
+        );
+    }
+};
+
+template <uint32_t K_VAL>
+struct ZtExactKIndexedLauncher<K_VAL, true> {
+    static void launch(
+        dim3 grid_zt,
+        cudaStream_t stream,
+        const uint8_t* packed,
+        const float4* row_luts,
+        const float* t_in,
+        float4* partials,
+        const BedGemmParams& params,
+        const uint32_t* row_indices
+    ) {
+        bed2bit_zt_exact_k_strip_indexed<K_VAL><<<grid_zt, 128, 0, stream>>>(
+            packed, row_luts, t_in, partials, params, row_indices
+        );
+    }
+};
+
+template <uint32_t K_VAL, bool USE_CONTIG_OPT, bool USE_INDEXED_OPT>
 void launch_adj_exact_k_acc_f64_impl(
     cudaStream_t stream,
     const uint8_t* packed,
@@ -3560,9 +3764,15 @@ void launch_adj_exact_k_acc_f64_impl(
     uint32_t acc_flag
 ) {
     dim3 grid_zt((params.bytes_per_snp + 127u) / 128u, params.n_strips, 1u);
-    bed2bit_zt_exact_k_strip<K_VAL><<<grid_zt, 128, 0, stream>>>(
-        packed, row_luts, t_in, static_cast<float4*>(partials), params, row_indices
-    );
+    if (params.use_row_indices == 0u) {
+        ZtExactKContigLauncher<K_VAL, USE_CONTIG_OPT>::launch(
+            grid_zt, stream, packed, row_luts, t_in, static_cast<float4*>(partials), params, row_indices
+        );
+    } else {
+        ZtExactKIndexedLauncher<K_VAL, USE_INDEXED_OPT>::launch(
+            grid_zt, stream, packed, row_luts, t_in, static_cast<float4*>(partials), params, row_indices
+        );
+    }
     const uint32_t red_blocks = (params.bytes_per_snp + 127u) / 128u;
     bed2bit_reduce_cm_acc_f64<K_VAL><<<red_blocks, 128, 0, stream>>>(
         static_cast<const float4*>(partials), y_out_f64, params, acc_flag
@@ -3582,17 +3792,17 @@ void launch_adj_exact_k_acc_f64(
     uint32_t acc_flag
 ) {
     switch (k) {
-        case 2u: launch_adj_exact_k_acc_f64_impl<2u>(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
-        case 3u: launch_adj_exact_k_acc_f64_impl<3u>(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
-        case 4u: launch_adj_exact_k_acc_f64_impl<4u>(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
-        case 5u: launch_adj_exact_k_acc_f64_impl<5u>(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
-        case 6u: launch_adj_exact_k_acc_f64_impl<6u>(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
-        case 7u: launch_adj_exact_k_acc_f64_impl<7u>(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
+        case 2u: launch_adj_exact_k_acc_f64_impl<2u, true,  true >(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
+        case 3u: launch_adj_exact_k_acc_f64_impl<3u, true,  false>(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
+        case 4u: launch_adj_exact_k_acc_f64_impl<4u, true,  true >(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
+        case 5u: launch_adj_exact_k_acc_f64_impl<5u, true,  true >(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
+        case 6u: launch_adj_exact_k_acc_f64_impl<6u, false, false>(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
+        case 7u: launch_adj_exact_k_acc_f64_impl<7u, false, true >(stream, packed, row_luts, t_in, partials, y_out_f64, params, row_indices, acc_flag); break;
         default: break;
     }
 }
 
-template <uint32_t K_VAL>
+template <uint32_t K_VAL, bool USE_CONTIG_OPT, bool USE_INDEXED_OPT>
 void launch_adj_exact_k_impl(
     cudaStream_t stream,
     const uint8_t* packed,
@@ -3604,9 +3814,15 @@ void launch_adj_exact_k_impl(
     const uint32_t* row_indices
 ) {
     dim3 grid_zt((params.bytes_per_snp + 127u) / 128u, params.n_strips, 1u);
-    bed2bit_zt_exact_k_strip<K_VAL><<<grid_zt, 128, 0, stream>>>(
-        packed, row_luts, t_in, static_cast<float4*>(partials), params, row_indices
-    );
+    if (params.use_row_indices == 0u) {
+        ZtExactKContigLauncher<K_VAL, USE_CONTIG_OPT>::launch(
+            grid_zt, stream, packed, row_luts, t_in, static_cast<float4*>(partials), params, row_indices
+        );
+    } else {
+        ZtExactKIndexedLauncher<K_VAL, USE_INDEXED_OPT>::launch(
+            grid_zt, stream, packed, row_luts, t_in, static_cast<float4*>(partials), params, row_indices
+        );
+    }
     const uint32_t red_blocks = (params.bytes_per_snp + 127u) / 128u;
     bed2bit_reduce_cm<K_VAL><<<red_blocks, 128, 0, stream>>>(
         static_cast<const float4*>(partials), y_out, params
@@ -3625,12 +3841,12 @@ void launch_adj_exact_k(
     const uint32_t* row_indices
 ) {
     switch (k) {
-        case 2u: launch_adj_exact_k_impl<2u>(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
-        case 3u: launch_adj_exact_k_impl<3u>(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
-        case 4u: launch_adj_exact_k_impl<4u>(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
-        case 5u: launch_adj_exact_k_impl<5u>(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
-        case 6u: launch_adj_exact_k_impl<6u>(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
-        case 7u: launch_adj_exact_k_impl<7u>(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
+        case 2u: launch_adj_exact_k_impl<2u, true,  true >(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
+        case 3u: launch_adj_exact_k_impl<3u, true,  false>(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
+        case 4u: launch_adj_exact_k_impl<4u, true,  true >(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
+        case 5u: launch_adj_exact_k_impl<5u, true,  true >(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
+        case 6u: launch_adj_exact_k_impl<6u, false, false>(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
+        case 7u: launch_adj_exact_k_impl<7u, false, true >(stream, packed, row_luts, t_in, partials, y_out, params, row_indices); break;
         default: break;
     }
 }

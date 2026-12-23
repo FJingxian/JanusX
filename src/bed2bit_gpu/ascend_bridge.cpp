@@ -1013,6 +1013,14 @@ long parse_ascend_pcg_refine_panel_mib_env() {
     return mib;
 }
 
+bool parse_ascend_pcg_fused_refine_env() {
+    const char* raw = std::getenv("JX_ASCEND_PCG_FUSED_REFINE");
+    if (!raw || raw[0] == '\0') {
+        return false;
+    }
+    return raw[0] == '1' || raw[0] == 't' || raw[0] == 'T' || raw[0] == 'y' || raw[0] == 'Y';
+}
+
 
 // Fused AI Vector Core Z^T(Z*V) kernels excel when V fits comfortably in L2
 // cache (small-to-medium N). For very wide sample matrices (N > 65,536, e.g.
@@ -9656,6 +9664,16 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         api.has_unpack_f16_kernel &&
         api.has_cast
     );
+    const bool use_tiled_fused_refine_req = (
+        use_hbm_unpack_fp16 &&
+        !use_tiled_fused &&
+        parse_ascend_pcg_fused_refine_env() &&
+        api.has_ztz_tiled_kernels &&
+        (k == 1u || api.has_inplace_copy) &&
+        mat->d_row_idx == nullptr &&
+        k > 0u && k <= 16u
+    );
+    bool use_tiled_fused_refine = use_tiled_fused_refine_req;
     if (!use_fused && !use_dense && !use_hbm_unpack) {
         write_err(err_buf, err_cap, "Ascend resident PCG requires HBM-resident matrix");
         return -2;
@@ -9784,7 +9802,7 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         );
     constexpr size_t TILED_SUPER_BUDGET_BYTES = 512u * 1024u * 1024u;
     uint32_t tiled_super_m = m_rows;
-    if (use_tiled_fused && bytes_per_snp > 0u) {
+    if ((use_tiled_fused || use_tiled_fused_refine) && bytes_per_snp > 0u) {
         const size_t max_rows = TILED_SUPER_BUDGET_BYTES / static_cast<size_t>(bytes_per_snp);
         if (max_rows < static_cast<size_t>(m_rows)) {
             uint32_t aligned = static_cast<uint32_t>(max_rows & ~static_cast<size_t>(63u));
@@ -9792,12 +9810,16 @@ int jx_ascend_bed2bit_pcg_resident_batch(
             tiled_super_m = std::min<uint32_t>(m_rows, aligned);
         }
     }
-    const size_t t_bytes = use_tiled_fused
-        ? std::max<size_t>(static_cast<size_t>(m_rows) * static_cast<size_t>(k) * sizeof(float), 64u)
-        : std::max<size_t>(
-            static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * panel_elem_bytes,
-            use_hbm_unpack_fp16 ? (static_cast<size_t>(slab_cap_f32) * static_cast<size_t>(k) * sizeof(float)) : 0u
-        );
+    const size_t panel_t_bytes = std::max<size_t>(
+        static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * panel_elem_bytes,
+        use_hbm_unpack_fp16 ? (static_cast<size_t>(slab_cap_f32) * static_cast<size_t>(k) * sizeof(float)) : 0u
+    );
+    const size_t t_bytes = (use_tiled_fused || use_tiled_fused_refine)
+        ? std::max<size_t>(
+            std::max<size_t>(static_cast<size_t>(m_rows) * static_cast<size_t>(k) * sizeof(float), 64u),
+            panel_t_bytes
+        )
+        : panel_t_bytes;
     const size_t panel_bytes = use_hbm_unpack
         ? std::max<size_t>(
             static_cast<size_t>(slab_cap) * static_cast<size_t>(n) * panel_elem_bytes,
@@ -9835,8 +9857,10 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     void* d_t_scaled = nullptr;
     void* d_t_scale_f32 = nullptr;
     void* d_t_scale_f16 = nullptr;
+    void* d_v_cm = nullptr;
+    void* d_y_cm = nullptr;
     const size_t vec_f16_bytes = std::max<size_t>(vec_elems * sizeof(uint16_t), 64u);
-    const size_t t_scaled_bytes = std::max<size_t>(t_bytes, 64u);
+    const size_t t_scaled_bytes = std::max<size_t>(panel_t_bytes, 64u);
 
     aclTensor* ten_mask = nullptr;
     aclTensor* ten_x = nullptr;
@@ -9852,6 +9876,9 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     aclTensor* ten_t_scaled_full = nullptr;
     aclTensor* ten_t_scale_f32 = nullptr;
     aclTensor* ten_t_scale_f16 = nullptr;
+    aclTensor* ten_v_t = nullptr;
+    aclTensor* ten_v_cm = nullptr;
+    aclTensor* ten_y_cm_t = nullptr;
     aclTensor* ten_k_lam = nullptr;
     aclTensor* ten_k_scalar = nullptr;
     aclTensor* ten_k_active = nullptr;
@@ -9866,9 +9893,21 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     aclScalar* sc_neg_one = nullptr;
     aclIntArray* reduce_dims = nullptr;
 
+    static const bool pcg_ztz_timing = []() {
+        const char* raw = std::getenv("JX_ASCEND_ZTZ_TIMING");
+        return raw != nullptr && raw[0] != '\0' && raw[0] != '0';
+    }();
+    double pcg_fwd_repack_ms = 0.0;
+    double pcg_rev_repack_ms = 0.0;
+    double pcg_fp32_verify_ms = 0.0;
+    double pcg_fp32_refine_ms = 0.0;
+    uint32_t pcg_fp32_verify_calls = 0u;
+    uint32_t pcg_fp32_refine_calls = 0u;
+    bool profiled_tiled_refine = false;
+
     bool packed_is_ntiled = false;
     auto repack_packed_layout = [&](bool to_tiled, uint32_t limit_rows) -> bool {
-        if (!use_tiled_fused || limit_rows == 0u || bytes_per_snp == 0u) return true;
+        if (!api.has_ztz_tiled_kernels || limit_rows == 0u || bytes_per_snp == 0u) return true;
         const size_t scratch_bytes = std::max<size_t>(
             static_cast<size_t>(std::min<uint32_t>(tiled_super_m, limit_rows)) * static_cast<size_t>(bytes_per_snp),
             64u
@@ -9947,6 +9986,9 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         if (ten_t_scaled_full) api.destroyTensor(ten_t_scaled_full);
         if (ten_t_scale_f32) api.destroyTensor(ten_t_scale_f32);
         if (ten_t_scale_f16) api.destroyTensor(ten_t_scale_f16);
+        if (ten_v_t) api.destroyTensor(ten_v_t);
+        if (ten_v_cm) api.destroyTensor(ten_v_cm);
+        if (ten_y_cm_t) api.destroyTensor(ten_y_cm_t);
         if (ten_k_lam) api.destroyTensor(ten_k_lam);
         if (ten_k_scalar) api.destroyTensor(ten_k_scalar);
         if (ten_k_active) api.destroyTensor(ten_k_active);
@@ -9984,12 +10026,24 @@ int jx_ascend_bed2bit_pcg_resident_batch(
             free_dev(d_t_scaled);
             free_dev(d_t_scale_f32);
             free_dev(d_t_scale_f16);
+            free_dev(d_v_cm);
+            free_dev(d_y_cm);
         }
         bool restore_ok = true;
         if (packed_is_ntiled) {
+            const auto t_rev0 = std::chrono::steady_clock::now();
             if (ctx->stream_poisoned || !repack_packed_layout(false, m_rows)) {
                 ctx->stream_poisoned = true;
                 restore_ok = false;
+            } else {
+                pcg_rev_repack_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rev0).count();
+                if (pcg_ztz_timing) {
+                    emit_ascend_notice(
+                        0,
+                        "[ascend_pcg] N-tiled superblock reverse repack M=%u N=%u super_m=%u wall=%.2fms",
+                        m_rows, n, tiled_super_m, pcg_rev_repack_ms
+                    );
+                }
             }
             packed_is_ntiled = false;
         }
@@ -10015,7 +10069,9 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                                  !alloc_dev(d_y_slab_f16, vec_f16_bytes, "aclrtMalloc pcg y_slab_f16") ||
                                  !alloc_dev(d_t_scaled, t_scaled_bytes, "aclrtMalloc pcg t_scaled") ||
                                  !alloc_dev(d_t_scale_f32, 64u, "aclrtMalloc pcg t_scale_f32") ||
-                                 !alloc_dev(d_t_scale_f16, 64u, "aclrtMalloc pcg t_scale_f16")))) {
+                                 !alloc_dev(d_t_scale_f16, 64u, "aclrtMalloc pcg t_scale_f16"))) ||
+        (use_tiled_fused_refine && k > 1u && (!alloc_dev(d_v_cm, vec_bytes, "aclrtMalloc pcg v_cm") ||
+                                              !alloc_dev(d_y_cm, vec_bytes, "aclrtMalloc pcg y_cm")))) {
         cleanup();
         return -4;
     }
@@ -10061,12 +10117,18 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         ten_zt_f32_full = make_2d_tensor(api, ctx->buf_panel, slab_cap_f32, n, ACL_FLOAT, true, slab_cap_f32, n, 0);
         ten_t_f32_full = make_2d_tensor(api, ctx->buf_t, slab_cap_f32, k, ACL_FLOAT, false, slab_cap_f32, k, 0);
     }
+    if (use_tiled_fused_refine && k > 1u) {
+        ten_v_t = make_2d_tensor(api, ctx->buf_v, n, k, ACL_FLOAT, true, n, k, 0);
+        ten_v_cm = make_2d_tensor(api, d_v_cm, k, n, ACL_FLOAT, false, k, n, 0);
+        ten_y_cm_t = make_2d_tensor(api, d_y_cm, k, n, ACL_FLOAT, true, k, n, 0);
+    }
     if (!ten_mask || !ten_x || !ten_r || !ten_p || !ten_ap || !ten_tmp1 || !ten_tmp2 ||
         !ten_v || !ten_y || !ten_k_lam || !ten_k_scalar || !ten_k_active || !ten_k_out ||
         !sc_one || !sc_neg_one || !reduce_dims ||
         (use_hbm_unpack && (!ten_z_full || !ten_zt_full || !ten_t_full)) ||
         (use_hbm_unpack_fp16 && (!ten_v_f16 || !ten_y_slab_f16 || !ten_t_scaled_full || !ten_t_scale_f32 || !ten_t_scale_f16 ||
-                                 !ten_z_f32_full || !ten_zt_f32_full || !ten_t_f32_full))) {
+                                 !ten_z_f32_full || !ten_zt_f32_full || !ten_t_f32_full)) ||
+        (use_tiled_fused_refine && k > 1u && (!ten_v_t || !ten_v_cm || !ten_y_cm_t))) {
         write_err(err_buf, err_cap, "Ascend aclCreateTensor/Scalar failed in pcg_resident_batch");
         cleanup();
         return -6;
@@ -10109,6 +10171,13 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         if (ws_size > 0u && !ensure_stream_workspace(api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace, static_cast<size_t>(ws_size), err_buf, err_cap)) return false;
         return check_acl(api.castRun(ws_size > 0u ? ctx->buf_workspace : nullptr, ws_size, exec, ctx->stream), "aclnnCast in pcg", err_buf, err_cap);
     };
+    auto run_inplace_copy = [&](aclTensor* dst, const aclTensor* src) -> bool {
+        uint64_t ws_size = 0u;
+        aclOpExecutor* exec = nullptr;
+        if (!check_acl(api.inplaceCopyGetWs(dst, src, &ws_size, &exec), "aclnnInplaceCopyGetWorkspaceSize in pcg", err_buf, err_cap)) return false;
+        if (ws_size > 0u && !ensure_stream_workspace(api, ctx->device_id, ctx->stream, ctx->stream_poisoned, ctx->buf_workspace, ctx->cap_workspace, static_cast<size_t>(ws_size), err_buf, err_cap)) return false;
+        return check_acl(api.inplaceCopyRun(ws_size > 0u ? ctx->buf_workspace : nullptr, ws_size, exec, ctx->stream), "aclnnInplaceCopy in pcg", err_buf, err_cap);
+    };
     auto run_reduce_sum_to_host = [&](const aclTensor* src, std::vector<float>& out_k) -> bool {
         uint64_t ws_size = 0u;
         aclOpExecutor* exec = nullptr;
@@ -10118,10 +10187,6 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         if (!check_acl(api.rtMemcpyAsync(out_k.data(), raw_k_bytes, d_k_out, raw_k_bytes, ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream), "D2H pcg reduce_sum", err_buf, err_cap)) return false;
         return sync_stream_checked(api, ctx->stream, ctx->stream_poisoned, "sync pcg reduce_sum", err_buf, err_cap);
     };
-    static const bool pcg_ztz_timing = []() {
-        const char* raw = std::getenv("JX_ASCEND_ZTZ_TIMING");
-        return raw != nullptr && raw[0] != '\0' && raw[0] != '0';
-    }();
     // Keep FP16 scaling host buffers alive across async H2D transfers until the next stream sync.
     std::vector<float> h_fp16_scale(k, 1.0f);
     std::vector<float> h_fp16_inv_scale(k, 0.0f);
@@ -10139,6 +10204,9 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         if (use_fused) return is_verify ? "fused_verify" : "fused";
         if (use_dense) return is_verify ? "dense_verify" : "dense";
         if (!use_hbm_unpack_fp16) return is_verify ? "hbm_unpack_verify" : "hbm_unpack";
+        if (use_tiled_fused_refine && (force_fp32 || !active_fp16_mode)) {
+            return is_verify ? "fused_tiled_refine_verify" : "fused_tiled_refine";
+        }
         if (is_verify) return "hbm_unpack_fp32_verify";
         if (force_fp32 || !active_fp16_mode) return "hbm_unpack_fp32_refine";
         return (fp16_mm2_f32_state > 0) ? "hbm_unpack_fp16_mm2f32" : "hbm_unpack_fp16_mm2f16";
@@ -10196,10 +10264,41 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         return true;
     };
     auto run_ztz_device = [&](uint32_t cur_iter, bool force_fp32 = false, bool is_verify = false) -> bool {
-        const auto wall_t0 = pcg_ztz_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const bool profile_stages = pcg_ztz_timing && cur_iter == 1u
+        // Lazy one-time forward repack right before the first FP32 true-residual verification in mixed-precision mode;
+        // subsequent refinement, verifications, and restarts all reuse the same N-tiled layout until cleanup().
+        if (use_tiled_fused_refine && force_fp32 && !packed_is_ntiled) {
+            const auto t_rep0 = std::chrono::steady_clock::now();
+            if (repack_packed_layout(true, m_rows)) {
+                packed_is_ntiled = true;
+                pcg_fwd_repack_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rep0).count();
+                emit_ascend_notice(
+                    0,
+                    "[ascend_pcg] N-tiled refine forward repack iter=%u M=%u N=%u super_m=%u wall=%.2fms",
+                    cur_iter, m_rows, n, tiled_super_m, pcg_fwd_repack_ms
+                );
+            } else {
+                if (ctx->stream_poisoned) {
+                    write_err(err_buf, err_cap, "Ascend N-tiled refine repack failed and rollback could not restore row-major layout");
+                    return false;
+                }
+                use_tiled_fused_refine = false;
+                emit_ascend_notice(
+                    1,
+                    "[ascend_pcg] N-tiled refine forward repack failed at iter=%u (M=%u N=%u super_m=%u); falling back to hbm_unpack_fp32_refine",
+                    cur_iter, m_rows, n, tiled_super_m
+                );
+            }
+        }
+        const bool run_tiled_now = use_tiled_fused || (use_tiled_fused_refine && force_fp32 && packed_is_ntiled);
+        const bool track_wall = pcg_ztz_timing || (use_tiled_fused_refine_req && force_fp32);
+        const auto wall_t0 = track_wall ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const bool profile_first_tiled_refine = (use_tiled_fused_refine && run_tiled_now && !profiled_tiled_refine);
+        const bool profile_stages = pcg_ztz_timing && (cur_iter == 1u || profile_first_tiled_refine)
             && api.rtCreateEvent && api.rtDestroyEvent && api.rtRecordEvent
             && api.rtSynchronizeEvent && api.rtEventElapsedTime;
+        if (profile_first_tiled_refine && profile_stages) {
+            profiled_tiled_refine = true;
+        }
         aclrtEvent ev0 = nullptr, ev1 = nullptr, ev2 = nullptr, ev3 = nullptr;
         bool has_stage_events = false;
         if (profile_stages) {
@@ -10230,13 +10329,26 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         const aclDataType cur_panel_dtype = iter_fp16 ? ACL_FLOAT16 : ACL_FLOAT;
         const uint32_t n_slabs = (m_rows + cur_slab_cap - 1u) / cur_slab_cap;
 
-        if (use_tiled_fused) {
+        if (run_tiled_now) {
             const uint8_t* d_packed = static_cast<const uint8_t*>(mat->d_packed);
             const float* d_luts = static_cast<const float*>(mat->d_luts);
+            const bool need_transpose = (!col_major && k > 1u);
+            if (need_transpose) {
+                if (!run_inplace_copy(ten_v_cm, ten_v_t)) {
+                    destroy_stage_events();
+                    return false;
+                }
+            }
+            const float* v_cm_ptr = need_transpose
+                ? static_cast<const float*>(d_v_cm)
+                : static_cast<const float*>(ctx->buf_v);
+            float* y_cm_ptr = need_transpose
+                ? static_cast<float*>(d_y_cm)
+                : static_cast<float*>(ctx->buf_y);
             bool ev_ok = has_stage_events && (api.rtRecordEvent(ev0, ctx->stream) == ACL_SUCCESS);
             const int frc = api.bed2bitTiledFwdF32(
                 ctx->stream, d_packed, d_luts,
-                static_cast<const float*>(ctx->buf_v),
+                v_cm_ptr,
                 static_cast<float*>(ctx->buf_t),
                 m_rows, n, k, bytes_per_snp, tiled_super_m, fused_blocks
             );
@@ -10249,7 +10361,7 @@ int jx_ascend_bed2bit_pcg_resident_batch(
             const int arc = api.bed2bitTiledAdjF32(
                 ctx->stream, d_packed, d_luts,
                 static_cast<const float*>(ctx->buf_t),
-                static_cast<float*>(ctx->buf_y),
+                y_cm_ptr,
                 m_rows, n, k, bytes_per_snp, tiled_super_m, fused_blocks
             );
             if (arc != 0) {
@@ -10268,26 +10380,41 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                     timed_slabs = n_slabs;
                 }
             }
+            if (need_transpose) {
+                if (!run_inplace_copy(ten_y, ten_y_cm_t)) {
+                    destroy_stage_events();
+                    return false;
+                }
+            }
             destroy_stage_events();
-            if (pcg_ztz_timing) {
+            if (track_wall) {
                 const bool stage_complete = has_stage_events && (timed_slabs == n_slabs);
-                if (!stage_complete) {
+                if (!stage_complete || need_transpose) {
                     (void)api.rtSynchronizeStream(ctx->stream);
                 }
                 const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
-                const char* mode_str = pcg_mode_label(force_fp32, is_verify);
-                if (stage_complete) {
-                    emit_ascend_notice(
-                        0,
-                        "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u super_m=%u ztz_wall=%.2fms (fwd=%.2fms adj=%.2fms)",
-                        cur_iter, mode_str, m_rows, n, k, tiled_super_m, wall_ms, stage_mm1_ms, stage_mm2_ms
-                    );
-                } else {
-                    emit_ascend_notice(
-                        0,
-                        "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u super_m=%u ztz_wall=%.2fms",
-                        cur_iter, mode_str, m_rows, n, k, tiled_super_m, wall_ms
-                    );
+                if (is_verify) {
+                    pcg_fp32_verify_ms += wall_ms;
+                    ++pcg_fp32_verify_calls;
+                } else if (force_fp32) {
+                    pcg_fp32_refine_ms += wall_ms;
+                    ++pcg_fp32_refine_calls;
+                }
+                if (pcg_ztz_timing) {
+                    const char* mode_str = pcg_mode_label(force_fp32, is_verify);
+                    if (stage_complete) {
+                        emit_ascend_notice(
+                            0,
+                            "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u super_m=%u ztz_wall=%.2fms (fwd=%.2fms adj=%.2fms)",
+                            cur_iter, mode_str, m_rows, n, k, tiled_super_m, wall_ms, stage_mm1_ms, stage_mm2_ms
+                        );
+                    } else {
+                        emit_ascend_notice(
+                            0,
+                            "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u super_m=%u ztz_wall=%.2fms",
+                            cur_iter, mode_str, m_rows, n, k, tiled_super_m, wall_ms
+                        );
+                    }
                 }
             }
             return true;
@@ -10595,32 +10722,41 @@ int jx_ascend_bed2bit_pcg_resident_batch(
             }
         }
         destroy_stage_events();
-        if (pcg_ztz_timing) {
+        if (track_wall) {
             const bool stage_complete = has_stage_events && (timed_slabs == n_slabs);
             if (!stage_complete) {
                 (void)api.rtSynchronizeStream(ctx->stream);
             }
             const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
-            const double panel_mib = static_cast<double>(panel_bytes) / (1024.0 * 1024.0);
-            const char* mode_str = pcg_mode_label(force_fp32, is_verify);
-            if (stage_complete) {
-                emit_ascend_notice(
-                    0,
-                    "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u slab_cap=%u panel=%.1fMiB slabs=%u ztz_wall=%.2fms (unpack=%.2fms mm1=%.2fms mm2=%.2fms)",
-                    cur_iter, mode_str, m_rows, n, k, cur_slab_cap, panel_mib, n_slabs, wall_ms, stage_unpack_ms, stage_mm1_ms, stage_mm2_ms
-                );
-            } else if (has_stage_events) {
-                emit_ascend_notice(
-                    0,
-                    "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u slab_cap=%u panel=%.1fMiB slabs=%u ztz_wall=%.2fms (unpack=%.2fms mm1=%.2fms mm2=%.2fms incomplete=%u/%u)",
-                    cur_iter, mode_str, m_rows, n, k, cur_slab_cap, panel_mib, n_slabs, wall_ms, stage_unpack_ms, stage_mm1_ms, stage_mm2_ms, timed_slabs, n_slabs
-                );
-            } else {
-                emit_ascend_notice(
-                    0,
-                    "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u slab_cap=%u panel=%.1fMiB slabs=%u ztz_wall=%.2fms",
-                    cur_iter, mode_str, m_rows, n, k, cur_slab_cap, panel_mib, n_slabs, wall_ms
-                );
+            if (is_verify) {
+                pcg_fp32_verify_ms += wall_ms;
+                ++pcg_fp32_verify_calls;
+            } else if (force_fp32) {
+                pcg_fp32_refine_ms += wall_ms;
+                ++pcg_fp32_refine_calls;
+            }
+            if (pcg_ztz_timing) {
+                const double panel_mib = static_cast<double>(panel_bytes) / (1024.0 * 1024.0);
+                const char* mode_str = pcg_mode_label(force_fp32, is_verify);
+                if (stage_complete) {
+                    emit_ascend_notice(
+                        0,
+                        "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u slab_cap=%u panel=%.1fMiB slabs=%u ztz_wall=%.2fms (unpack=%.2fms mm1=%.2fms mm2=%.2fms)",
+                        cur_iter, mode_str, m_rows, n, k, cur_slab_cap, panel_mib, n_slabs, wall_ms, stage_unpack_ms, stage_mm1_ms, stage_mm2_ms
+                    );
+                } else if (has_stage_events) {
+                    emit_ascend_notice(
+                        0,
+                        "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u slab_cap=%u panel=%.1fMiB slabs=%u ztz_wall=%.2fms (unpack=%.2fms mm1=%.2fms mm2=%.2fms incomplete=%u/%u)",
+                        cur_iter, mode_str, m_rows, n, k, cur_slab_cap, panel_mib, n_slabs, wall_ms, stage_unpack_ms, stage_mm1_ms, stage_mm2_ms, timed_slabs, n_slabs
+                    );
+                } else {
+                    emit_ascend_notice(
+                        0,
+                        "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u slab_cap=%u panel=%.1fMiB slabs=%u ztz_wall=%.2fms",
+                        cur_iter, mode_str, m_rows, n, k, cur_slab_cap, panel_mib, n_slabs, wall_ms
+                    );
+                }
             }
         }
         return true;
@@ -10638,15 +10774,15 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     const uint32_t report_every = std::max<uint32_t>(1u, step_iters);
 
     if (use_tiled_fused) {
-        const auto t_rep0 = pcg_ztz_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto t_rep0 = std::chrono::steady_clock::now();
         if (repack_packed_layout(true, m_rows)) {
             packed_is_ntiled = true;
+            pcg_fwd_repack_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rep0).count();
             if (pcg_ztz_timing) {
-                const double rep_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rep0).count();
                 emit_ascend_notice(
                     0,
                     "[ascend_pcg] N-tiled superblock repack M=%u N=%u super_m=%u wall=%.2fms",
-                    m_rows, n, tiled_super_m, rep_ms
+                    m_rows, n, tiled_super_m, pcg_fwd_repack_ms
                 );
             }
         } else {
@@ -11026,8 +11162,18 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         const bool should_report = (still_active == 0u) || (cur_iter == max_iter) || ((cur_iter % report_every) == 0u);
         if (progress_cb != nullptr && should_report) {
             if (progress_cb(progress_user, cur_iter, cur_max_res, still_active == 0u ? 1u : 0u) != 0) {
-                write_err(err_buf, err_cap, "PCG cancelled by progress callback");
-                cleanup();
+                if (!cleanup()) {
+                    write_err(err_buf, err_cap, "PCG cancelled by progress callback; failed to restore packed 2-bit HBM layout");
+                } else {
+                    write_err(err_buf, err_cap, "PCG cancelled by progress callback");
+                }
+                if (pcg_ztz_timing || use_tiled_fused_refine_req) {
+                    emit_ascend_notice(
+                        0,
+                        "[ascend_pcg_summary] status=cancelled fused_refine=%u fwd_repack=%.2fms fp32_verify=%.2fms(%u) fp32_refine=%.2fms(%u) rev_repack=%.2fms",
+                        use_tiled_fused_refine ? 1u : 0u, pcg_fwd_repack_ms, pcg_fp32_verify_ms, pcg_fp32_verify_calls, pcg_fp32_refine_ms, pcg_fp32_refine_calls, pcg_rev_repack_ms
+                    );
+                }
                 return -8;
             }
         }
@@ -11074,6 +11220,13 @@ int jx_ascend_bed2bit_pcg_resident_batch(
             "failed to restore packed 2-bit HBM layout from N-tiled after PCG; device stream poisoned"
         );
         return -9;
+    }
+    if (pcg_ztz_timing || use_tiled_fused_refine_req) {
+        emit_ascend_notice(
+            0,
+            "[ascend_pcg_summary] status=ok fused_refine=%u fwd_repack=%.2fms fp32_verify=%.2fms(%u) fp32_refine=%.2fms(%u) rev_repack=%.2fms",
+            use_tiled_fused_refine ? 1u : 0u, pcg_fwd_repack_ms, pcg_fp32_verify_ms, pcg_fp32_verify_calls, pcg_fp32_refine_ms, pcg_fp32_refine_calls, pcg_rev_repack_ms
+        );
     }
     return 0;
 }

@@ -190,6 +190,17 @@ struct AscendApi {
         aclrtStream, const uint8_t*, const float*, const uint32_t*, const float*, float*,
         uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t
     );
+    using FnRepackBed2BitSuperblockU8 = int (*)(
+        aclrtStream, const uint8_t*, uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t
+    );
+    using FnBed2BitTiledFwdF32 = int (*)(
+        aclrtStream, const uint8_t*, const float*, const float*, float*,
+        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t
+    );
+    using FnBed2BitTiledAdjF32 = int (*)(
+        aclrtStream, const uint8_t*, const float*, const float*, float*,
+        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t
+    );
     using FnMax6BitsetBlocksReduceF32 = int (*)(
         aclrtStream, const uint64_t*, const uint32_t*, const float*, const float*,
         const uint32_t*, void*, uint32_t, uint32_t, uint32_t, float, uint32_t,
@@ -221,6 +232,7 @@ struct AscendApi {
     bool has_unpack_kernel = false;
     bool has_unpack_f16_kernel = false;
     bool has_ztz_fused_kernels = false;
+    bool has_ztz_tiled_kernels = false;
     std::string load_error;
 
     FnAclInit aclInit = nullptr;
@@ -275,6 +287,9 @@ struct AscendApi {
     FnUnpackBed2BitF16 unpackBed2BitF16 = nullptr;
     FnBed2BitGemmFwdF32 bed2bitGemmFwdF32 = nullptr;
     FnBed2BitGemmAdjF32 bed2bitGemmAdjF32 = nullptr;
+    FnRepackBed2BitSuperblockU8 repackBed2BitSuperblockU8 = nullptr;
+    FnBed2BitTiledFwdF32 bed2bitTiledFwdF32 = nullptr;
+    FnBed2BitTiledAdjF32 bed2bitTiledAdjF32 = nullptr;
     FnMax6BitsetBlocksReduceF32 max6BitsetBlocksReduceF32 = nullptr;
     FnMax6BitsetBlocksF32 max6BitsetBlocksF32 = nullptr;
     FnUnpackMax6PanelF32 unpackMax6PanelF32 = nullptr;
@@ -619,14 +634,35 @@ AscendOpsCacheSpec resolve_ascend_ops_cache_spec(
     if (self_dir.empty()) {
         return spec;
     }
-    const std::string src_dir = self_dir + "_ascend_ops_src";
-    const std::string script_path = src_dir + "/build_ascend_ops.sh";
-    const std::string unpack_src = src_dir + "/ascend_bed2bit_unpack.cpp";
-    const std::string max6_src = src_dir + "/ascend_max6_bitset.cpp";
-    if (!ascend_path_is_file(script_path) ||
-        !ascend_path_is_file(unpack_src) ||
-        !ascend_path_is_file(max6_src)) {
-        return spec;
+    std::string src_dir = self_dir + "_ascend_ops_src";
+    std::string script_path = src_dir + "/build_ascend_ops.sh";
+    std::string unpack_src = src_dir + "/ascend_bed2bit_unpack.cpp";
+    std::string max6_src = src_dir + "/ascend_max6_bitset.cpp";
+    auto has_all_ops_sources = [](const std::string& script,
+                                  const std::string& unpack,
+                                  const std::string& max6) -> bool {
+        return ascend_path_is_file(script) &&
+               ascend_path_is_file(unpack) &&
+               ascend_path_is_file(max6);
+    };
+    if (!has_all_ops_sources(script_path, unpack_src, max6_src)) {
+        // Editable install fallback: <repo>/python/janusx/ -> <repo>/{scripts,src/bed2bit_gpu}.
+        const std::string repo_src_dir = self_dir + "../../src/bed2bit_gpu";
+        const std::string repo_script_path = self_dir + "../../scripts/build_ascend_ops.sh";
+        const std::string repo_unpack_src = repo_src_dir + "/ascend_bed2bit_unpack.cpp";
+        const std::string repo_max6_src = repo_src_dir + "/ascend_max6_bitset.cpp";
+        if (!has_all_ops_sources(repo_script_path, repo_unpack_src, repo_max6_src)) {
+            return spec;
+        }
+        char real_buf[PATH_MAX];
+        src_dir = (::realpath(repo_src_dir.c_str(), real_buf) != nullptr)
+            ? std::string(real_buf)
+            : repo_src_dir;
+        script_path = (::realpath(repo_script_path.c_str(), real_buf) != nullptr)
+            ? std::string(real_buf)
+            : repo_script_path;
+        unpack_src = src_dir + "/ascend_bed2bit_unpack.cpp";
+        max6_src = src_dir + "/ascend_max6_bitset.cpp";
     }
 
     uint64_t h = 14695981039346656037ULL;
@@ -813,14 +849,17 @@ void ensure_ascend_ops_loaded(const std::string& detected_soc) {
             if (dlsym(handle, "jx_ascendc_unpack_bed2bit_f32") == nullptr ||
                 dlsym(handle, "jx_ascendc_unpack_bed2bit_f16") == nullptr ||
                 dlsym(handle, "jx_ascendc_bed2bit_gemm_fwd_f32") == nullptr ||
-                dlsym(handle, "jx_ascendc_bed2bit_gemm_adj_f32") == nullptr) {
+                dlsym(handle, "jx_ascendc_bed2bit_gemm_adj_f32") == nullptr ||
+                dlsym(handle, "jx_ascendc_repack_bed2bit_superblock_u8") == nullptr ||
+                dlsym(handle, "jx_ascendc_bed2bit_tiled_fwd_f32") == nullptr ||
+                dlsym(handle, "jx_ascendc_bed2bit_tiled_adj_f32") == nullptr) {
                 return false;
             }
             using FnOpsAbiVersion = uint32_t (*)();
             auto fn_ver = reinterpret_cast<FnOpsAbiVersion>(
                 dlsym(handle, "jx_ascendc_ops_abi_version")
             );
-            return fn_ver != nullptr && fn_ver() >= 6u;
+            return fn_ver != nullptr && fn_ver() >= 7u;
         };
         AscendOpsCacheSpec cache_spec;
         if (!from_explicit_env && !self_dir.empty() && !has_latest_ops(h_ops)) {
@@ -865,6 +904,20 @@ void ensure_ascend_ops_loaded(const std::string& detected_soc) {
             api.has_ztz_fused_kernels = (
                 api.bed2bitGemmFwdF32 != nullptr &&
                 api.bed2bitGemmAdjF32 != nullptr
+            );
+            api.repackBed2BitSuperblockU8 = reinterpret_cast<AscendApi::FnRepackBed2BitSuperblockU8>(
+                dlsym(h_ops, "jx_ascendc_repack_bed2bit_superblock_u8")
+            );
+            api.bed2bitTiledFwdF32 = reinterpret_cast<AscendApi::FnBed2BitTiledFwdF32>(
+                dlsym(h_ops, "jx_ascendc_bed2bit_tiled_fwd_f32")
+            );
+            api.bed2bitTiledAdjF32 = reinterpret_cast<AscendApi::FnBed2BitTiledAdjF32>(
+                dlsym(h_ops, "jx_ascendc_bed2bit_tiled_adj_f32")
+            );
+            api.has_ztz_tiled_kernels = (
+                api.repackBed2BitSuperblockU8 != nullptr &&
+                api.bed2bitTiledFwdF32 != nullptr &&
+                api.bed2bitTiledAdjF32 != nullptr
             );
         }
         const char* disable_max6 = std::getenv("JX_ASCEND_DISABLE_MAX6_BITSET_KERNEL");
@@ -9585,6 +9638,11 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         mat->d_luts != nullptr &&
         should_use_ascend_fused_ztz(api, mat->n, k)
     );
+    bool use_tiled_fused = (
+        use_fused &&
+        api.has_ztz_tiled_kernels &&
+        mat->d_row_idx == nullptr
+    );
     const bool use_dense = (mat->buf_dense_f32 != nullptr);
     const bool use_hbm_unpack = (
         !use_fused && !use_dense &&
@@ -9724,10 +9782,22 @@ int jx_ascend_bed2bit_pcg_resident_batch(
                 (refine_panel_mib > 0L) ? "JX_ASCEND_PCG_REFINE_PANEL_MIB" : nullptr
             )
         );
-    const size_t t_bytes = std::max<size_t>(
-        static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * panel_elem_bytes,
-        use_hbm_unpack_fp16 ? (static_cast<size_t>(slab_cap_f32) * static_cast<size_t>(k) * sizeof(float)) : 0u
-    );
+    constexpr size_t TILED_SUPER_BUDGET_BYTES = 512u * 1024u * 1024u;
+    uint32_t tiled_super_m = m_rows;
+    if (use_tiled_fused && bytes_per_snp > 0u) {
+        const size_t max_rows = TILED_SUPER_BUDGET_BYTES / static_cast<size_t>(bytes_per_snp);
+        if (max_rows < static_cast<size_t>(m_rows)) {
+            uint32_t aligned = static_cast<uint32_t>(max_rows & ~static_cast<size_t>(63u));
+            if (aligned < 64u) aligned = 64u;
+            tiled_super_m = std::min<uint32_t>(m_rows, aligned);
+        }
+    }
+    const size_t t_bytes = use_tiled_fused
+        ? std::max<size_t>(static_cast<size_t>(m_rows) * static_cast<size_t>(k) * sizeof(float), 64u)
+        : std::max<size_t>(
+            static_cast<size_t>(slab_cap) * static_cast<size_t>(k) * panel_elem_bytes,
+            use_hbm_unpack_fp16 ? (static_cast<size_t>(slab_cap_f32) * static_cast<size_t>(k) * sizeof(float)) : 0u
+        );
     const size_t panel_bytes = use_hbm_unpack
         ? std::max<size_t>(
             static_cast<size_t>(slab_cap) * static_cast<size_t>(n) * panel_elem_bytes,
@@ -9796,7 +9866,73 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     aclScalar* sc_neg_one = nullptr;
     aclIntArray* reduce_dims = nullptr;
 
-    auto cleanup = [&]() {
+    bool packed_is_ntiled = false;
+    auto repack_packed_layout = [&](bool to_tiled, uint32_t limit_rows) -> bool {
+        if (!use_tiled_fused || limit_rows == 0u || bytes_per_snp == 0u) return true;
+        const size_t scratch_bytes = std::max<size_t>(
+            static_cast<size_t>(std::min<uint32_t>(tiled_super_m, limit_rows)) * static_cast<size_t>(bytes_per_snp),
+            64u
+        );
+        void* d_repack_tmp = nullptr;
+        {
+            std::lock_guard<std::mutex> alloc_lock(ascend_device_alloc_mutex(ctx->device_id));
+            if (api.rtMalloc(&d_repack_tmp, scratch_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS || !d_repack_tmp) {
+                return false;
+            }
+        }
+        bool ok = true;
+        uint32_t done_rows = 0u;
+        for (uint32_t super_start = 0u; super_start < limit_rows; super_start += tiled_super_m) {
+            const uint32_t cur_super_m = std::min<uint32_t>(tiled_super_m, limit_rows - super_start);
+            const size_t cur_bytes = static_cast<size_t>(cur_super_m) * static_cast<size_t>(bytes_per_snp);
+            uint8_t* super_ptr = static_cast<uint8_t*>(mat->d_packed) +
+                static_cast<size_t>(super_start) * static_cast<size_t>(bytes_per_snp);
+            const int rc = api.repackBed2BitSuperblockU8(
+                ctx->stream,
+                super_ptr,
+                static_cast<uint8_t*>(d_repack_tmp),
+                cur_super_m,
+                bytes_per_snp,
+                to_tiled ? 1u : 0u,
+                fused_blocks
+            );
+            if (rc != 0 ||
+                api.rtMemcpyAsync(super_ptr, cur_bytes, d_repack_tmp, cur_bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, ctx->stream) != ACL_SUCCESS) {
+                ok = false;
+                break;
+            }
+            done_rows = super_start + cur_super_m;
+        }
+        if (ok && api.rtSynchronizeStream(ctx->stream) != ACL_SUCCESS) {
+            ok = false;
+        }
+        if (!ok && to_tiled && done_rows > 0u) {
+            bool rollback_ok = true;
+            for (uint32_t super_start = 0u; super_start < done_rows; super_start += tiled_super_m) {
+                const uint32_t cur_super_m = std::min<uint32_t>(tiled_super_m, done_rows - super_start);
+                const size_t cur_bytes = static_cast<size_t>(cur_super_m) * static_cast<size_t>(bytes_per_snp);
+                uint8_t* super_ptr = static_cast<uint8_t*>(mat->d_packed) +
+                    static_cast<size_t>(super_start) * static_cast<size_t>(bytes_per_snp);
+                if (api.repackBed2BitSuperblockU8(
+                        ctx->stream, super_ptr, static_cast<uint8_t*>(d_repack_tmp),
+                        cur_super_m, bytes_per_snp, 0u, fused_blocks) != 0 ||
+                    api.rtMemcpyAsync(super_ptr, cur_bytes, d_repack_tmp, cur_bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, ctx->stream) != ACL_SUCCESS) {
+                    rollback_ok = false;
+                    break;
+                }
+            }
+            if (!rollback_ok || api.rtSynchronizeStream(ctx->stream) != ACL_SUCCESS) {
+                ctx->stream_poisoned = true;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> alloc_lock(ascend_device_alloc_mutex(ctx->device_id));
+            (void)api.rtFree(d_repack_tmp);
+        }
+        return ok;
+    };
+
+    auto cleanup = [&]() -> bool {
         if (ten_mask) api.destroyTensor(ten_mask);
         if (ten_x) api.destroyTensor(ten_x);
         if (ten_r) api.destroyTensor(ten_r);
@@ -9824,29 +9960,40 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         if (sc_one) api.destroyScalar(sc_one);
         if (sc_neg_one) api.destroyScalar(sc_neg_one);
         if (reduce_dims) api.destroyIntArray(reduce_dims);
-        std::lock_guard<std::mutex> alloc_lock(ascend_device_alloc_mutex(ctx->device_id));
-        auto free_dev = [&](void*& ptr) {
-            if (ptr) {
-                api.rtFree(ptr);
-                ptr = nullptr;
+        {
+            std::lock_guard<std::mutex> alloc_lock(ascend_device_alloc_mutex(ctx->device_id));
+            auto free_dev = [&](void*& ptr) {
+                if (ptr) {
+                    api.rtFree(ptr);
+                    ptr = nullptr;
+                }
+            };
+            free_dev(d_mask);
+            free_dev(d_x);
+            free_dev(d_r);
+            free_dev(d_p);
+            free_dev(d_ap);
+            free_dev(d_tmp1);
+            free_dev(d_tmp2);
+            free_dev(d_k_lam);
+            free_dev(d_k_scalar);
+            free_dev(d_k_active);
+            free_dev(d_k_out);
+            free_dev(d_v_f16);
+            free_dev(d_y_slab_f16);
+            free_dev(d_t_scaled);
+            free_dev(d_t_scale_f32);
+            free_dev(d_t_scale_f16);
+        }
+        bool restore_ok = true;
+        if (packed_is_ntiled) {
+            if (ctx->stream_poisoned || !repack_packed_layout(false, m_rows)) {
+                ctx->stream_poisoned = true;
+                restore_ok = false;
             }
-        };
-        free_dev(d_mask);
-        free_dev(d_x);
-        free_dev(d_r);
-        free_dev(d_p);
-        free_dev(d_ap);
-        free_dev(d_tmp1);
-        free_dev(d_tmp2);
-        free_dev(d_k_lam);
-        free_dev(d_k_scalar);
-        free_dev(d_k_active);
-        free_dev(d_k_out);
-        free_dev(d_v_f16);
-        free_dev(d_y_slab_f16);
-        free_dev(d_t_scaled);
-        free_dev(d_t_scale_f32);
-        free_dev(d_t_scale_f16);
+            packed_is_ntiled = false;
+        }
+        return restore_ok;
     };
 
     auto alloc_dev = [&](void*& ptr, size_t bytes, const char* label) -> bool {
@@ -9988,6 +10135,7 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         ? parse_ascend_pcg_fp16_switch_tol_env(tol)
         : tol;
     auto pcg_mode_label = [&](bool force_fp32 = false, bool is_verify = false) -> const char* {
+        if (use_tiled_fused) return is_verify ? "fused_tiled_verify" : "fused_tiled";
         if (use_fused) return is_verify ? "fused_verify" : "fused";
         if (use_dense) return is_verify ? "dense_verify" : "dense";
         if (!use_hbm_unpack_fp16) return is_verify ? "hbm_unpack_verify" : "hbm_unpack";
@@ -10082,6 +10230,68 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         const aclDataType cur_panel_dtype = iter_fp16 ? ACL_FLOAT16 : ACL_FLOAT;
         const uint32_t n_slabs = (m_rows + cur_slab_cap - 1u) / cur_slab_cap;
 
+        if (use_tiled_fused) {
+            const uint8_t* d_packed = static_cast<const uint8_t*>(mat->d_packed);
+            const float* d_luts = static_cast<const float*>(mat->d_luts);
+            bool ev_ok = has_stage_events && (api.rtRecordEvent(ev0, ctx->stream) == ACL_SUCCESS);
+            const int frc = api.bed2bitTiledFwdF32(
+                ctx->stream, d_packed, d_luts,
+                static_cast<const float*>(ctx->buf_v),
+                static_cast<float*>(ctx->buf_t),
+                m_rows, n, k, bytes_per_snp, tiled_super_m, fused_blocks
+            );
+            if (frc != 0) {
+                destroy_stage_events();
+                write_err(err_buf, err_cap, "Ascend C tiled fused ztz fwd kernel failed in pcg (rc=" + std::to_string(frc) + ")");
+                return false;
+            }
+            if (ev_ok) ev_ok = (api.rtRecordEvent(ev1, ctx->stream) == ACL_SUCCESS);
+            const int arc = api.bed2bitTiledAdjF32(
+                ctx->stream, d_packed, d_luts,
+                static_cast<const float*>(ctx->buf_t),
+                static_cast<float*>(ctx->buf_y),
+                m_rows, n, k, bytes_per_snp, tiled_super_m, fused_blocks
+            );
+            if (arc != 0) {
+                destroy_stage_events();
+                write_err(err_buf, err_cap, "Ascend C tiled fused ztz adj kernel failed in pcg (rc=" + std::to_string(arc) + ")");
+                return false;
+            }
+            if (ev_ok &&
+                api.rtRecordEvent(ev2, ctx->stream) == ACL_SUCCESS &&
+                api.rtSynchronizeEvent(ev2) == ACL_SUCCESS) {
+                float ms1 = 0.0f, ms2 = 0.0f;
+                if (api.rtEventElapsedTime(&ms1, ev0, ev1) == ACL_SUCCESS &&
+                    api.rtEventElapsedTime(&ms2, ev1, ev2) == ACL_SUCCESS) {
+                    stage_mm1_ms = static_cast<double>(ms1);
+                    stage_mm2_ms = static_cast<double>(ms2);
+                    timed_slabs = n_slabs;
+                }
+            }
+            destroy_stage_events();
+            if (pcg_ztz_timing) {
+                const bool stage_complete = has_stage_events && (timed_slabs == n_slabs);
+                if (!stage_complete) {
+                    (void)api.rtSynchronizeStream(ctx->stream);
+                }
+                const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
+                const char* mode_str = pcg_mode_label(force_fp32, is_verify);
+                if (stage_complete) {
+                    emit_ascend_notice(
+                        0,
+                        "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u super_m=%u ztz_wall=%.2fms (fwd=%.2fms adj=%.2fms)",
+                        cur_iter, mode_str, m_rows, n, k, tiled_super_m, wall_ms, stage_mm1_ms, stage_mm2_ms
+                    );
+                } else {
+                    emit_ascend_notice(
+                        0,
+                        "[ascend_pcg] iter=%u mode=%s M=%u N=%u k=%u super_m=%u ztz_wall=%.2fms",
+                        cur_iter, mode_str, m_rows, n, k, tiled_super_m, wall_ms
+                    );
+                }
+            }
+            return true;
+        }
         if (use_fused) {
             const uint8_t* d_packed = static_cast<const uint8_t*>(mat->d_packed);
             const float* d_luts = static_cast<const float*>(mat->d_luts);
@@ -10426,6 +10636,33 @@ int jx_ascend_bed2bit_pcg_resident_batch(
     constexpr uint32_t MAX_FP32_RESIDUAL_RESTARTS = 3u;
     uint32_t fp32_restarts = 0u;
     const uint32_t report_every = std::max<uint32_t>(1u, step_iters);
+
+    if (use_tiled_fused) {
+        const auto t_rep0 = pcg_ztz_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (repack_packed_layout(true, m_rows)) {
+            packed_is_ntiled = true;
+            if (pcg_ztz_timing) {
+                const double rep_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rep0).count();
+                emit_ascend_notice(
+                    0,
+                    "[ascend_pcg] N-tiled superblock repack M=%u N=%u super_m=%u wall=%.2fms",
+                    m_rows, n, tiled_super_m, rep_ms
+                );
+            }
+        } else {
+            if (ctx->stream_poisoned) {
+                write_err(err_buf, err_cap, "Ascend N-tiled superblock repack failed and rollback could not restore row-major layout");
+                cleanup();
+                return -7;
+            }
+            use_tiled_fused = false;
+            emit_ascend_notice(
+                1,
+                "[ascend_pcg] N-tiled superblock repack failed (M=%u N=%u super_m=%u); falling back to row-major fused ZTZ",
+                m_rows, n, tiled_super_m
+            );
+        }
+    }
 
     for (uint32_t it = 0u; it < max_iter; ++it) {
         const uint32_t cur_iter = it + 1u;
@@ -10830,7 +11067,14 @@ int jx_ascend_bed2bit_pcg_resident_batch(
         out_converged[c] = (h_converged[c] != 0u) ? 1u : h_stop_code[c];
         out_rel_res[c] = h_rel_res[c];
     }
-    cleanup();
+    if (!cleanup()) {
+        write_err(
+            err_buf,
+            err_cap,
+            "failed to restore packed 2-bit HBM layout from N-tiled after PCG; device stream poisoned"
+        );
+        return -9;
+    }
     return 0;
 }
 

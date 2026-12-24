@@ -63,7 +63,12 @@ from janusx.janusx import (
     count_hmp_snps,
 )
 from ._common.outprefix import apply_output_prefix_compat
-from janusx._plink import normalize_plink_prefix
+from janusx._plink import (
+    is_pgen_source,
+    normalize_plink_prefix,
+    open_text_auto,
+    pvar_path_for_prefix,
+)
 from janusx.gfreader.gfreader import (
     HmpStreamWriter,
     PgenStreamWriter,
@@ -1095,6 +1100,54 @@ def _scan_plink_selected_snp_indices_from_bim(
         ranges=ranges,
     )
     out_idx: list[int] = []
+    if is_pgen_source(str(prefix)):
+        pvar_path = pvar_path_for_prefix(str(prefix))
+        col_idx: dict[str, int] | None = None
+        variant_idx = 0
+        with open_text_auto(pvar_path, encoding="utf-8", errors="replace") as f:
+            for line_no, line in enumerate(f, start=1):
+                s = line.strip()
+                if not s or s.startswith("##"):
+                    continue
+                if s.startswith("#"):
+                    fields = [tok.lstrip("#").upper() for tok in _split_tokens(s)]
+                    col_idx = {name: i for i, name in enumerate(fields)}
+                    continue
+                if col_idx is None or not {"CHROM", "POS", "REF", "ALT"}.issubset(col_idx):
+                    raise ValueError(
+                        f"Invalid PVAR header in {pvar_path}:{line_no} (need #CHROM POS REF ALT)."
+                    )
+                tok = _split_tokens(s)
+                chrom = str(tok[col_idx["CHROM"]])
+                pos = int(float(tok[col_idx["POS"]]))
+                id_col = col_idx.get("ID")
+                snp = str(tok[id_col]).strip() if (id_col is not None and id_col < len(tok)) else ""
+                if snp == "" or snp == ".":
+                    snp = f"{chrom}_{pos}"
+                site = SiteInfo(
+                    chrom,
+                    int(pos),
+                    snp,
+                    str(tok[col_idx["REF"]]),
+                    str(tok[col_idx["ALT"]]),
+                )
+                row_idx = variant_idx
+                variant_idx += 1
+                ok = _site_passes_direct_expr(
+                    site,
+                    site_set=site_set,
+                    bim_range=bim_norm,
+                    chr_set=chr_set,
+                    bp_min=bp_lo,
+                    bp_max=bp_hi,
+                    ranges=ranges_norm,
+                )
+                if ok and require_simple_snp:
+                    ok = _site_is_simple_snp(site)
+                if ok:
+                    out_idx.append(int(row_idx))
+        return np.ascontiguousarray(np.asarray(out_idx, dtype=np.int64), dtype=np.int64)
+
     bim_path = f"{normalize_plink_prefix(str(prefix))}.bim"
     with open(bim_path, "r", encoding="utf-8", errors="replace") as f:
         for row_idx, line in enumerate(f):

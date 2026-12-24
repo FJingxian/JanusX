@@ -1735,6 +1735,7 @@ fn detect_bed_prefix(path_or_prefix: &str) -> Option<String> {
 enum PackedBedStorage {
     Mmap(Mmap),
     Owned(Vec<u8>),
+    Resident(Arc<crate::gload::ResidentPackedBed>),
 }
 
 impl PackedBedStorage {
@@ -1743,6 +1744,9 @@ impl PackedBedStorage {
         match self {
             PackedBedStorage::Mmap(mmap) => mmap,
             PackedBedStorage::Owned(buf) => buf,
+            PackedBedStorage::Resident(entry) => entry
+                .packed_bed_bytes()
+                .expect("PackedBedStorage::Resident requires unpacked resident bytes"),
         }
     }
 
@@ -1751,6 +1755,7 @@ impl PackedBedStorage {
         match self {
             PackedBedStorage::Mmap(_) => "mmap",
             PackedBedStorage::Owned(_) => "owned",
+            PackedBedStorage::Resident(_) => "resident",
         }
     }
 }
@@ -1864,6 +1869,438 @@ fn scan_bim_site_count_and_simple_mask(
         n_sites += 1;
     }
     Ok((n_sites, simple_mask))
+}
+
+fn scan_pvar_site_count_and_simple_mask(
+    source: &str,
+    snps_only: bool,
+) -> Result<(usize, Option<Vec<bool>>), String> {
+    let (path, reader) = crate::pgen::open_pvar_reader(source)?;
+    let pvar_label = path.display().to_string();
+    let mut ref_col: Option<usize> = None;
+    let mut alt_col: Option<usize> = None;
+    let mut n_sites = 0usize;
+    let mut simple_mask = if snps_only { Some(Vec::new()) } else { None };
+    for (line_no0, line_res) in reader.lines().enumerate() {
+        let line_no = line_no0 + 1;
+        let line = line_res.map_err(|e| format!("{pvar_label}:{line_no}: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("##") {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            for (idx, field) in trimmed.split_whitespace().enumerate() {
+                match field.trim_start_matches('#').to_ascii_uppercase().as_str() {
+                    "REF" => ref_col = Some(idx),
+                    "ALT" => alt_col = Some(idx),
+                    _ => {}
+                }
+            }
+            if snps_only && (ref_col.is_none() || alt_col.is_none()) {
+                return Err(format!(
+                    "{pvar_label}:{line_no}: PVAR header must include REF and ALT"
+                ));
+            }
+            continue;
+        }
+        if let Some(mask) = simple_mask.as_mut() {
+            let r_idx = ref_col.ok_or_else(|| {
+                format!("{pvar_label}:{line_no}: PVAR must include a #CHROM header")
+            })?;
+            let a_idx = alt_col.ok_or_else(|| {
+                format!("{pvar_label}:{line_no}: PVAR must include a #CHROM header")
+            })?;
+            let max_idx = r_idx.max(a_idx);
+            let mut ref_tok: Option<&str> = None;
+            let mut alt_tok: Option<&str> = None;
+            for (idx, tok) in trimmed.split_whitespace().enumerate() {
+                if idx == r_idx {
+                    ref_tok = Some(tok);
+                }
+                if idx == a_idx {
+                    alt_tok = Some(tok);
+                }
+                if idx >= max_idx {
+                    break;
+                }
+            }
+            let r = ref_tok.ok_or_else(|| {
+                format!("{pvar_label}:{line_no}: missing REF column")
+            })?;
+            let a = alt_tok.ok_or_else(|| {
+                format!("{pvar_label}:{line_no}: missing ALT column")
+            })?;
+            mask.push(is_simple_snp_alleles(r, a));
+        }
+        n_sites += 1;
+    }
+    Ok((n_sites, simple_mask))
+}
+
+fn scan_variant_site_count_and_simple_mask(
+    source: &str,
+    snps_only: bool,
+) -> Result<(usize, Option<Vec<bool>>), String> {
+    if crate::pgen::path_uses_pgen(source) {
+        scan_pvar_site_count_and_simple_mask(source, snps_only)
+    } else {
+        scan_bim_site_count_and_simple_mask(&crate::gload::normalize_plink_prefix(source), snps_only)
+    }
+}
+
+/// Compute a safe heap byte ceiling for materializing unpacked PGEN active rows
+/// into `PackedBedStorage::Owned` during RSVD. Combines explicit
+/// `JX_RSVD_PGEN_OWNED_MAX_MB` override, OS available RAM, cgroup limits,
+/// `JX_RAM_LIMIT_BYTES`, and `admx_memory_limit_bytes_from_env()`.
+fn rsvd_pgen_owned_cap_bytes() -> usize {
+    if let Ok(raw) = std::env::var("JX_RSVD_PGEN_OWNED_MAX_MB") {
+        if let Ok(mb) = raw.trim().parse::<u64>() {
+            return usize::try_from(mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
+        }
+    }
+    let (total, avail) = crate::sysinfo::sysinfo_virtual_memory_bytes();
+    let (rss, _vms) = crate::sysinfo::sysinfo_process_memory_bytes(None);
+    let mut effective: Option<u64> = if avail > 0 || total > 0 {
+        Some(avail)
+    } else {
+        None
+    };
+    let (cg_limit, cg_current) = crate::sysinfo::sysinfo_cgroup_memory_bytes();
+    if cg_limit > 0 {
+        let cg_rem = cg_limit.saturating_sub(cg_current);
+        effective = Some(effective.map_or(cg_rem, |cur| cur.min(cg_rem)));
+    }
+    if let Some(ram_limit) = std::env::var("JX_RAM_LIMIT_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+    {
+        let rem = ram_limit.saturating_sub(rss);
+        effective = Some(effective.map_or(rem, |cur| cur.min(rem)));
+    }
+    if let Some(admx_limit) = crate::stats_common::admx_memory_limit_bytes_from_env()
+        .filter(|&v| v > 0)
+    {
+        let rem = admx_limit.saturating_sub(rss);
+        effective = Some(effective.map_or(rem, |cur| cur.min(rem)));
+    }
+    // Keep at most 50% of remaining budget so Vec growth and RSVD working
+    // buffers stay safely below OOM/swap thresholds; fail closed if unknown.
+    let Some(rem) = effective else {
+        return 0;
+    };
+    usize::try_from(rem.saturating_mul(50) / 100).unwrap_or(usize::MAX)
+}
+
+fn try_build_resident_or_pgen_packed_backend(
+    cfg: &StreamRsvdConfig,
+) -> Result<Option<PackedBedRsvd>, String> {
+    try_build_resident_or_pgen_packed_backend_with_cap(cfg, None)
+}
+
+fn try_build_resident_or_pgen_packed_backend_with_cap(
+    cfg: &StreamRsvdConfig,
+    owned_cap_override: Option<usize>,
+) -> Result<Option<PackedBedRsvd>, String> {
+    if !packed_bed_fast_enabled() {
+        return Ok(None);
+    }
+    let source = crate::gload::canonicalize_plink_source(&cfg.genotype_path);
+    if source.is_empty() {
+        return Ok(None);
+    }
+    let resident_entry = crate::gload::lookup_resident_packed_bed(&source);
+    let is_pgen = crate::pgen::path_uses_pgen(&source);
+
+    // Fast path 1: zero-copy resident unpacked BED (-pg on BED or uncompressed PGEN).
+    if let Some(entry) = resident_entry {
+        if let Some(packed_bytes) = entry.packed_bed_bytes() {
+            let t_backend = Instant::now();
+            let n_samples = entry.n_samples_full;
+            let n_snps_total = entry.n_snps;
+            let bytes_per_snp = entry.bytes_per_snp;
+            if n_samples == 0 {
+                return Err("no samples found in PLINK input".to_string());
+            }
+            let simple_snp_mask = if cfg.snps_only {
+                let (meta_sites, mask) = scan_variant_site_count_and_simple_mask(&source, true)?;
+                if meta_sites != n_snps_total {
+                    return Err(format!(
+                        "PLINK variant count mismatch: source={n_snps_total}, meta={meta_sites}"
+                    ));
+                }
+                mask
+            } else {
+                None
+            };
+            let n_samples_f64 = n_samples as f64;
+            let chunk_rows = packed_backend_stats_chunk_rows(
+                n_snps_total,
+                n_samples,
+                stream_rsvd_target_mb(cfg),
+            );
+            let mut active_row_idx = Vec::with_capacity(n_snps_total);
+            let mut row_freq = Vec::with_capacity(n_snps_total);
+            let mut row_flip = Vec::with_capacity(n_snps_total);
+            let mut total_ss = 0.0_f64;
+            let mut total_var = 0.0_f64;
+            for chunk_start in (0..n_snps_total).step_by(chunk_rows) {
+                check_ctrlc()?;
+                let chunk_end = (chunk_start + chunk_rows).min(n_snps_total);
+                let keep_rows: Vec<Option<(usize, f32, bool, f64, f64)>> = (chunk_start..chunk_end)
+                    .into_par_iter()
+                    .map(|snp_idx| {
+                        if cfg.snps_only
+                            && !simple_snp_mask
+                                .as_ref()
+                                .and_then(|mask| mask.get(snp_idx))
+                                .copied()
+                                .unwrap_or(false)
+                        {
+                            return None;
+                        }
+                        let row_start = snp_idx * bytes_per_snp;
+                        let row = &packed_bytes[row_start..row_start + bytes_per_snp];
+                        let (non_missing, alt_sum, sq_sum) =
+                            packed_row_nonmissing_alt_sumsq_full(row, n_samples);
+                        let miss_rate = 1.0_f64 - (non_missing as f64 / n_samples_f64);
+                        if !crate::gfreader::rate_within_threshold(miss_rate, cfg.missing_rate) {
+                            return None;
+                        }
+                        if non_missing == 0 {
+                            if cfg.maf > 0.0 {
+                                return None;
+                            }
+                            return Some((snp_idx, 0.0_f32, false, 0.0_f64, 0.0_f64));
+                        }
+                        let p = alt_sum / (2.0 * non_missing as f64);
+                        let flip = p > 0.5;
+                        let p_minor = if flip { 1.0 - p } else { p };
+                        if !crate::gfreader::maf_passes_threshold(p_minor, cfg.maf) {
+                            return None;
+                        }
+                        let row_mean = alt_sum / non_missing as f64;
+                        let row_ss = (sq_sum - alt_sum * row_mean).max(0.0_f64);
+                        let row_var = (2.0_f64 * p_minor * (1.0_f64 - p_minor)).max(0.0_f64);
+                        Some((snp_idx, p_minor as f32, flip, row_ss, row_var))
+                    })
+                    .collect();
+                for (snp_idx, freq, flip, row_ss, row_var) in keep_rows.into_iter().flatten() {
+                    active_row_idx.push(snp_idx);
+                    row_freq.push(freq);
+                    row_flip.push(flip);
+                    total_ss += row_ss;
+                    total_var += row_var;
+                }
+            }
+            let n_snps = row_freq.len();
+            if n_snps == 0 {
+                return Err("no SNPs remain after PLINK filters".to_string());
+            }
+            if !(total_var.is_finite() && total_var > 0.0) {
+                return Err("invalid RSVD packed BED total variance denominator".to_string());
+            }
+            let total_variance = total_ss / total_var;
+            if !(total_variance.is_finite() && total_variance > 0.0) {
+                return Err("invalid RSVD packed BED trace(K)".to_string());
+            }
+            emit_rsvd_time_debug(
+                "packed_backend/summary",
+                &format!(
+                    "elapsed={} mode=resident_zero_copy active_rows={} total_sites={}",
+                    fmt_stage_secs(t_backend.elapsed().as_secs_f64()),
+                    n_snps,
+                    n_snps_total,
+                ),
+            );
+            return Ok(Some(PackedBedRsvd {
+                storage: PackedBedStorage::Resident(entry),
+                payload_offset: 0,
+                compact_rows: false,
+                bytes_per_snp,
+                n_samples,
+                n_snps,
+                n_total_sites: n_snps_total,
+                active_row_idx,
+                row_freq,
+                row_flip,
+                total_variance,
+                block_target_mb: stream_rsvd_target_mb(cfg),
+            }));
+        }
+    }
+
+    // Fast path 2: PGEN (both streaming from disk and in-memory compressed -pg).
+    // Decode compressed PGEN once into packed 2-bit active rows so all 2*power+2
+    // RSVD iterations execute at full packed SIMD/BLAS/GPU throughput.
+    if !is_pgen {
+        return Ok(None);
+    }
+    let owned_cap_bytes = owned_cap_override.unwrap_or_else(rsvd_pgen_owned_cap_bytes);
+    if owned_cap_bytes == 0 {
+        emit_rsvd_time_debug(
+            "packed_backend/pgen_owned_fallback_stream",
+            "reason=budget_cap_zero",
+        );
+        return Ok(None);
+    }
+    let t_backend = Instant::now();
+    let n_samples = read_fam(&source)?.len();
+    if n_samples == 0 {
+        return Err("no samples found in PGEN input".to_string());
+    }
+    let mut reader = crate::gload::PackedBedSourceReader::open(&source, n_samples)?;
+    let n_snps_total = reader.n_snps();
+    let bytes_per_snp = reader.bytes_per_snp();
+    let simple_snp_mask = if cfg.snps_only {
+        let (meta_sites, mask) = scan_pvar_site_count_and_simple_mask(&source, true)?;
+        if meta_sites != n_snps_total {
+            return Err(format!(
+                "PGEN/PVAR site count mismatch: pgen={n_snps_total}, pvar={meta_sites}"
+            ));
+        }
+        mask
+    } else {
+        None
+    };
+    let chunk_rows =
+        packed_backend_stats_chunk_rows(n_snps_total, n_samples, stream_rsvd_target_mb(cfg));
+    let mut chunk_buf = Vec::<u8>::new();
+    let mut compact_buf = Vec::<u8>::new();
+    let mut active_row_idx = Vec::<usize>::new();
+    let mut row_freq = Vec::<f32>::new();
+    let mut row_flip = Vec::<bool>::new();
+    let mut total_ss = 0.0_f64;
+    let mut total_var = 0.0_f64;
+    let n_samples_f64 = n_samples as f64;
+
+    for chunk_start in (0..n_snps_total).step_by(chunk_rows) {
+        check_ctrlc()?;
+        if check_admx_memory_limit("pgen_backend/filter_scan").is_err() {
+            drop(compact_buf);
+            emit_rsvd_time_debug(
+                "packed_backend/pgen_owned_fallback_stream",
+                &format!(
+                    "elapsed={} reason=admx_memory_limit scanned_rows={}/{}",
+                    fmt_stage_secs(t_backend.elapsed().as_secs_f64()),
+                    chunk_start,
+                    n_snps_total,
+                ),
+            );
+            return Ok(None);
+        }
+        let chunk_end = (chunk_start + chunk_rows).min(n_snps_total);
+        let row_count = chunk_end - chunk_start;
+        chunk_buf.resize(row_count * bytes_per_snp, 0);
+        let got = reader.read_source_block(chunk_start, row_count, &mut chunk_buf)?;
+        if got != row_count {
+            return Err(format!(
+                "PGEN read truncated at row {chunk_start}: expected {row_count}, got {got}"
+            ));
+        }
+        let keep_rows: Vec<Option<(usize, usize, f32, bool, f64, f64)>> = (0..row_count)
+            .into_par_iter()
+            .map(|local_idx| {
+                let snp_idx = chunk_start + local_idx;
+                if cfg.snps_only
+                    && !simple_snp_mask
+                        .as_ref()
+                        .and_then(|mask| mask.get(snp_idx))
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    return None;
+                }
+                let row_start = local_idx * bytes_per_snp;
+                let row = &chunk_buf[row_start..row_start + bytes_per_snp];
+                let (non_missing, alt_sum, sq_sum) =
+                    packed_row_nonmissing_alt_sumsq_full(row, n_samples);
+                let miss_rate = 1.0_f64 - (non_missing as f64 / n_samples_f64);
+                if !crate::gfreader::rate_within_threshold(miss_rate, cfg.missing_rate) {
+                    return None;
+                }
+                if non_missing == 0 {
+                    if cfg.maf > 0.0 {
+                        return None;
+                    }
+                    return Some((local_idx, snp_idx, 0.0_f32, false, 0.0_f64, 0.0_f64));
+                }
+                let p = alt_sum / (2.0 * non_missing as f64);
+                let flip = p > 0.5;
+                let p_minor = if flip { 1.0 - p } else { p };
+                if !crate::gfreader::maf_passes_threshold(p_minor, cfg.maf) {
+                    return None;
+                }
+                let row_mean = alt_sum / non_missing as f64;
+                let row_ss = (sq_sum - alt_sum * row_mean).max(0.0_f64);
+                let row_var = (2.0_f64 * p_minor * (1.0_f64 - p_minor)).max(0.0_f64);
+                Some((local_idx, snp_idx, p_minor as f32, flip, row_ss, row_var))
+            })
+            .collect();
+        let kept_in_chunk = keep_rows.iter().filter(|x| x.is_some()).count();
+        let added_bytes = kept_in_chunk.saturating_mul(bytes_per_snp);
+        if compact_buf.len().saturating_add(added_bytes) > owned_cap_bytes
+            || compact_buf.try_reserve(added_bytes).is_err()
+        {
+            let current_bytes = compact_buf.len();
+            drop(compact_buf);
+            emit_rsvd_time_debug(
+                "packed_backend/pgen_owned_fallback_stream",
+                &format!(
+                    "elapsed={} reason=owned_cap_exceeded bytes={} cap={} scanned_rows={}/{}",
+                    fmt_stage_secs(t_backend.elapsed().as_secs_f64()),
+                    current_bytes.saturating_add(added_bytes),
+                    owned_cap_bytes,
+                    chunk_end,
+                    n_snps_total,
+                ),
+            );
+            return Ok(None);
+        }
+        for (local_idx, snp_idx, freq, flip, row_ss, row_var) in keep_rows.into_iter().flatten() {
+            active_row_idx.push(snp_idx);
+            row_freq.push(freq);
+            row_flip.push(flip);
+            total_ss += row_ss;
+            total_var += row_var;
+            let row_start = local_idx * bytes_per_snp;
+            compact_buf.extend_from_slice(&chunk_buf[row_start..row_start + bytes_per_snp]);
+        }
+    }
+    let n_snps = row_freq.len();
+    if n_snps == 0 {
+        return Err("no SNPs remain after PGEN filters".to_string());
+    }
+    if !(total_var.is_finite() && total_var > 0.0) {
+        return Err("invalid RSVD packed PGEN total variance denominator".to_string());
+    }
+    let total_variance = total_ss / total_var;
+    if !(total_variance.is_finite() && total_variance > 0.0) {
+        return Err("invalid RSVD packed PGEN trace(K)".to_string());
+    }
+    emit_rsvd_time_debug(
+        "packed_backend/summary",
+        &format!(
+            "elapsed={} mode=pgen_packed_owned active_rows={} total_sites={}",
+            fmt_stage_secs(t_backend.elapsed().as_secs_f64()),
+            n_snps,
+            n_snps_total,
+        ),
+    );
+    Ok(Some(PackedBedRsvd {
+        storage: PackedBedStorage::Owned(compact_buf),
+        payload_offset: 0,
+        compact_rows: true,
+        bytes_per_snp,
+        n_samples,
+        n_snps,
+        n_total_sites: n_snps_total,
+        active_row_idx,
+        row_freq,
+        row_flip,
+        total_variance,
+        block_target_mb: stream_rsvd_target_mb(cfg),
+    }))
 }
 
 #[inline]
@@ -2375,6 +2812,9 @@ fn packed_bed_fast_enabled() -> bool {
 }
 
 fn try_build_packed_bed_backend(cfg: &StreamRsvdConfig) -> Result<Option<PackedBedRsvd>, String> {
+    if let Some(backend) = try_build_resident_or_pgen_packed_backend(cfg)? {
+        return Ok(Some(backend));
+    }
     if !packed_bed_fast_enabled() || !packed_bed_compact_cache_enabled() {
         return Ok(None);
     }
@@ -2984,6 +3424,23 @@ fn compute_gram_aq_packed(
 fn open_stream_iter(cfg: &StreamRsvdConfig) -> Result<StreamSnpIter, String> {
     let path = cfg.genotype_path.as_str();
     let path_lower = path.to_ascii_lowercase();
+    let canonical_plink = crate::gload::canonicalize_plink_source(path);
+    if crate::pgen::path_uses_pgen(&canonical_plink) {
+        let it = if cfg.mmap_window_mb > 0 {
+            BedSnpIter::new_with_fill_window(
+                &canonical_plink,
+                0.0,
+                1.0,
+                false,
+                false,
+                0.02,
+                cfg.mmap_window_mb,
+            )?
+        } else {
+            BedSnpIter::new_with_fill(&canonical_plink, 0.0, 1.0, false, false, 0.02)?
+        };
+        return Ok(StreamSnpIter::Bed(it));
+    }
     if let Some(prefix) = detect_bed_prefix(path) {
         let it = if cfg.mmap_window_mb > 0 {
             BedSnpIter::new_with_fill_window(
@@ -5631,5 +6088,155 @@ mod rsvd_gpu_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pgen_and_resident_packed_rsvd_match_bed() {
+        pyo3::Python::initialize();
+        let n_samples = 12usize;
+        let n_snps = 24usize;
+        let bps = n_samples.div_ceil(4);
+        let dir = std::env::temp_dir().join(format!(
+            "janusx_rsvd_pgen_resident_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let bed_prefix = dir.join("panel_bed").to_string_lossy().to_string();
+        let pgen_prefix = dir.join("panel_pgen").to_string_lossy().to_string();
+
+        let mut fam_txt = String::new();
+        let mut sample_ids = Vec::with_capacity(n_samples);
+        for s in 0..n_samples {
+            fam_txt.push_str(&format!("F{s} S{s} 0 0 0 -9\n"));
+            sample_ids.push(format!("S{s}"));
+        }
+        fs::write(format!("{bed_prefix}.fam"), &fam_txt).expect("write fam");
+
+        let mut bim_txt = String::new();
+        let mut bed_bytes = vec![0x6C, 0x1B, 0x01];
+        let mut writer = crate::pgen_writer::PgenWriter::create_overwrite(
+            Path::new(&pgen_prefix),
+            &sample_ids,
+        )
+        .expect("create compressed pgen");
+
+        for m in 0..n_snps {
+            let (a1, a2) = if m % 7 == 0 { ("AT", "G") } else { ("A", "G") };
+            let pos = ((m + 1) * 100) as u64;
+            bim_txt.push_str(&format!("1\tsnp{m}\t0\t{pos}\t{a2}\t{a1}\n"));
+            let mut row_bed = vec![0u8; bps];
+            let mut genos = vec![0i8; n_samples];
+            for s in 0..n_samples {
+                let code = match (m + s * 3) % 5 {
+                    0 => 0u8,
+                    1 => 2u8,
+                    2 => 3u8,
+                    3 => 2u8,
+                    _ => 1u8,
+                };
+                row_bed[s / 4] |= code << ((s % 4) * 2);
+                genos[s] = match code {
+                    0 => 0,
+                    2 => 1,
+                    3 => 2,
+                    _ => -1,
+                };
+            }
+            bed_bytes.extend_from_slice(&row_bed);
+            writer
+                .write_hardcall_row("1", pos, &format!("snp{m}"), a1, a2, &genos)
+                .expect("write pgen hardcalls");
+        }
+        writer.finish().expect("finish compressed pgen");
+        fs::write(format!("{bed_prefix}.bim"), &bim_txt).expect("write bim");
+        fs::write(format!("{bed_prefix}.bed"), &bed_bytes).expect("write bed");
+
+        let make_cfg = |path: String| StreamRsvdConfig {
+            genotype_path: path,
+            snps_only: true,
+            maf: 0.05,
+            missing_rate: 0.3,
+            delimiter: None,
+            mmap_window_mb: 0,
+            memory_mb: 1024,
+        };
+
+        let bed_backend = try_build_packed_bed_backend(&make_cfg(bed_prefix.clone()))
+            .expect("bed backend")
+            .expect("bed backend present");
+        let pgen_backend = try_build_packed_bed_backend(&make_cfg(format!("{pgen_prefix}.pgen")))
+            .expect("pgen backend")
+            .expect("pgen backend present");
+        assert_eq!(bed_backend.n_snps, pgen_backend.n_snps);
+        assert_eq!(bed_backend.active_row_idx, pgen_backend.active_row_idx);
+        assert!((bed_backend.total_variance - pgen_backend.total_variance).abs() < 1e-6);
+
+        let q: Vec<f32> = (0..(n_samples * 3))
+            .map(|i| ((i as f32) * 0.37).sin())
+            .collect();
+        let gram_bed = compute_gram_aq_packed(&bed_backend, &q, 3).expect("bed gram");
+        let gram_pgen = compute_gram_aq_packed(&pgen_backend, &q, 3).expect("pgen gram");
+        for (a, b) in gram_bed.iter().zip(gram_pgen.iter()) {
+            assert!((a - b).abs() < 1e-4, "BED vs PGEN gram mismatch: {a} vs {b}");
+        }
+
+        // Resident -pg on BED must hit zero-copy PackedBedStorage::Resident.
+        let (res_bed, res_bed_token) = crate::gload::load_resident_packed_bed(&bed_prefix, 1)
+            .expect("load resident bed");
+        let res_bed_backend = try_build_packed_bed_backend(&make_cfg(bed_prefix.clone()))
+            .expect("resident bed backend")
+            .expect("resident bed backend present");
+        assert_eq!(res_bed_backend.storage.label(), "resident");
+        let gram_res_bed =
+            compute_gram_aq_packed(&res_bed_backend, &q, 3).expect("resident bed gram");
+        for (a, b) in gram_bed.iter().zip(gram_res_bed.iter()) {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "BED vs resident BED gram mismatch: {a} vs {b}"
+            );
+        }
+        drop(res_bed_backend);
+        drop(res_bed);
+        crate::gload::clear_resident_packed_bed(Some(res_bed_token));
+
+        // Resident -pg on compressed PGEN must also match BED.
+        let (res_pgen, res_pgen_token) =
+            crate::gload::load_resident_packed_bed(&format!("{pgen_prefix}.pgen"), 1)
+                .expect("load resident pgen");
+        let res_pgen_backend =
+            try_build_packed_bed_backend(&make_cfg(format!("{pgen_prefix}.pgen")))
+                .expect("resident pgen backend")
+                .expect("resident pgen backend present");
+        let gram_res_pgen =
+            compute_gram_aq_packed(&res_pgen_backend, &q, 3).expect("resident pgen gram");
+        for (a, b) in gram_bed.iter().zip(gram_res_pgen.iter()) {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "BED vs resident PGEN gram mismatch: {a} vs {b}"
+            );
+        }
+        drop(res_pgen_backend);
+        drop(res_pgen);
+        crate::gload::clear_resident_packed_bed(Some(res_pgen_token));
+
+        // When PGEN owned heap budget is exceeded, degrade gracefully to Ok(None)
+        // so the caller falls back to open_stream_iter without erroring.
+        let pgen_cfg = make_cfg(format!("{pgen_prefix}.pgen"));
+        assert!(
+            try_build_resident_or_pgen_packed_backend_with_cap(&pgen_cfg, Some(0))
+                .expect("zero cap should fall back cleanly")
+                .is_none()
+        );
+        assert!(
+            try_build_resident_or_pgen_packed_backend_with_cap(&pgen_cfg, Some(bps))
+                .expect("tight cap should fall back cleanly")
+                .is_none()
+        );
+        let mut stream_iter = open_stream_iter(&pgen_cfg).expect("stream fallback opens pgen");
+        assert_eq!(stream_iter.n_samples(), n_samples);
+        assert!(stream_iter.next_row_raw().is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

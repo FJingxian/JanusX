@@ -746,10 +746,6 @@ fn scan_selected_snp_indices_from_bim(
     ranges: Option<&[(String, i64, i64)]>,
     require_simple_snp: bool,
 ) -> Result<Vec<i64>, String> {
-    let bim_path = format!("{prefix}.bim");
-    let file = File::open(&bim_path).map_err(|e| format!("{bim_path}: {e}"))?;
-    let reader = BufReader::with_capacity(8 * 1024 * 1024, file);
-
     let selected_sites: Option<HashSet<(String, i64)>> = snp_sites.map(|pairs| {
         let mut set = HashSet::with_capacity(pairs.len());
         for (chrom, pos) in pairs.iter() {
@@ -776,6 +772,140 @@ fn scan_selected_snp_indices_from_bim(
     };
 
     let mut out_idx: Vec<i64> = Vec::new();
+    if crate::gfcore::genotype_prefix_uses_pgen(prefix) {
+        let (pvar_path, reader) = crate::pgen::open_pvar_reader(prefix)?;
+        let pvar_label = pvar_path.display().to_string();
+        let mut chrom_col: Option<usize> = None;
+        let mut pos_col: Option<usize> = None;
+        let mut ref_col: Option<usize> = None;
+        let mut alt_col: Option<usize> = None;
+        let mut variant_idx = 0usize;
+
+        for (line_no0, line_res) in reader.lines().enumerate() {
+            let line_no = line_no0 + 1;
+            let line = line_res.map_err(|e| format!("{pvar_label}:{line_no}: {e}"))?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("##") {
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                for (idx, field) in trimmed.split_whitespace().enumerate() {
+                    match field.trim_start_matches('#').to_ascii_uppercase().as_str() {
+                        "CHROM" => chrom_col = Some(idx),
+                        "POS" => pos_col = Some(idx),
+                        "REF" => ref_col = Some(idx),
+                        "ALT" => alt_col = Some(idx),
+                        _ => {}
+                    }
+                }
+                if chrom_col.is_none() || pos_col.is_none() || ref_col.is_none() || alt_col.is_none() {
+                    return Err(format!(
+                        "{pvar_label}:{line_no}: PVAR header must include CHROM, POS, REF, and ALT"
+                    ));
+                }
+                continue;
+            }
+            let c_idx = chrom_col.ok_or_else(|| {
+                format!("{pvar_label}:{line_no}: PVAR must include a #CHROM header")
+            })?;
+            let p_idx = pos_col.ok_or_else(|| {
+                format!("{pvar_label}:{line_no}: PVAR must include a #CHROM header")
+            })?;
+            let r_idx = ref_col.ok_or_else(|| {
+                format!("{pvar_label}:{line_no}: PVAR must include a #CHROM header")
+            })?;
+            let a_idx = alt_col.ok_or_else(|| {
+                format!("{pvar_label}:{line_no}: PVAR must include a #CHROM header")
+            })?;
+            let max_idx = c_idx.max(p_idx).max(r_idx).max(a_idx);
+            let mut chrom_raw: Option<&str> = None;
+            let mut pos_raw: Option<&str> = None;
+            let mut ref_raw: Option<&str> = None;
+            let mut alt_raw: Option<&str> = None;
+            for (idx, tok) in trimmed.split_whitespace().enumerate() {
+                if idx == c_idx {
+                    chrom_raw = Some(tok);
+                }
+                if idx == p_idx {
+                    pos_raw = Some(tok);
+                }
+                if idx == r_idx {
+                    ref_raw = Some(tok);
+                }
+                if idx == a_idx {
+                    alt_raw = Some(tok);
+                }
+                if idx >= max_idx {
+                    break;
+                }
+            }
+            let row_idx = variant_idx;
+            variant_idx += 1;
+            let chrom = normalize_direct_filter_chr_key(chrom_raw.ok_or_else(|| {
+                format!("{pvar_label}:{line_no}: missing CHROM column")
+            })?);
+            let pos_str = pos_raw.ok_or_else(|| {
+                format!("{pvar_label}:{line_no}: missing POS column")
+            })?;
+            let pos = pos_str.parse::<i64>().or_else(|_| {
+                pos_str
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v as i64)
+                    .ok_or_else(|| format!("{pvar_label}:{line_no}: invalid POS '{pos_str}'"))
+            })?;
+            let ref_allele = ref_raw.ok_or_else(|| {
+                format!("{pvar_label}:{line_no}: missing REF column")
+            })?;
+            let alt_allele = alt_raw.ok_or_else(|| {
+                format!("{pvar_label}:{line_no}: missing ALT column")
+            })?;
+
+            if let Some(site_set) = selected_sites.as_ref() {
+                if !site_set.contains(&(chrom.clone(), pos)) {
+                    continue;
+                }
+            }
+            if let Some((range_chr, range_start, range_end)) = normalized_bim_range.as_ref() {
+                if chrom != *range_chr || pos < *range_start || pos > *range_end {
+                    continue;
+                }
+            }
+            if let Some(chr_set) = normalized_chr_keys.as_ref() {
+                if !chr_set.contains(&chrom) {
+                    continue;
+                }
+            }
+            if let Some(min_bp) = bp_min {
+                if pos < min_bp {
+                    continue;
+                }
+            }
+            if let Some(max_bp) = bp_max {
+                if pos > max_bp {
+                    continue;
+                }
+            }
+            if let Some(range_map) = normalized_ranges.as_ref() {
+                let Some(chrom_ranges) = range_map.get(&chrom) else {
+                    continue;
+                };
+                if !pos_in_ranges(pos, chrom_ranges.as_slice()) {
+                    continue;
+                }
+            }
+            if require_simple_snp && !is_simple_biallelic_snp_local(ref_allele, alt_allele) {
+                continue;
+            }
+            out_idx.push(row_idx as i64);
+        }
+        return Ok(out_idx);
+    }
+
+    let bim_path = format!("{prefix}.bim");
+    let file = File::open(&bim_path).map_err(|e| format!("{bim_path}: {e}"))?;
+    let reader = BufReader::with_capacity(8 * 1024 * 1024, file);
     for (line_no0, line_res) in reader.lines().enumerate() {
         let line_no = line_no0 + 1;
         let line = line_res.map_err(|e| format!("{bim_path}:{line_no}: {e}"))?;
@@ -880,7 +1010,7 @@ pub fn scan_plink_selected_snp_indices_from_bim_rust<'py>(
     ranges: Option<Vec<(String, i64, i64)>>,
     require_simple_snp: bool,
 ) -> PyResult<Bound<'py, PyArray1<i64>>> {
-    let normalized_prefix = crate::gload::normalize_plink_prefix(&prefix);
+    let normalized_prefix = crate::gload::canonicalize_plink_source(&prefix);
     if normalized_prefix.is_empty() {
         return Err(PyRuntimeError::new_err("prefix must not be empty"));
     }
@@ -5811,6 +5941,59 @@ mod tests {
         for (a, b) in bed_r2.iter().zip(pgen_r2.iter()) {
             assert!((a - b).abs() < 1e-6, "BED vs PGEN LD mismatch: {a} vs {b}");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pgen_scan_selected_snp_indices_matches_bim() {
+        let dir = std::env::temp_dir().join(format!(
+            "janusx_ld_scan_pvar_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let bed_prefix = dir.join("panel_bed").to_string_lossy().to_string();
+        let pgen_prefix = dir.join("panel_pgen").to_string_lossy().to_string();
+
+        fs::write(
+            format!("{bed_prefix}.bim"),
+            "1\ts1\t0\t100\tG\tA\n1\ts2\t0\t200\tAT\tA\n1\ts3\t0\t350\tT\tC\n2\ts4\t0\t150\tC\tG\n",
+        )
+        .expect("write bim");
+        fs::write(
+            format!("{pgen_prefix}.pvar"),
+            "##fileformat=PVAR\n#CHROM\tPOS\tID\tREF\tALT\n1\t100\ts1\tA\tG\n1\t200\ts2\tA\tAT\n1\t350\ts3\tC\tT\n2\t150\ts4\tG\tC\n",
+        )
+        .expect("write pvar");
+        fs::write(format!("{pgen_prefix}.pgen"), b"").expect("write dummy pgen");
+        fs::write(format!("{pgen_prefix}.psam"), "#FID\tIID\nF1\tS1\n").expect("write psam");
+
+        let chr_keys = vec!["chr1".to_string()];
+        let bed_idx = scan_selected_snp_indices_from_bim(
+            &bed_prefix,
+            None,
+            None,
+            Some(&chr_keys),
+            Some(100),
+            Some(400),
+            None,
+            true,
+        )
+        .expect("bim scan");
+        let pgen_idx = scan_selected_snp_indices_from_bim(
+            &format!("{pgen_prefix}.pgen"),
+            None,
+            None,
+            Some(&chr_keys),
+            Some(100),
+            Some(400),
+            None,
+            true,
+        )
+        .expect("pvar scan");
+        assert_eq!(bed_idx, vec![0, 2]);
+        assert_eq!(pgen_idx, bed_idx);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1947,7 +1947,7 @@ impl XpclrVariantReader {
                 remaining_sites,
             )?))
         } else {
-            let bed_prefix = normalize_prefix(prefix);
+            let bed_prefix = crate::gload::normalize_plink_prefix(prefix);
             Ok(Self::Bed(BimReader::open_at(
                 &bed_prefix,
                 bim_offset,
@@ -2030,7 +2030,7 @@ fn scan_bim_range(
         });
     }
 
-    let bed_prefix = normalize_prefix(prefix);
+    let bed_prefix = crate::gload::normalize_plink_prefix(prefix);
     let path = format!("{bed_prefix}.bim");
     let file = File::open(&path).map_err(|e| format!("{path}: {e}"))?;
     let mut reader = BufReader::new(file);
@@ -2093,16 +2093,6 @@ fn scan_bim_range(
     })
 }
 
-fn normalize_prefix(prefix: &str) -> String {
-    let trimmed = prefix.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.ends_with(".bed") || lower.ends_with(".bim") || lower.ends_with(".fam") {
-        trimmed[..trimmed.len() - 4].to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
 fn open_bed(prefix: &str) -> Result<BedInput, String> {
     let is_pgen = crate::pgen::path_uses_pgen(prefix);
     let fam = if is_pgen {
@@ -2111,7 +2101,7 @@ fn open_bed(prefix: &str) -> Result<BedInput, String> {
             .map(|(fid, iid)| FamSample { fid, iid })
             .collect::<Vec<_>>()
     } else {
-        let bed_prefix = normalize_prefix(prefix);
+        let bed_prefix = crate::gload::normalize_plink_prefix(prefix);
         read_fam(&format!("{bed_prefix}.fam"))?
     };
     let n_samples = fam.len();

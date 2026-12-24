@@ -1074,36 +1074,55 @@ impl GenotypeBackend {
         }
         match self {
             GenotypeBackend::Bed { file } => {
-                for (output_row, &source_row) in source_rows.iter().enumerate() {
+                let mut i = 0usize;
+                while i < source_rows.len() {
+                    let run_start_row = source_rows[i];
+                    let mut run_len = 1usize;
+                    while i + run_len < source_rows.len()
+                        && source_rows[i + run_len] == run_start_row + run_len
+                    {
+                        run_len += 1;
+                    }
                     let offset = (BED_HEADER_LEN as u64)
                         .checked_add(
-                            (source_row as u64)
+                            (run_start_row as u64)
                                 .checked_mul(bytes_per_snp as u64)
                                 .ok_or_else(|| "BED sparse row offset overflow".to_string())?,
                         )
                         .ok_or_else(|| "BED sparse row offset overflow".to_string())?;
-                    let output_start = output_row * bytes_per_snp;
+                    let output_start = i * bytes_per_snp;
+                    let run_bytes = run_len * bytes_per_snp;
                     read_file_exact_at(
                         file,
-                        &mut out[output_start..output_start + bytes_per_snp],
+                        &mut out[output_start..output_start + run_bytes],
                         offset,
                     )
-                    .map_err(|e| format!("read BED source row {source_row}: {e}"))?;
+                    .map_err(|e| format!("read BED source rows [{run_start_row}..): {e}"))?;
+                    i += run_len;
                 }
             }
-            GenotypeBackend::Pgen { reader, .. }
-            | GenotypeBackend::ResidentPgen { reader, .. } => {
+            GenotypeBackend::Pgen { reader, .. } | GenotypeBackend::ResidentPgen { reader, .. } => {
                 reader.read_source_rows_sparse(source_rows, &mut out[..expected_len])?;
             }
             GenotypeBackend::ResidentPacked { resident } => {
                 let packed = resident
                     .packed_bed_bytes()
                     .expect("GenotypeBackend::ResidentPacked requires PackedBed");
-                for (output_row, &source_row) in source_rows.iter().enumerate() {
-                    let src_start = source_row.saturating_mul(bytes_per_snp);
-                    let dst_start = output_row.saturating_mul(bytes_per_snp);
-                    out[dst_start..dst_start + bytes_per_snp]
-                        .copy_from_slice(&packed[src_start..src_start + bytes_per_snp]);
+                let mut i = 0usize;
+                while i < source_rows.len() {
+                    let run_start_row = source_rows[i];
+                    let mut run_len = 1usize;
+                    while i + run_len < source_rows.len()
+                        && source_rows[i + run_len] == run_start_row + run_len
+                    {
+                        run_len += 1;
+                    }
+                    let src_start = run_start_row.saturating_mul(bytes_per_snp);
+                    let dst_start = i.saturating_mul(bytes_per_snp);
+                    let run_bytes = run_len.saturating_mul(bytes_per_snp);
+                    out[dst_start..dst_start + run_bytes]
+                        .copy_from_slice(&packed[src_start..src_start + run_bytes]);
+                    i += run_len;
                 }
             }
         }
@@ -1211,7 +1230,8 @@ impl GenotypeSource {
             return Err("no SNP sites found in PLINK BED input".to_string());
         }
         let file = File::open(&bed_path).map_err(|e| format!("open {bed_path}: {e}"))?;
-        let source_fingerprint = file_fingerprint("bed", &file, Path::new(&bed_path), info.file_size as u64);
+        let source_fingerprint =
+            file_fingerprint("bed", &file, Path::new(&bed_path), info.file_size as u64);
         Ok(Self {
             backend: GenotypeBackend::Bed { file },
             source_fingerprint,
@@ -1406,8 +1426,7 @@ impl GenotypeSource {
             ));
         }
         match &mut self.backend {
-            GenotypeBackend::Pgen { reader, .. }
-            | GenotypeBackend::ResidentPgen { reader, .. } => {
+            GenotypeBackend::Pgen { reader, .. } | GenotypeBackend::ResidentPgen { reader, .. } => {
                 reader.read_source_block_f32(source_start, requested_rows, out)
             }
             GenotypeBackend::Bed { file } => read_bed_source_block_values(
@@ -1447,8 +1466,7 @@ impl GenotypeSource {
             ));
         }
         match &mut self.backend {
-            GenotypeBackend::Pgen { reader, .. }
-            | GenotypeBackend::ResidentPgen { reader, .. } => {
+            GenotypeBackend::Pgen { reader, .. } | GenotypeBackend::ResidentPgen { reader, .. } => {
                 reader.read_source_block_f64(source_start, requested_rows, out)
             }
             GenotypeBackend::Bed { file } => read_bed_source_block_values(
@@ -1516,16 +1534,17 @@ impl GenotypeSource {
         }
 
         match &mut self.backend {
-            GenotypeBackend::Pgen { reader, .. }
-            | GenotypeBackend::ResidentPgen { reader, .. } => reader.read_source_block_with_qc(
-                source_start,
-                rows,
-                sample_selection,
-                &mut out_packed[..byte_len],
-                &mut stats_out[..rows],
-                &mut keep_out[..rows],
-                keep_variant,
-            ),
+            GenotypeBackend::Pgen { reader, .. } | GenotypeBackend::ResidentPgen { reader, .. } => {
+                reader.read_source_block_with_qc(
+                    source_start,
+                    rows,
+                    sample_selection,
+                    &mut out_packed[..byte_len],
+                    &mut stats_out[..rows],
+                    &mut keep_out[..rows],
+                    keep_variant,
+                )
+            }
             GenotypeBackend::Bed { file } => {
                 sample_selection.validate(self.n_samples_full)?;
                 let offset = (BED_HEADER_LEN as u64)
@@ -1607,15 +1626,16 @@ impl GenotypeSource {
         }
 
         match &mut self.backend {
-            GenotypeBackend::Pgen { reader, .. }
-            | GenotypeBackend::ResidentPgen { reader, .. } => reader.read_source_block_qc_only(
-                source_start,
-                rows,
-                sample_selection,
-                &mut stats_out[..rows],
-                &mut keep_out[..rows],
-                keep_variant,
-            ),
+            GenotypeBackend::Pgen { reader, .. } | GenotypeBackend::ResidentPgen { reader, .. } => {
+                reader.read_source_block_qc_only(
+                    source_start,
+                    rows,
+                    sample_selection,
+                    &mut stats_out[..rows],
+                    &mut keep_out[..rows],
+                    keep_variant,
+                )
+            }
             GenotypeBackend::Bed { file } => {
                 sample_selection.validate(self.n_samples_full)?;
                 let byte_len = rows
@@ -1685,8 +1705,7 @@ impl GenotypeSource {
                 let byte_end = end.saturating_mul(self.bytes_per_snp);
                 Ok(&packed[byte_start..byte_end])
             }
-            GenotypeBackend::Pgen { reader, .. }
-            | GenotypeBackend::ResidentPgen { reader, .. } => {
+            GenotypeBackend::Pgen { reader, .. } | GenotypeBackend::ResidentPgen { reader, .. } => {
                 let rows = end - start;
                 let len = rows.saturating_mul(self.bytes_per_snp);
                 self.pread_buffer.resize(len, 0);
@@ -1754,8 +1773,9 @@ impl GenotypeSource {
         if source_indices.is_empty() {
             return Ok(&[]);
         }
-        let strictly_contiguous =
-            source_indices.windows(2).all(|w| w[1] == w[0].saturating_add(1));
+        let strictly_contiguous = source_indices
+            .windows(2)
+            .all(|w| w[1] == w[0].saturating_add(1));
         if strictly_contiguous {
             let src_start = source_indices[0];
             let src_end = source_indices[source_indices.len() - 1].saturating_add(1);
@@ -1817,7 +1837,8 @@ impl PackedBedSourceReader {
         requested_rows: usize,
         out: &mut [u8],
     ) -> Result<usize, String> {
-        self.inner.read_source_block(source_start, requested_rows, out)
+        self.inner
+            .read_source_block(source_start, requested_rows, out)
     }
 
     /// Read a small, arbitrarily ordered set of source rows. PGEN uses direct
@@ -2142,7 +2163,13 @@ mod packed_source_tests {
             [0.0, 1.0, 2.0, -9.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         );
 
-        drop((reader, exclude_reader, stats_reader, float_reader, double_reader));
+        drop((
+            reader,
+            exclude_reader,
+            stats_reader,
+            float_reader,
+            double_reader,
+        ));
         fs::remove_dir_all(dir).expect("remove temporary BED directory");
     }
 
@@ -2684,9 +2711,7 @@ impl Drop for ResidentTestGuard {
 
 #[cfg(test)]
 pub(crate) fn lock_resident_test() -> ResidentTestGuard {
-    let lock = RESIDENT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let lock = RESIDENT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_resident_packed_bed(None);
     ResidentTestGuard {
         _lock: lock,

@@ -62,15 +62,6 @@ struct GstatsCombinedOutput {
     individual_het: Option<Vec<f32>>,
 }
 
-struct GstatsBlockResult {
-    site_maf: Option<Vec<f32>>,
-    site_miss: Option<Vec<f32>>,
-    site_het: Option<Vec<f32>>,
-    miss_ct: Option<Vec<u64>>,
-    nonmiss_ct: Option<Vec<u64>>,
-    het_ct: Option<Vec<u64>>,
-}
-
 #[inline]
 fn normalize_chr_token(s: &str) -> String {
     let t = s.trim();
@@ -186,6 +177,31 @@ fn compute_site_stats_unified_from_prefix(
     }
     let bytes_per_snp = reader.bytes_per_snp();
     let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
+    if let Some(res) = reader.resident_packed_bed() {
+        if let Some(packed_src) = res.packed_bed_bytes() {
+            let mut maf = vec![0.0_f32; n_markers_total];
+            let mut miss = vec![0.0_f32; n_markers_total];
+            let mut het = vec![0.0_f32; n_markers_total];
+            let mut run = || {
+                maf.par_iter_mut()
+                    .zip(miss.par_iter_mut())
+                    .zip(het.par_iter_mut())
+                    .zip(packed_src.par_chunks_exact(bytes_per_snp))
+                    .for_each(|(((maf_dst, miss_dst), het_dst), row)| {
+                        let (missing, het_count, hom_alt) =
+                            count_packed_row_counts_simd(row, n_samples_full);
+                        (*maf_dst, *miss_dst, *het_dst) =
+                            packed_site_rates(n_samples_full, missing, het_count, hom_alt);
+                    });
+            };
+            if let Some(ref tp) = pool {
+                tp.install(run);
+            } else {
+                run();
+            }
+            return Ok((maf, miss, het, n_samples_full, n_markers_total));
+        }
+    }
     let block_rows = ((16usize * 1024 * 1024) / bytes_per_snp.max(1))
         .clamp(1, 65_536)
         .min(n_markers_total.max(1));
@@ -254,64 +270,73 @@ fn compute_individual_counts_core(
     sample_indices: Option<&[usize]>,
     threads: usize,
 ) -> Result<(Vec<u64>, Vec<u64>, Vec<u64>), String> {
+    let n_output_samples = sample_indices.map_or(n_samples_full, <[usize]>::len);
+    if n_snps == 0 {
+        return Ok((
+            vec![0u64; n_output_samples],
+            vec![0u64; n_output_samples],
+            vec![0u64; n_output_samples],
+        ));
+    }
     let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
     let code4_lut = &packed_byte_lut().code4;
     let full_bytes = n_samples_full / 4;
     let rem = n_samples_full % 4;
-    let n_output_samples = sample_indices.map_or(n_samples_full, <[usize]>::len);
     let block_rows = 2048usize;
     let n_blocks = n_snps.div_ceil(block_rows);
 
     let run = || {
-        (0..n_blocks)
+        let actual_threads = rayon::current_num_threads().max(1);
+        let n_parts = n_blocks.min(actual_threads).max(1);
+        let part_rows = n_snps.div_ceil(n_parts);
+        let mut ranges = Vec::with_capacity(n_parts);
+        let mut row_start = 0usize;
+        while row_start < n_snps {
+            let row_end = (row_start + part_rows).min(n_snps);
+            ranges.push((row_start, row_end));
+            row_start = row_end;
+        }
+        ranges
             .into_par_iter()
-            .fold(
-                || {
-                    (
-                        vec![0u64; n_output_samples],
-                        vec![0u64; n_output_samples],
-                        vec![0u64; n_output_samples],
-                    )
-                },
-                |mut acc, block_idx| {
-                    let (ref mut miss_ct, ref mut nonmiss_ct, ref mut het_ct) = acc;
-                    let row_start = block_idx * block_rows;
-                    let row_end = std::cmp::min(n_snps, row_start + block_rows);
-                    for row_idx in row_start..row_end {
-                        let row =
-                            &packed_src[row_idx * bytes_per_snp..(row_idx + 1) * bytes_per_snp];
-                        if let Some(indices) = sample_indices {
-                            accumulate_individual_row_counts_selected(
-                                row, indices, miss_ct, nonmiss_ct, het_ct,
-                            );
-                        } else {
-                            accumulate_individual_row_counts(
-                                row, code4_lut, full_bytes, rem, miss_ct, nonmiss_ct, het_ct,
-                            );
-                        }
+            .map(|(row_start, row_end)| {
+                let mut miss_ct = vec![0u64; n_output_samples];
+                let mut nonmiss_ct = vec![0u64; n_output_samples];
+                let mut het_ct = vec![0u64; n_output_samples];
+                for row_idx in row_start..row_end {
+                    let row = &packed_src[row_idx * bytes_per_snp..(row_idx + 1) * bytes_per_snp];
+                    if let Some(indices) = sample_indices {
+                        accumulate_individual_row_counts_selected(
+                            row,
+                            indices,
+                            &mut miss_ct,
+                            &mut nonmiss_ct,
+                            &mut het_ct,
+                        );
+                    } else {
+                        accumulate_individual_row_counts(
+                            row,
+                            code4_lut,
+                            full_bytes,
+                            rem,
+                            &mut miss_ct,
+                            &mut nonmiss_ct,
+                            &mut het_ct,
+                        );
                     }
-                    acc
-                },
-            )
-            .reduce(
-                || {
-                    (
-                        vec![0u64; n_output_samples],
-                        vec![0u64; n_output_samples],
-                        vec![0u64; n_output_samples],
-                    )
-                },
-                |mut left, right| {
-                    let (ref mut miss_l, ref mut nonmiss_l, ref mut het_l) = left;
-                    let (miss_r, nonmiss_r, het_r) = right;
-                    for i in 0..n_output_samples {
-                        miss_l[i] += miss_r[i];
-                        nonmiss_l[i] += nonmiss_r[i];
-                        het_l[i] += het_r[i];
-                    }
-                    left
-                },
-            )
+                }
+                (miss_ct, nonmiss_ct, het_ct)
+            })
+            .reduce_with(|mut left, right| {
+                let (ref mut miss_l, ref mut nonmiss_l, ref mut het_l) = left;
+                let (miss_r, nonmiss_r, het_r) = right;
+                for i in 0..n_output_samples {
+                    miss_l[i] += miss_r[i];
+                    nonmiss_l[i] += nonmiss_r[i];
+                    het_l[i] += het_r[i];
+                }
+                left
+            })
+            .unwrap()
     };
 
     let (miss_ct, nonmiss_ct, het_ct) = if let Some(tp) = &pool {
@@ -331,6 +356,19 @@ fn compute_joint_stats_core(
     request: GstatsRequest,
     threads: usize,
 ) -> Result<GstatsCombinedOutput, String> {
+    let needs_ind = request.needs_individual();
+    let mut site_maf = request.site_maf.then(|| vec![0.0_f32; n_snps]);
+    let mut site_miss = request.site_miss.then(|| vec![0.0_f32; n_snps]);
+    let mut site_het = request.site_het.then(|| vec![0.0_f32; n_snps]);
+    if n_snps == 0 {
+        return Ok(GstatsCombinedOutput {
+            site_maf,
+            site_miss,
+            site_het,
+            individual_miss: request.individual_miss.then(|| vec![0.0_f32; n_samples]),
+            individual_het: request.individual_het.then(|| vec![0.0_f32; n_samples]),
+        });
+    }
     let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
     let code4_lut = &packed_byte_lut().code4;
     let full_bytes = n_samples / 4;
@@ -338,134 +376,122 @@ fn compute_joint_stats_core(
     let block_rows = 2048usize;
     let n_blocks = n_snps.div_ceil(block_rows);
 
-    let run = || {
-        (0..n_blocks)
-            .into_par_iter()
-            .map(|block_idx| {
-                let row_start = block_idx * block_rows;
-                let row_end = std::cmp::min(n_snps, row_start + block_rows);
-                let rows_in_block = row_end.saturating_sub(row_start);
-                let mut site_maf = request.site_maf.then(|| vec![0.0_f32; rows_in_block]);
-                let mut site_miss = request.site_miss.then(|| vec![0.0_f32; rows_in_block]);
-                let mut site_het = request.site_het.then(|| vec![0.0_f32; rows_in_block]);
-                let mut miss_ct = request.needs_individual().then(|| vec![0u64; n_samples]);
-                let mut nonmiss_ct = request.needs_individual().then(|| vec![0u64; n_samples]);
-                let mut het_ct = request.needs_individual().then(|| vec![0u64; n_samples]);
+    let mut run = || -> Option<(Vec<u64>, Vec<u64>, Vec<u64>)> {
+        let chunk_rows = if needs_ind {
+            let actual_threads = rayon::current_num_threads().max(1);
+            let n_parts = n_blocks.min(actual_threads).max(1);
+            n_snps.div_ceil(n_parts)
+        } else {
+            block_rows
+        };
+        let mut maf_iter = site_maf.as_deref_mut().map(|v| v.chunks_mut(chunk_rows));
+        let mut miss_iter = site_miss.as_deref_mut().map(|v| v.chunks_mut(chunk_rows));
+        let mut het_iter = site_het.as_deref_mut().map(|v| v.chunks_mut(chunk_rows));
+        let mut part_slices = Vec::with_capacity(n_snps.div_ceil(chunk_rows));
+        let mut row_start = 0usize;
+        while row_start < n_snps {
+            let row_end = (row_start + chunk_rows).min(n_snps);
+            part_slices.push((
+                row_start,
+                row_end,
+                maf_iter.as_mut().and_then(Iterator::next),
+                miss_iter.as_mut().and_then(Iterator::next),
+                het_iter.as_mut().and_then(Iterator::next),
+            ));
+            row_start = row_end;
+        }
 
-                for (local_row, row_idx) in (row_start..row_end).enumerate() {
-                    let row = &packed_src[row_idx * bytes_per_snp..(row_idx + 1) * bytes_per_snp];
-                    let (missing, het_count, hom_alt) =
-                        count_packed_row_counts_simd(row, n_samples);
-                    if request.needs_site() {
+        if needs_ind {
+            part_slices
+                .into_par_iter()
+                .map(
+                    |(row_start, row_end, mut maf_dst, mut miss_dst, mut het_dst)| {
+                        let mut miss_ct = vec![0u64; n_samples];
+                        let mut nonmiss_ct = vec![0u64; n_samples];
+                        let mut het_ct = vec![0u64; n_samples];
+                        for (local_row, row_idx) in (row_start..row_end).enumerate() {
+                            let row =
+                                &packed_src[row_idx * bytes_per_snp..(row_idx + 1) * bytes_per_snp];
+                            if request.needs_site() {
+                                let (missing, het_count, hom_alt) =
+                                    count_packed_row_counts_simd(row, n_samples);
+                                let (maf_v, miss_v, het_v) =
+                                    packed_site_rates(n_samples, missing, het_count, hom_alt);
+                                if let Some(dst) = maf_dst.as_deref_mut() {
+                                    dst[local_row] = maf_v;
+                                }
+                                if let Some(dst) = miss_dst.as_deref_mut() {
+                                    dst[local_row] = miss_v;
+                                }
+                                if let Some(dst) = het_dst.as_deref_mut() {
+                                    dst[local_row] = het_v;
+                                }
+                            }
+                            accumulate_individual_row_counts(
+                                row,
+                                code4_lut,
+                                full_bytes,
+                                rem,
+                                &mut miss_ct,
+                                &mut nonmiss_ct,
+                                &mut het_ct,
+                            );
+                        }
+                        (miss_ct, nonmiss_ct, het_ct)
+                    },
+                )
+                .reduce_with(|mut left, right| {
+                    for i in 0..n_samples {
+                        left.0[i] += right.0[i];
+                        left.1[i] += right.1[i];
+                        left.2[i] += right.2[i];
+                    }
+                    left
+                })
+        } else {
+            part_slices.into_par_iter().for_each(
+                |(row_start, row_end, mut maf_dst, mut miss_dst, mut het_dst)| {
+                    if !request.needs_site() {
+                        return;
+                    }
+                    for (local_row, row_idx) in (row_start..row_end).enumerate() {
+                        let row =
+                            &packed_src[row_idx * bytes_per_snp..(row_idx + 1) * bytes_per_snp];
+                        let (missing, het_count, hom_alt) =
+                            count_packed_row_counts_simd(row, n_samples);
                         let (maf_v, miss_v, het_v) =
                             packed_site_rates(n_samples, missing, het_count, hom_alt);
-                        if let Some(dst) = site_maf.as_mut() {
+                        if let Some(dst) = maf_dst.as_deref_mut() {
                             dst[local_row] = maf_v;
                         }
-                        if let Some(dst) = site_miss.as_mut() {
+                        if let Some(dst) = miss_dst.as_deref_mut() {
                             dst[local_row] = miss_v;
                         }
-                        if let Some(dst) = site_het.as_mut() {
+                        if let Some(dst) = het_dst.as_deref_mut() {
                             dst[local_row] = het_v;
                         }
                     }
-                    if let (Some(miss_dst), Some(nonmiss_dst), Some(het_dst)) =
-                        (miss_ct.as_mut(), nonmiss_ct.as_mut(), het_ct.as_mut())
-                    {
-                        accumulate_individual_row_counts(
-                            row,
-                            code4_lut,
-                            full_bytes,
-                            rem,
-                            miss_dst,
-                            nonmiss_dst,
-                            het_dst,
-                        );
-                    }
-                }
-
-                GstatsBlockResult {
-                    site_maf,
-                    site_miss,
-                    site_het,
-                    miss_ct,
-                    nonmiss_ct,
-                    het_ct,
-                }
-            })
-            .collect::<Vec<GstatsBlockResult>>()
+                },
+            );
+            None
+        }
     };
 
-    let block_results = if let Some(tp) = &pool {
-        tp.install(run)
+    let ind_totals = if let Some(tp) = &pool {
+        tp.install(&mut run)
     } else {
         run()
     };
 
-    let mut site_maf = request.site_maf.then(|| vec![0.0_f32; n_snps]);
-    let mut site_miss = request.site_miss.then(|| vec![0.0_f32; n_snps]);
-    let mut site_het = request.site_het.then(|| vec![0.0_f32; n_snps]);
-    let mut total_miss_ct = request.needs_individual().then(|| vec![0u64; n_samples]);
-    let mut total_nonmiss_ct = request.needs_individual().then(|| vec![0u64; n_samples]);
-    let mut total_het_ct = request.needs_individual().then(|| vec![0u64; n_samples]);
-
-    let mut row_start = 0usize;
-    for block in block_results.into_iter() {
-        if let Some(local) = block.site_maf {
-            let row_end = row_start + local.len();
-            if let Some(dst) = site_maf.as_mut() {
-                dst[row_start..row_end].copy_from_slice(local.as_slice());
-            }
-        }
-        if let Some(local) = block.site_miss {
-            let row_end = row_start + local.len();
-            if let Some(dst) = site_miss.as_mut() {
-                dst[row_start..row_end].copy_from_slice(local.as_slice());
-            }
-        }
-        if let Some(local) = block.site_het {
-            let row_end = row_start + local.len();
-            if let Some(dst) = site_het.as_mut() {
-                dst[row_start..row_end].copy_from_slice(local.as_slice());
-                row_start = row_end;
-            }
-        } else if let Some(dst) = site_maf.as_ref() {
-            row_start += std::cmp::min(block_rows, dst.len().saturating_sub(row_start));
-        } else if let Some(dst) = site_miss.as_ref() {
-            row_start += std::cmp::min(block_rows, dst.len().saturating_sub(row_start));
-        } else {
-            row_start += std::cmp::min(block_rows, n_snps.saturating_sub(row_start));
-        }
-
-        if let Some(local) = block.miss_ct {
-            if let Some(dst) = total_miss_ct.as_mut() {
-                for (x, y) in dst.iter_mut().zip(local.into_iter()) {
-                    *x += y;
-                }
-            }
-        }
-        if let Some(local) = block.nonmiss_ct {
-            if let Some(dst) = total_nonmiss_ct.as_mut() {
-                for (x, y) in dst.iter_mut().zip(local.into_iter()) {
-                    *x += y;
-                }
-            }
-        }
-        if let Some(local) = block.het_ct {
-            if let Some(dst) = total_het_ct.as_mut() {
-                for (x, y) in dst.iter_mut().zip(local.into_iter()) {
-                    *x += y;
-                }
-            }
-        }
-    }
-
-    let (individual_miss, individual_het) = if let (Some(miss_ct), Some(nonmiss_ct), Some(het_ct)) =
-        (total_miss_ct, total_nonmiss_ct, total_het_ct)
-    {
-        finalize_individual_rates(miss_ct, nonmiss_ct, het_ct, n_snps, request)
-    } else {
-        (None, None)
+    let (individual_miss, individual_het) = match ind_totals {
+        Some((total_miss_ct, total_nonmiss_ct, total_het_ct)) => finalize_individual_rates(
+            total_miss_ct,
+            total_nonmiss_ct,
+            total_het_ct,
+            n_snps,
+            request,
+        ),
+        None => (None, None),
     };
 
     Ok(GstatsCombinedOutput {
@@ -477,11 +503,11 @@ fn compute_joint_stats_core(
     })
 }
 
-fn validate_selection_indices(
-    indices: Option<&[usize]>,
+fn validate_selection_indices<'a>(
+    indices: Option<&'a [usize]>,
     upper_bound: usize,
     label: &str,
-) -> Result<Option<Vec<usize>>, String> {
+) -> Result<Option<&'a [usize]>, String> {
     let Some(indices) = indices else {
         return Ok(None);
     };
@@ -502,7 +528,7 @@ fn validate_selection_indices(
         }
         previous = Some(index);
     }
-    Ok(Some(indices.to_vec()))
+    Ok(Some(indices))
 }
 
 #[inline]
@@ -527,7 +553,7 @@ fn accumulate_individual_row_counts_selected(
     }
 }
 
-fn compute_joint_stats_selected_core(
+fn compute_joint_stats_selected_validated(
     packed_src: &[u8],
     n_samples_full: usize,
     n_snps_full: usize,
@@ -537,8 +563,6 @@ fn compute_joint_stats_selected_core(
     site_indices: Option<&[usize]>,
     threads: usize,
 ) -> Result<GstatsCombinedOutput, String> {
-    let sample_indices = validate_selection_indices(sample_indices, n_samples_full, "sample")?;
-    let site_indices = validate_selection_indices(site_indices, n_snps_full, "site")?;
     if sample_indices.is_none() && site_indices.is_none() {
         return compute_joint_stats_core(
             packed_src,
@@ -550,16 +574,22 @@ fn compute_joint_stats_selected_core(
         );
     }
 
-    let n_samples = sample_indices
-        .as_ref()
-        .map_or(n_samples_full, |indices| indices.len());
-    let n_snps = site_indices
-        .as_ref()
-        .map_or(n_snps_full, |indices| indices.len());
-    let subset_plan = SampleSubsetPlan::from_optional_indices(
-        n_samples_full,
-        sample_indices.as_ref().map(Vec::as_slice),
-    );
+    let n_samples = sample_indices.map_or(n_samples_full, <[usize]>::len);
+    let n_snps = site_indices.map_or(n_snps_full, <[usize]>::len);
+    let needs_ind = request.needs_individual();
+    let mut site_maf = request.site_maf.then(|| vec![0.0_f32; n_snps]);
+    let mut site_miss = request.site_miss.then(|| vec![0.0_f32; n_snps]);
+    let mut site_het = request.site_het.then(|| vec![0.0_f32; n_snps]);
+    if n_snps == 0 {
+        return Ok(GstatsCombinedOutput {
+            site_maf,
+            site_miss,
+            site_het,
+            individual_miss: request.individual_miss.then(|| vec![0.0_f32; n_samples]),
+            individual_het: request.individual_het.then(|| vec![0.0_f32; n_samples]),
+        });
+    }
+    let subset_plan = SampleSubsetPlan::from_optional_indices(n_samples_full, sample_indices);
     let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
     let code4_lut = &packed_byte_lut().code4;
     let full_bytes = n_samples_full / 4;
@@ -567,27 +597,110 @@ fn compute_joint_stats_selected_core(
     let block_rows = 2048usize;
     let n_blocks = n_snps.div_ceil(block_rows);
 
-    let run = || {
-        (0..n_blocks)
-            .into_par_iter()
-            .map(|block_idx| {
-                let output_start = block_idx * block_rows;
-                let output_end = std::cmp::min(n_snps, output_start + block_rows);
-                let rows_in_block = output_end - output_start;
-                let mut site_maf = request.site_maf.then(|| vec![0.0_f32; rows_in_block]);
-                let mut site_miss = request.site_miss.then(|| vec![0.0_f32; rows_in_block]);
-                let mut site_het = request.site_het.then(|| vec![0.0_f32; rows_in_block]);
-                let mut miss_ct = request.needs_individual().then(|| vec![0u64; n_samples]);
-                let mut nonmiss_ct = request.needs_individual().then(|| vec![0u64; n_samples]);
-                let mut het_ct = request.needs_individual().then(|| vec![0u64; n_samples]);
+    let mut run = || -> Option<(Vec<u64>, Vec<u64>, Vec<u64>)> {
+        let chunk_rows = if needs_ind {
+            let actual_threads = rayon::current_num_threads().max(1);
+            let n_parts = n_blocks.min(actual_threads).max(1);
+            n_snps.div_ceil(n_parts)
+        } else {
+            block_rows
+        };
+        let mut maf_iter = site_maf.as_deref_mut().map(|v| v.chunks_mut(chunk_rows));
+        let mut miss_iter = site_miss.as_deref_mut().map(|v| v.chunks_mut(chunk_rows));
+        let mut het_iter = site_het.as_deref_mut().map(|v| v.chunks_mut(chunk_rows));
+        let mut part_slices = Vec::with_capacity(n_snps.div_ceil(chunk_rows));
+        let mut output_start = 0usize;
+        while output_start < n_snps {
+            let output_end = (output_start + chunk_rows).min(n_snps);
+            part_slices.push((
+                output_start,
+                output_end,
+                maf_iter.as_mut().and_then(Iterator::next),
+                miss_iter.as_mut().and_then(Iterator::next),
+                het_iter.as_mut().and_then(Iterator::next),
+            ));
+            output_start = output_end;
+        }
 
-                for output_idx in output_start..output_end {
-                    let source_idx = site_indices
-                        .as_ref()
-                        .map_or(output_idx, |indices| indices[output_idx]);
-                    let row =
-                        &packed_src[source_idx * bytes_per_snp..(source_idx + 1) * bytes_per_snp];
-                    if request.needs_site() {
+        if needs_ind {
+            part_slices
+                .into_par_iter()
+                .map(
+                    |(output_start, output_end, mut maf_dst, mut miss_dst, mut het_dst)| {
+                        let mut miss_ct = vec![0u64; n_samples];
+                        let mut nonmiss_ct = vec![0u64; n_samples];
+                        let mut het_ct = vec![0u64; n_samples];
+                        for output_idx in output_start..output_end {
+                            let source_idx =
+                                site_indices.map_or(output_idx, |indices| indices[output_idx]);
+                            let row = &packed_src
+                                [source_idx * bytes_per_snp..(source_idx + 1) * bytes_per_snp];
+                            if request.needs_site() {
+                                let (missing, het_count, hom_alt) = if subset_plan.is_identity() {
+                                    count_packed_row_counts_simd(row, n_samples_full)
+                                } else {
+                                    count_packed_row_counts_selected_with_excluded(
+                                        row,
+                                        n_samples_full,
+                                        subset_plan.selected().unwrap(),
+                                        subset_plan.excluded(),
+                                    )
+                                };
+                                let (maf_value, miss_value, het_value) =
+                                    packed_site_rates(n_samples, missing, het_count, hom_alt);
+                                let local_idx = output_idx - output_start;
+                                if let Some(values) = maf_dst.as_deref_mut() {
+                                    values[local_idx] = maf_value;
+                                }
+                                if let Some(values) = miss_dst.as_deref_mut() {
+                                    values[local_idx] = miss_value;
+                                }
+                                if let Some(values) = het_dst.as_deref_mut() {
+                                    values[local_idx] = het_value;
+                                }
+                            }
+                            if let Some(indices) = sample_indices {
+                                accumulate_individual_row_counts_selected(
+                                    row,
+                                    indices,
+                                    &mut miss_ct,
+                                    &mut nonmiss_ct,
+                                    &mut het_ct,
+                                );
+                            } else {
+                                accumulate_individual_row_counts(
+                                    row,
+                                    code4_lut,
+                                    full_bytes,
+                                    rem,
+                                    &mut miss_ct,
+                                    &mut nonmiss_ct,
+                                    &mut het_ct,
+                                );
+                            }
+                        }
+                        (miss_ct, nonmiss_ct, het_ct)
+                    },
+                )
+                .reduce_with(|mut left, right| {
+                    for i in 0..n_samples {
+                        left.0[i] += right.0[i];
+                        left.1[i] += right.1[i];
+                        left.2[i] += right.2[i];
+                    }
+                    left
+                })
+        } else {
+            part_slices.into_par_iter().for_each(
+                |(output_start, output_end, mut maf_dst, mut miss_dst, mut het_dst)| {
+                    if !request.needs_site() {
+                        return;
+                    }
+                    for output_idx in output_start..output_end {
+                        let source_idx =
+                            site_indices.map_or(output_idx, |indices| indices[output_idx]);
+                        let row = &packed_src
+                            [source_idx * bytes_per_snp..(source_idx + 1) * bytes_per_snp];
                         let (missing, het_count, hom_alt) = if subset_plan.is_identity() {
                             count_packed_row_counts_simd(row, n_samples_full)
                         } else {
@@ -601,87 +714,33 @@ fn compute_joint_stats_selected_core(
                         let (maf_value, miss_value, het_value) =
                             packed_site_rates(n_samples, missing, het_count, hom_alt);
                         let local_idx = output_idx - output_start;
-                        if let Some(values) = site_maf.as_mut() {
+                        if let Some(values) = maf_dst.as_deref_mut() {
                             values[local_idx] = maf_value;
                         }
-                        if let Some(values) = site_miss.as_mut() {
+                        if let Some(values) = miss_dst.as_deref_mut() {
                             values[local_idx] = miss_value;
                         }
-                        if let Some(values) = site_het.as_mut() {
+                        if let Some(values) = het_dst.as_deref_mut() {
                             values[local_idx] = het_value;
                         }
                     }
-                    if let (Some(miss), Some(nonmiss), Some(het)) =
-                        (miss_ct.as_mut(), nonmiss_ct.as_mut(), het_ct.as_mut())
-                    {
-                        if let Some(indices) = sample_indices.as_ref() {
-                            accumulate_individual_row_counts_selected(
-                                row, indices, miss, nonmiss, het,
-                            );
-                        } else {
-                            accumulate_individual_row_counts(
-                                row, code4_lut, full_bytes, rem, miss, nonmiss, het,
-                            );
-                        }
-                    }
-                }
-                (
-                    output_start,
-                    GstatsBlockResult {
-                        site_maf,
-                        site_miss,
-                        site_het,
-                        miss_ct,
-                        nonmiss_ct,
-                        het_ct,
-                    },
-                )
-            })
-            .collect::<Vec<_>>()
+                },
+            );
+            None
+        }
     };
-    let blocks = if let Some(pool) = &pool {
-        pool.install(run)
+
+    let ind_totals = if let Some(pool) = &pool {
+        pool.install(&mut run)
     } else {
         run()
     };
 
-    let mut site_maf = request.site_maf.then(|| vec![0.0_f32; n_snps]);
-    let mut site_miss = request.site_miss.then(|| vec![0.0_f32; n_snps]);
-    let mut site_het = request.site_het.then(|| vec![0.0_f32; n_snps]);
-    let mut total_miss = request.needs_individual().then(|| vec![0u64; n_samples]);
-    let mut total_nonmiss = request.needs_individual().then(|| vec![0u64; n_samples]);
-    let mut total_het = request.needs_individual().then(|| vec![0u64; n_samples]);
-    for (output_start, block) in blocks {
-        if let (Some(dst), Some(src)) = (site_maf.as_mut(), block.site_maf) {
-            dst[output_start..output_start + src.len()].copy_from_slice(&src);
+    let (individual_miss, individual_het) = match ind_totals {
+        Some((total_miss, total_nonmiss, total_het)) => {
+            finalize_individual_rates(total_miss, total_nonmiss, total_het, n_snps, request)
         }
-        if let (Some(dst), Some(src)) = (site_miss.as_mut(), block.site_miss) {
-            dst[output_start..output_start + src.len()].copy_from_slice(&src);
-        }
-        if let (Some(dst), Some(src)) = (site_het.as_mut(), block.site_het) {
-            dst[output_start..output_start + src.len()].copy_from_slice(&src);
-        }
-        if let (Some(dst), Some(src)) = (total_miss.as_mut(), block.miss_ct) {
-            for (left, right) in dst.iter_mut().zip(src) {
-                *left += right;
-            }
-        }
-        if let (Some(dst), Some(src)) = (total_nonmiss.as_mut(), block.nonmiss_ct) {
-            for (left, right) in dst.iter_mut().zip(src) {
-                *left += right;
-            }
-        }
-        if let (Some(dst), Some(src)) = (total_het.as_mut(), block.het_ct) {
-            for (left, right) in dst.iter_mut().zip(src) {
-                *left += right;
-            }
-        }
-    }
-    let (individual_miss, individual_het) = match (total_miss, total_nonmiss, total_het) {
-        (Some(miss), Some(nonmiss), Some(het)) => {
-            finalize_individual_rates(miss, nonmiss, het, n_snps, request)
-        }
-        _ => (None, None),
+        None => (None, None),
     };
     Ok(GstatsCombinedOutput {
         site_maf,
@@ -690,6 +749,61 @@ fn compute_joint_stats_selected_core(
         individual_miss,
         individual_het,
     })
+}
+
+#[cfg(test)]
+fn compute_joint_stats_selected_core(
+    packed_src: &[u8],
+    n_samples_full: usize,
+    n_snps_full: usize,
+    bytes_per_snp: usize,
+    request: GstatsRequest,
+    sample_indices: Option<&[usize]>,
+    site_indices: Option<&[usize]>,
+    threads: usize,
+) -> Result<GstatsCombinedOutput, String> {
+    let sample_indices = validate_selection_indices(sample_indices, n_samples_full, "sample")?;
+    let site_indices = validate_selection_indices(site_indices, n_snps_full, "site")?;
+    compute_joint_stats_selected_validated(
+        packed_src,
+        n_samples_full,
+        n_snps_full,
+        bytes_per_snp,
+        request,
+        sample_indices,
+        site_indices,
+        threads,
+    )
+}
+
+fn read_contiguous_runs_into(
+    reader: &mut PackedBedSourceReader,
+    indices: &[usize],
+    bytes_per_snp: usize,
+    out: &mut [u8],
+) -> Result<(), String> {
+    let mut i = 0usize;
+    while i < indices.len() {
+        let run_start = indices[i];
+        let mut run_len = 1usize;
+        while i + run_len < indices.len() && indices[i + run_len] == run_start + run_len {
+            run_len += 1;
+        }
+        let dst_start = i.saturating_mul(bytes_per_snp);
+        let run_bytes = run_len.saturating_mul(bytes_per_snp);
+        let got = reader.read_source_block(
+            run_start,
+            run_len,
+            &mut out[dst_start..dst_start + run_bytes],
+        )?;
+        if got != run_len {
+            return Err(format!(
+                "Genotype source block length mismatch at row {run_start}: got {got}, expected {run_len}"
+            ));
+        }
+        i += run_len;
+    }
+    Ok(())
 }
 
 fn compute_packed_stats_core(
@@ -708,9 +822,24 @@ fn compute_packed_stats_core(
     let n_snps_full = reader.n_snps();
     let sample_indices = validate_selection_indices(sample_indices, sample_count, "sample")?;
     let site_indices = validate_selection_indices(site_indices, n_snps_full, "site")?;
-    let n_samples = sample_indices.as_ref().map_or(sample_count, Vec::len);
-    let n_snps = site_indices.as_ref().map_or(n_snps_full, Vec::len);
+    let n_samples = sample_indices.map_or(sample_count, <[usize]>::len);
+    let n_snps = site_indices.map_or(n_snps_full, <[usize]>::len);
     let bytes_per_snp = reader.bytes_per_snp();
+    if let Some(res) = reader.resident_packed_bed() {
+        if let Some(packed_src) = res.packed_bed_bytes() {
+            let out = compute_joint_stats_selected_validated(
+                packed_src,
+                sample_count,
+                n_snps_full,
+                bytes_per_snp,
+                request,
+                sample_indices,
+                site_indices,
+                threads,
+            )?;
+            return Ok((out, n_samples, n_snps));
+        }
+    }
     let block_rows = ((16usize * 1024 * 1024) / bytes_per_snp.max(1))
         .clamp(1, 65_536)
         .min(n_snps_full.max(1));
@@ -721,49 +850,22 @@ fn compute_packed_stats_core(
     let mut total_miss = request.needs_individual().then(|| vec![0u64; n_samples]);
     let mut total_nonmiss = request.needs_individual().then(|| vec![0u64; n_samples]);
     let mut total_het = request.needs_individual().then(|| vec![0u64; n_samples]);
-    let mut site_cursor = 0usize;
 
-    for source_start in (0..n_snps_full).step_by(block_rows) {
-        let rows_here = block_rows.min(n_snps_full - source_start);
-        let byte_len = rows_here.saturating_mul(bytes_per_snp);
-        let got =
-            reader.read_source_block(source_start, rows_here, &mut packed_block[..byte_len])?;
-        if got != rows_here {
-            return Err(format!(
-                "PGEN source block length mismatch at row {source_start}: got {got}, expected {rows_here}"
-            ));
-        }
-        let source_end = source_start + rows_here;
-        let selected_begin = site_cursor;
-        if let Some(indices) = site_indices.as_ref() {
-            while site_cursor < indices.len() && indices[site_cursor] < source_end {
-                site_cursor += 1;
-            }
-        } else {
-            site_cursor = source_end;
-        }
-        let selected_here = site_cursor - selected_begin;
-        let local_site_indices = site_indices.as_ref().map(|indices| {
-            indices[selected_begin..site_cursor]
-                .iter()
-                .map(|&index| index - source_start)
-                .collect::<Vec<_>>()
-        });
-
-        if request.needs_site() && (site_indices.is_none() || selected_here > 0) {
+    let mut process_block = |block_bytes: &[u8], rows_here: usize| -> Result<(), String> {
+        if request.needs_site() {
             let local_request = GstatsRequest {
                 individual_miss: false,
                 individual_het: false,
                 ..request
             };
-            let out = compute_joint_stats_selected_core(
-                &packed_block[..byte_len],
+            let out = compute_joint_stats_selected_validated(
+                block_bytes,
                 sample_count,
                 rows_here,
                 bytes_per_snp,
                 local_request,
-                sample_indices.as_deref(),
-                local_site_indices.as_deref(),
+                sample_indices,
+                None,
                 threads,
             )?;
             if let (Some(dst), Some(src)) = (site_maf.as_mut(), out.site_maf) {
@@ -777,28 +879,13 @@ fn compute_packed_stats_core(
             }
         }
 
-        if request.needs_individual() && (site_indices.is_none() || selected_here > 0) {
-            let individual_rows = if let Some(local_indices) = local_site_indices.as_deref() {
-                let mut selected_packed = Vec::with_capacity(selected_here * bytes_per_snp);
-                for &local_idx in local_indices {
-                    let start = local_idx * bytes_per_snp;
-                    selected_packed.extend_from_slice(&packed_block[start..start + bytes_per_snp]);
-                }
-                selected_packed
-            } else {
-                packed_block[..byte_len].to_vec()
-            };
-            let selected_rows = if site_indices.is_some() {
-                selected_here
-            } else {
-                rows_here
-            };
+        if request.needs_individual() {
             let (miss, nonmiss, het) = compute_individual_counts_core(
-                &individual_rows,
+                block_bytes,
                 sample_count,
-                selected_rows,
+                rows_here,
                 bytes_per_snp,
-                sample_indices.as_deref(),
+                sample_indices,
                 threads,
             )?;
             for (dst, src) in total_miss.as_mut().unwrap().iter_mut().zip(miss) {
@@ -811,12 +898,79 @@ fn compute_packed_stats_core(
                 *dst += src;
             }
         }
-    }
+        Ok(())
+    };
 
-    if site_cursor != n_snps {
-        return Err(format!(
-            "PGEN selected site count mismatch: processed {site_cursor}, expected {n_snps}"
-        ));
+    if let Some(indices) = site_indices {
+        let mut sel_pos = 0usize;
+        while sel_pos < n_snps {
+            let max_end = (sel_pos + block_rows).min(n_snps);
+            let candidate = &indices[sel_pos..max_end];
+            let runs = 1usize + candidate.windows(2).filter(|w| w[1] != w[0] + 1).count();
+            let span = candidate[candidate.len() - 1] - candidate[0] + 1;
+            if runs == 1 || runs <= 16 || candidate.len() / runs >= 64 {
+                let rows_here = candidate.len();
+                let byte_len = rows_here.saturating_mul(bytes_per_snp);
+                read_contiguous_runs_into(
+                    &mut reader,
+                    candidate,
+                    bytes_per_snp,
+                    &mut packed_block[..byte_len],
+                )?;
+                process_block(&packed_block[..byte_len], rows_here)?;
+                sel_pos = max_end;
+            } else if span <= candidate.len().saturating_mul(4) {
+                let win_start = candidate[0];
+                let mut win_len = 1usize;
+                while win_len < candidate.len() && candidate[win_len] - win_start + 1 <= block_rows
+                {
+                    win_len += 1;
+                }
+                let win = &candidate[..win_len];
+                let win_span = win[win_len - 1] - win_start + 1;
+                let span_bytes = win_span.saturating_mul(bytes_per_snp);
+                let got = reader.read_source_block(
+                    win_start,
+                    win_span,
+                    &mut packed_block[..span_bytes],
+                )?;
+                if got != win_span {
+                    return Err(format!(
+                        "Genotype source block length mismatch at row {win_start}: got {got}, expected {win_span}"
+                    ));
+                }
+                for (dst_row, &src_row) in win.iter().enumerate() {
+                    let rel = src_row - win_start;
+                    if dst_row != rel {
+                        let src_off = rel.saturating_mul(bytes_per_snp);
+                        let dst_off = dst_row.saturating_mul(bytes_per_snp);
+                        packed_block.copy_within(src_off..src_off + bytes_per_snp, dst_off);
+                    }
+                }
+                let byte_len = win_len.saturating_mul(bytes_per_snp);
+                process_block(&packed_block[..byte_len], win_len)?;
+                sel_pos += win_len;
+            } else {
+                let rows_here = candidate.len();
+                let byte_len = rows_here.saturating_mul(bytes_per_snp);
+                reader.read_source_rows_sparse(candidate, &mut packed_block[..byte_len])?;
+                process_block(&packed_block[..byte_len], rows_here)?;
+                sel_pos = max_end;
+            }
+        }
+    } else {
+        for source_start in (0..n_snps_full).step_by(block_rows) {
+            let rows_here = block_rows.min(n_snps_full - source_start);
+            let byte_len = rows_here.saturating_mul(bytes_per_snp);
+            let got =
+                reader.read_source_block(source_start, rows_here, &mut packed_block[..byte_len])?;
+            if got != rows_here {
+                return Err(format!(
+                    "Genotype source block length mismatch at row {source_start}: got {got}, expected {rows_here}"
+                ));
+            }
+            process_block(&packed_block[..byte_len], rows_here)?;
+        }
     }
     let (individual_miss, individual_het) = match (total_miss, total_nonmiss, total_het) {
         (Some(miss), Some(nonmiss), Some(het)) => {
@@ -1079,19 +1233,18 @@ fn compute_packed_ldscore(
         ));
     }
 
-    let n_samples = sample_indices.as_ref().map_or(n_samples_full, Vec::len);
-    let n_snps = site_indices.as_ref().map_or(n_snps_full, Vec::len);
+    let n_samples = sample_indices.map_or(n_samples_full, <[usize]>::len);
+    let n_snps = site_indices.map_or(n_snps_full, <[usize]>::len);
     let mut by_chr = HashMap::<i32, Vec<usize>>::new();
     for sel_i in 0..n_snps {
-        let src_i = site_indices
-            .as_ref()
-            .map_or(sel_i, |indices| indices[sel_i]);
+        let src_i = site_indices.map_or(sel_i, |indices| indices[sel_i]);
         by_chr
             .entry(chrom_codes_full[src_i])
             .or_default()
             .push(sel_i);
     }
 
+    let resident_packed = source.resident_packed_bed();
     let mut m_counts = vec![0_i64; n_snps];
     let mut ld_scores = vec![0.0_f64; n_snps];
     for selected_idx_list in by_chr.into_values() {
@@ -1101,33 +1254,39 @@ fn compute_packed_ldscore(
         let mut chr_positions = Vec::with_capacity(group_len);
         let mut chr_cm = Vec::with_capacity(group_len);
         for &sel_i in &selected_idx_list {
-            let src_i = site_indices
-                .as_ref()
-                .map_or(sel_i, |indices| indices[sel_i]);
+            let src_i = site_indices.map_or(sel_i, |indices| indices[sel_i]);
             group_source_rows.push(src_i);
             chr_chroms.push(chrom_codes_full[src_i]);
             chr_positions.push(positions_full[src_i]);
             chr_cm.push(cm_positions_full[src_i]);
         }
-        let mut raw_chr = vec![0u8; group_len.saturating_mul(bytes_per_snp_full)];
-        if let Some((start, end)) = contiguous_site_range(&group_source_rows) {
-            let got = source.read_source_block(start, end - start, &mut raw_chr)?;
-            if got != group_len {
-                return Err(format!(
-                    "Genotype source block length mismatch at row {start}: got {got}, expected {group_len}"
-                ));
+        let owned_chr: Vec<u8>;
+        let raw_chr: &[u8] = if let Some((start, end)) = contiguous_site_range(&group_source_rows) {
+            if let Some(bytes) = resident_packed
+                .as_ref()
+                .and_then(|res| res.packed_bed_bytes())
+            {
+                &bytes[start * bytes_per_snp_full..end * bytes_per_snp_full]
+            } else {
+                let mut buf = vec![0u8; group_len.saturating_mul(bytes_per_snp_full)];
+                let got = source.read_source_block(start, end - start, &mut buf)?;
+                if got != group_len {
+                    return Err(format!(
+                        "Genotype source block length mismatch at row {start}: got {got}, expected {group_len}"
+                    ));
+                }
+                owned_chr = buf;
+                &owned_chr
             }
         } else {
-            source.read_source_rows_sparse(&group_source_rows, &mut raw_chr)?;
-        }
+            let mut buf = vec![0u8; group_len.saturating_mul(bytes_per_snp_full)];
+            source.read_source_rows_sparse(&group_source_rows, &mut buf)?;
+            owned_chr = buf;
+            &owned_chr
+        };
         let (chr_m, chr_ld) = if sample_indices.is_some() {
-            let compact = compact_bed_selection(
-                &raw_chr,
-                bytes_per_snp_full,
-                group_len,
-                None,
-                sample_indices.as_deref(),
-            );
+            let compact =
+                compact_bed_selection(raw_chr, bytes_per_snp_full, group_len, None, sample_indices);
             compute_ldscore_core(
                 &compact,
                 n_samples,
@@ -1141,7 +1300,7 @@ fn compute_packed_ldscore(
             )?
         } else {
             compute_ldscore_core(
-                &raw_chr,
+                raw_chr,
                 n_samples,
                 group_len,
                 bytes_per_snp_full,
@@ -1858,7 +2017,7 @@ mod selection_tests {
         assert!(validate_selection_indices(Some(&[]), 4, "sample").is_err());
         assert_eq!(
             validate_selection_indices(Some(&[0, 2]), 4, "sample").unwrap(),
-            Some(vec![0, 2])
+            Some(&[0, 2][..])
         );
     }
 
@@ -1975,5 +2134,295 @@ mod selection_tests {
         for (lhs, rhs) in pgen_ld.iter().zip(expected_ld.iter()) {
             assert!((lhs - rhs).abs() <= 1e-10, "PGEN={lhs}, BED={rhs}");
         }
+    }
+
+    #[test]
+    fn resident_packed_and_sparse_bed_match_disk_full_scan() {
+        let mut resident_guard = crate::gload::lock_resident_test();
+        let bed_rows = vec![
+            0x78, 0x02, // site 0, chr 1
+            0xe4, 0x01, // site 1, chr 1
+            0x1b, 0x02, // site 2, chr 1
+            0x2c, 0x00, // site 3, chr 1
+            0x93, 0x03, // site 4, chr 2
+            0x6c, 0x01, // site 5, chr 2
+        ];
+        let n_samples = 5usize;
+        let n_variants = 6usize;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "janusx_gstats_resident_bed_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("toy");
+        let mut bed_file = vec![0x6c, 0x1b, 0x01];
+        bed_file.extend_from_slice(&bed_rows);
+        std::fs::write(prefix.with_extension("bed"), bed_file).unwrap();
+        std::fs::write(
+            prefix.with_extension("fam"),
+            (0..n_samples)
+                .map(|i| format!("F{i} I{i} 0 0 1 -9\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        std::fs::write(
+            prefix.with_extension("bim"),
+            (0..n_variants)
+                .map(|i| {
+                    let chr = if i < 4 { 1 } else { 2 };
+                    format!(
+                        "{chr}\tv{i}\t{:.1}\t{}\tA\tC\n",
+                        (i + 1) as f64 / 10.0,
+                        (i + 1) * 100
+                    )
+                })
+                .collect::<String>(),
+        )
+        .unwrap();
+        let prefix_str = prefix.to_string_lossy().to_string();
+        let request = GstatsRequest {
+            site_maf: true,
+            site_miss: true,
+            site_het: true,
+            individual_miss: true,
+            individual_het: true,
+        };
+        let sample_indices = [0usize, 2, 4];
+        let sparse_sites = [0usize, 2, 4, 5];
+        let contig_sites = [1usize, 2, 3];
+
+        // Disk baselines (non-resident)
+        let disk_site_only = compute_site_stats_unified_from_prefix(&prefix_str, 2).unwrap();
+        let disk_full = compute_packed_stats_core(&prefix_str, request, None, None, 2).unwrap();
+        let disk_sparse = compute_packed_stats_core(
+            &prefix_str,
+            request,
+            Some(&sample_indices),
+            Some(&sparse_sites),
+            2,
+        )
+        .unwrap();
+        let disk_contig = compute_packed_stats_core(
+            &prefix_str,
+            request,
+            Some(&sample_indices),
+            Some(&contig_sites),
+            2,
+        )
+        .unwrap();
+        let disk_ld_contig = compute_packed_ldscore(
+            &prefix_str,
+            LdscWindow::Bp(250),
+            None,
+            Some(&contig_sites),
+            2,
+        )
+        .unwrap();
+        let disk_ld_sparse = compute_packed_ldscore(
+            &prefix_str,
+            LdscWindow::Bp(250),
+            Some(&sample_indices),
+            Some(&sparse_sites),
+            2,
+        )
+        .unwrap();
+
+        // Preload ResidentPacked and verify zero-copy parity
+        let (_entry, token) = crate::gload::load_resident_packed_bed(&prefix_str, 2).unwrap();
+        resident_guard.register_token(token);
+
+        let res_site_only = compute_site_stats_unified_from_prefix(&prefix_str, 2).unwrap();
+        assert_eq!(res_site_only.0, disk_site_only.0);
+        assert_eq!(res_site_only.1, disk_site_only.1);
+        assert_eq!(res_site_only.2, disk_site_only.2);
+
+        let assert_joint_eq =
+            |lhs: (GstatsCombinedOutput, usize, usize),
+             rhs: (GstatsCombinedOutput, usize, usize)| {
+                assert_eq!(lhs.1, rhs.1);
+                assert_eq!(lhs.2, rhs.2);
+                assert_eq!(lhs.0.site_maf, rhs.0.site_maf);
+                assert_eq!(lhs.0.site_miss, rhs.0.site_miss);
+                assert_eq!(lhs.0.site_het, rhs.0.site_het);
+                assert_eq!(lhs.0.individual_miss, rhs.0.individual_miss);
+                assert_eq!(lhs.0.individual_het, rhs.0.individual_het);
+            };
+
+        let res_full = compute_packed_stats_core(&prefix_str, request, None, None, 2).unwrap();
+        assert_joint_eq(res_full, disk_full);
+
+        let res_sparse = compute_packed_stats_core(
+            &prefix_str,
+            request,
+            Some(&sample_indices),
+            Some(&sparse_sites),
+            2,
+        )
+        .unwrap();
+        assert_joint_eq(res_sparse, disk_sparse);
+
+        let res_contig = compute_packed_stats_core(
+            &prefix_str,
+            request,
+            Some(&sample_indices),
+            Some(&contig_sites),
+            2,
+        )
+        .unwrap();
+        assert_joint_eq(res_contig, disk_contig);
+
+        let res_ld_contig = compute_packed_ldscore(
+            &prefix_str,
+            LdscWindow::Bp(250),
+            None,
+            Some(&contig_sites),
+            2,
+        )
+        .unwrap();
+        assert_eq!(res_ld_contig.0, disk_ld_contig.0);
+        assert_eq!(res_ld_contig.1, disk_ld_contig.1);
+        assert_eq!(res_ld_contig.2, disk_ld_contig.2);
+
+        let res_ld_sparse = compute_packed_ldscore(
+            &prefix_str,
+            LdscWindow::Bp(250),
+            Some(&sample_indices),
+            Some(&sparse_sites),
+            2,
+        )
+        .unwrap();
+        assert_eq!(res_ld_sparse.0, disk_ld_sparse.0);
+        assert_eq!(res_ld_sparse.1, disk_ld_sparse.1);
+        assert_eq!(res_ld_sparse.2, disk_ld_sparse.2);
+
+        drop(_entry);
+        drop(resident_guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selection_dispatch_and_multiblock_fold_match_reference() {
+        let mut resident_guard = crate::gload::lock_resident_test();
+        let n_samples = 7usize;
+        let n_variants = 2_500usize; // spans > 1 Rayon 2,048-SNP fold block
+        let bytes_per_snp = n_samples.div_ceil(4);
+        let mut bed_rows = Vec::with_capacity(n_variants * bytes_per_snp);
+        for v in 0..n_variants {
+            let b0 = ((v * 37 + 13) & 0xff) as u8;
+            // 3 samples in second byte (low 6 bits valid)
+            let b1 = ((v * 53 + 7) & 0x3f) as u8;
+            bed_rows.push(b0);
+            bed_rows.push(b1);
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "janusx_gstats_dispatch_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("toy");
+        let mut bed_file = vec![0x6c, 0x1b, 0x01];
+        bed_file.extend_from_slice(&bed_rows);
+        std::fs::write(prefix.with_extension("bed"), bed_file).unwrap();
+        std::fs::write(
+            prefix.with_extension("fam"),
+            (0..n_samples)
+                .map(|i| format!("F{i} I{i} 0 0 1 -9\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        std::fs::write(
+            prefix.with_extension("bim"),
+            (0..n_variants)
+                .map(|i| format!("1\tv{i}\t0.0\t{}\tA\tC\n", (i + 1) * 100))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let pgen_dataset = TempPgenDataset::new(bed_rows.clone(), n_samples, n_variants);
+        let bed_prefix = prefix.to_string_lossy().to_string();
+        let pgen_path = pgen_dataset.pgen_path();
+
+        let request = GstatsRequest {
+            site_maf: true,
+            site_miss: true,
+            site_het: true,
+            individual_miss: true,
+            individual_het: true,
+        };
+        let sample_subset = [0usize, 2, 4, 6];
+        // 1) Near-contiguous: 1 skipped SNP in the middle (2 runs -> read_contiguous_runs_into)
+        let near_contig: Vec<usize> = (0..n_variants).filter(|&i| i != 1250).collect();
+        // 2) High-density scattered: skip every 3rd SNP (many runs, span <= 4*len -> spanning window + copy_within)
+        let dense_scattered: Vec<usize> = (0..n_variants).filter(|&i| i % 3 != 2).collect();
+        // 3) Truly sparse: every 6th SNP (span > 4*len -> read_source_rows_sparse)
+        let truly_sparse: Vec<usize> = (0..n_variants).step_by(6).collect();
+
+        let assert_eq_out = |lhs: &GstatsCombinedOutput, rhs: &GstatsCombinedOutput| {
+            assert_eq!(lhs.site_maf, rhs.site_maf);
+            assert_eq!(lhs.site_miss, rhs.site_miss);
+            assert_eq!(lhs.site_het, rhs.site_het);
+            assert_eq!(lhs.individual_miss, rhs.individual_miss);
+            assert_eq!(lhs.individual_het, rhs.individual_het);
+        };
+
+        let cases: [(&str, Option<&[usize]>, Option<&[usize]>); 5] = [
+            ("full", None, None),
+            ("near_contig_all_samples", None, Some(&near_contig)),
+            (
+                "near_contig_sub_samples",
+                Some(&sample_subset),
+                Some(&near_contig),
+            ),
+            (
+                "dense_scattered",
+                Some(&sample_subset),
+                Some(&dense_scattered),
+            ),
+            ("truly_sparse", Some(&sample_subset), Some(&truly_sparse)),
+        ];
+
+        let mut refs = Vec::new();
+        for (_name, s_idx, v_idx) in cases {
+            let expected = compute_joint_stats_selected_core(
+                &bed_rows,
+                n_samples,
+                n_variants,
+                bytes_per_snp,
+                request,
+                s_idx,
+                v_idx,
+                2,
+            )
+            .unwrap();
+            let (disk_bed, _, _) =
+                compute_packed_stats_core(&bed_prefix, request, s_idx, v_idx, 2).unwrap();
+            assert_eq_out(&disk_bed, &expected);
+            let (disk_pgen, _, _) =
+                compute_packed_stats_core(&pgen_path, request, s_idx, v_idx, 2).unwrap();
+            assert_eq_out(&disk_pgen, &expected);
+            refs.push(expected);
+        }
+
+        // Verify ResidentPacked matches all 5 cases (including multi-block fold + reduce)
+        let (_entry, token) = crate::gload::load_resident_packed_bed(&bed_prefix, 2).unwrap();
+        resident_guard.register_token(token);
+        for ((_name, s_idx, v_idx), expected) in cases.iter().zip(refs.iter()) {
+            let (res_bed, _, _) =
+                compute_packed_stats_core(&bed_prefix, request, *s_idx, *v_idx, 2).unwrap();
+            assert_eq_out(&res_bed, expected);
+        }
+
+        drop(_entry);
+        drop(resident_guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

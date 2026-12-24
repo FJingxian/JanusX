@@ -827,6 +827,52 @@ fn axpy_2bit_row_f64(
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViProfileBackend {
+    Dense,
+    PredecodedDense,
+    Fused2Bit,
+    DecodedBlock,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct BayesRViProfileTimings {
+    backend: Option<ViProfileBackend>,
+    init_stats_ns: u64,
+    gram_precompute_ns: u64,
+    effective_block_size: usize,
+    estep_total_ns: u64,
+    phase1_dot_ns: u64,
+    phase2_gs_ns: u64,
+    phase3_axpy_ns: u64,
+    mstep_elbo_ns: u64,
+    active_sweep_ns: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static VI_PROFILE: std::cell::RefCell<Option<BayesRViProfileTimings>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[inline]
+fn vi_profile_enabled() -> bool {
+    VI_PROFILE.with(|cell| cell.borrow().is_some())
+}
+
+#[cfg(test)]
+#[inline]
+fn vi_profile_add(f: impl FnOnce(&mut BayesRViProfileTimings)) {
+    VI_PROFILE.with(|cell| {
+        if let Some(ref mut p) = *cell.borrow_mut() {
+            f(p);
+        }
+    });
+}
+
 fn build_scan_order(p: usize, scan_order: ScanOrder) -> Vec<usize> {
     let mut order: Vec<usize> = (0..p).collect();
     match scan_order {
@@ -1532,6 +1578,8 @@ pub fn bayesr_vi_core_impl<B: BayesMarkerBackend>(
         config.prior_ss_e,
     )?;
 
+    #[cfg(test)]
+    let t_init_stats = vi_profile_enabled().then(std::time::Instant::now);
     let fused_2bit_spec = backend.fused_2bit_spec();
     let (x2, mean_x, msx) = if let Some(ref spec) = fused_2bit_spec {
         let (x2, mean_x) = compute_x2_mean_x_2bit(backend, spec, n, p)?;
@@ -1540,6 +1588,11 @@ pub fn bayesr_vi_core_impl<B: BayesMarkerBackend>(
     } else {
         marker_sufficient_stats(backend, n, p)?
     };
+    #[cfg(test)]
+    if let Some(t0) = t_init_stats {
+        let ns = t0.elapsed().as_nanos() as u64;
+        vi_profile_add(|p| p.init_stats_ns = p.init_stats_ns.saturating_add(ns));
+    }
     if !(msx.is_finite() && msx > 0.0) {
         return Err("BayesR VI marker mean square must be positive".to_string());
     }
@@ -1623,6 +1676,8 @@ pub fn bayesr_vi_core_impl<B: BayesMarkerBackend>(
     } else {
         None
     };
+    #[cfg(test)]
+    let t_gram_pre = vi_profile_enabled().then(std::time::Instant::now);
     let block_gram_cache = match config.block_gs_size {
         Some(b) if b >= 2 => build_block_gram_cache_with_limit(
             backend,
@@ -1634,6 +1689,25 @@ pub fn bayesr_vi_core_impl<B: BayesMarkerBackend>(
         )?,
         _ => None,
     };
+    #[cfg(test)]
+    if let Some(t0) = t_gram_pre {
+        let ns = t0.elapsed().as_nanos() as u64;
+        let eff_b = block_gram_cache.as_ref().map_or(0, |c| c.block_size);
+        let detected_backend = if dense_matrix.is_some() {
+            ViProfileBackend::Dense
+        } else if fused_2bit_spec.is_some() {
+            ViProfileBackend::Fused2Bit
+        } else {
+            ViProfileBackend::DecodedBlock
+        };
+        vi_profile_add(|p| {
+            p.gram_precompute_ns = p.gram_precompute_ns.saturating_add(ns);
+            p.effective_block_size = eff_b;
+            if p.backend.is_none() {
+                p.backend = Some(detected_backend);
+            }
+        });
+    }
     let gram_cache_bytes = block_gram_cache.as_ref().map_or(0, |c| c.bytes);
     let mut block_gs_scratch = block_gram_cache
         .as_ref()
@@ -2076,6 +2150,17 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
     let mut max_beta_change = 0.0_f64;
     let sigma_e2 = state.sigma_e2;
 
+    #[cfg(test)]
+    let prof_on = vi_profile_enabled();
+    #[cfg(test)]
+    let t_estep_start = prof_on.then(std::time::Instant::now);
+    #[cfg(test)]
+    let mut prof_p1_ns = 0u64;
+    #[cfg(test)]
+    let mut prof_p2_ns = 0u64;
+    #[cfg(test)]
+    let mut prof_p3_ns = 0u64;
+
     if let (Some(gram), Some(scratch)) = (block_gram_cache, block_gs_scratch) {
         let par_pool: Option<Arc<rayon::ThreadPool>> = backend.thread_pool().cloned();
         let block_size = gram.block_size;
@@ -2086,6 +2171,8 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
             for (blk_idx, block_indices) in order.chunks(block_size).enumerate() {
                 let b = block_indices.len();
                 // Phase 1: Parallel block dot products u_B = M_B r.
+                #[cfg(test)]
+                let t_p1 = prof_on.then(std::time::Instant::now);
                 if n * b >= BLOCK_GS_PAR_WORK_THRESHOLD {
                     let residual_ref = &state.residual;
                     run_in_pool(par_pool.as_ref(), || {
@@ -2107,8 +2194,14 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                         scratch.u_block[li] = dot_f64_f32(&state.residual, marker);
                     }
                 }
+                #[cfg(test)]
+                if let Some(t0) = t_p1 {
+                    prof_p1_ns = prof_p1_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                }
 
                 // Phase 2: Exact intra-block sequential Gauss-Seidel CAVI via Gram update.
+                #[cfg(test)]
+                let t_p2 = prof_on.then(std::time::Instant::now);
                 scratch.active_deltas.clear();
                 let mut gram_row_start = gram.block_offsets[blk_idx];
                 for (li, &j) in block_indices.iter().enumerate() {
@@ -2141,8 +2234,14 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                     state.beta_mean[j] = new_beta;
                     state.beta_second_moment[j] = new_m2;
                 }
+                #[cfg(test)]
+                if let Some(t0) = t_p2 {
+                    prof_p2_ns = prof_p2_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                }
 
                 // Phase 3: Parallel block residual update r <- r + M_B^T delta_B.
+                #[cfg(test)]
+                let t_p3 = prof_on.then(std::time::Instant::now);
                 let active_deltas = &scratch.active_deltas;
                 if !active_deltas.is_empty() {
                     if n * active_deltas.len() >= BLOCK_GS_PAR_WORK_THRESHOLD {
@@ -2194,6 +2293,10 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                         }
                     }
                 }
+                #[cfg(test)]
+                if let Some(t0) = t_p3 {
+                    prof_p3_ns = prof_p3_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                }
             }
         } else if let Some(spec) = fused_2bit_spec {
             let mut blk_idx = 0usize;
@@ -2205,22 +2308,29 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                     debug_assert_eq!(gram.block_lens[blk_idx], b);
 
                     // Phase 1: Parallel 2-bit block dot products.
+                    #[cfg(test)]
+                    let t_p1 = prof_on.then(std::time::Instant::now);
                     if n * b >= BLOCK_GS_PAR_WORK_THRESHOLD {
                         let residual_ref = &state.residual;
                         run_in_pool(par_pool.as_ref(), || {
-                            scratch.u_block[..b].par_iter_mut().enumerate().for_each(
-                                |(li, u_out)| {
-                                    let offset = sub_start + li;
-                                    let j = row_start + offset;
-                                    let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
-                                    *u_out = dot_2bit_row_f64(
-                                        row_bytes,
-                                        residual_ref,
-                                        &spec.luts[j],
-                                        spec,
-                                    );
-                                },
-                            );
+                            scratch.u_block[..b]
+                                .par_chunks_mut(dot_chunk_rows)
+                                .enumerate()
+                                .for_each(|(c_idx, u_chunk)| {
+                                    let base_li = c_idx * dot_chunk_rows;
+                                    for (k, u_out) in u_chunk.iter_mut().enumerate() {
+                                        let offset = sub_start + base_li + k;
+                                        let j = row_start + offset;
+                                        let row_bytes =
+                                            &packed_block[offset * bps..(offset + 1) * bps];
+                                        *u_out = dot_2bit_row_f64(
+                                            row_bytes,
+                                            residual_ref,
+                                            &spec.luts[j],
+                                            spec,
+                                        );
+                                    }
+                                });
                         });
                     } else {
                         for li in 0..b {
@@ -2231,8 +2341,14 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                                 dot_2bit_row_f64(row_bytes, &state.residual, &spec.luts[j], spec);
                         }
                     }
+                    #[cfg(test)]
+                    if let Some(t0) = t_p1 {
+                        prof_p1_ns = prof_p1_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
 
                     // Phase 2: Exact intra-block sequential Gauss-Seidel CAVI via Gram update.
+                    #[cfg(test)]
+                    let t_p2 = prof_on.then(std::time::Instant::now);
                     scratch.active_deltas.clear();
                     let mut gram_row_start = gram.block_offsets[blk_idx];
                     for li in 0..b {
@@ -2268,7 +2384,14 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                         state.beta_second_moment[j] = new_m2;
                     }
 
+                    #[cfg(test)]
+                    if let Some(t0) = t_p2 {
+                        prof_p2_ns = prof_p2_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
+
                     // Phase 3: Parallel 2-bit block residual update.
+                    #[cfg(test)]
+                    let t_p3 = prof_on.then(std::time::Instant::now);
                     let active_deltas = &scratch.active_deltas;
                     if !active_deltas.is_empty() {
                         if n * active_deltas.len() >= BLOCK_GS_PAR_WORK_THRESHOLD {
@@ -2350,6 +2473,11 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                         }
                     }
 
+                    #[cfg(test)]
+                    if let Some(t0) = t_p3 {
+                        prof_p3_ns = prof_p3_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
+
                     sub_start += b;
                     blk_idx += 1;
                 }
@@ -2365,16 +2493,22 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                     debug_assert_eq!(gram.block_lens[blk_idx], b);
 
                     // Phase 1: Parallel block dot products.
+                    #[cfg(test)]
+                    let t_p1 = prof_on.then(std::time::Instant::now);
                     if n * b >= BLOCK_GS_PAR_WORK_THRESHOLD {
                         let residual_ref = &state.residual;
                         run_in_pool(par_pool.as_ref(), || {
-                            scratch.u_block[..b].par_iter_mut().enumerate().for_each(
-                                |(li, u_out)| {
-                                    let offset = sub_start + li;
-                                    let marker = &marker_block[offset * n..(offset + 1) * n];
-                                    *u_out = dot_f64_f32(residual_ref, marker);
-                                },
-                            );
+                            scratch.u_block[..b]
+                                .par_chunks_mut(dot_chunk_rows)
+                                .enumerate()
+                                .for_each(|(c_idx, u_chunk)| {
+                                    let base_li = c_idx * dot_chunk_rows;
+                                    for (k, u_out) in u_chunk.iter_mut().enumerate() {
+                                        let offset = sub_start + base_li + k;
+                                        let marker = &marker_block[offset * n..(offset + 1) * n];
+                                        *u_out = dot_f64_f32(residual_ref, marker);
+                                    }
+                                });
                         });
                     } else {
                         for li in 0..b {
@@ -2383,8 +2517,14 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                             scratch.u_block[li] = dot_f64_f32(&state.residual, marker);
                         }
                     }
+                    #[cfg(test)]
+                    if let Some(t0) = t_p1 {
+                        prof_p1_ns = prof_p1_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
 
                     // Phase 2: Exact intra-block sequential Gauss-Seidel CAVI via Gram update.
+                    #[cfg(test)]
+                    let t_p2 = prof_on.then(std::time::Instant::now);
                     scratch.active_deltas.clear();
                     let mut gram_row_start = gram.block_offsets[blk_idx];
                     for li in 0..b {
@@ -2420,7 +2560,14 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                         state.beta_second_moment[j] = new_m2;
                     }
 
+                    #[cfg(test)]
+                    if let Some(t0) = t_p2 {
+                        prof_p2_ns = prof_p2_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
+
                     // Phase 3: Parallel block residual update.
+                    #[cfg(test)]
+                    let t_p3 = prof_on.then(std::time::Instant::now);
                     let active_deltas = &scratch.active_deltas;
                     if !active_deltas.is_empty() {
                         if n * active_deltas.len() >= BLOCK_GS_PAR_WORK_THRESHOLD {
@@ -2447,6 +2594,10 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                                 axpy_f64_f32(delta, marker, &mut state.residual);
                             }
                         }
+                    }
+                    #[cfg(test)]
+                    if let Some(t0) = t_p3 {
+                        prof_p3_ns = prof_p3_ns.saturating_add(t0.elapsed().as_nanos() as u64);
                     }
 
                     sub_start += b;
@@ -2537,6 +2688,19 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
             Ok(())
         })?;
     }
+
+    #[cfg(test)]
+    if let Some(t0) = t_estep_start {
+        let estep_ns = t0.elapsed().as_nanos() as u64;
+        vi_profile_add(|p| {
+            p.estep_total_ns = p.estep_total_ns.saturating_add(estep_ns);
+            p.phase1_dot_ns = p.phase1_dot_ns.saturating_add(prof_p1_ns);
+            p.phase2_gs_ns = p.phase2_gs_ns.saturating_add(prof_p2_ns);
+            p.phase3_axpy_ns = p.phase3_axpy_ns.saturating_add(prof_p3_ns);
+        });
+    }
+    #[cfg(test)]
+    let t_mstep_start = prof_on.then(std::time::Instant::now);
 
     // Periodically recompute residual in f64 to prevent floating-point drift.
     if iter % RESIDUAL_RECOMPUTE_INTERVAL == 0 {
@@ -2644,6 +2808,11 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
         include_sigma_lambda2_prior,
         include_pi_prior,
     )?;
+    #[cfg(test)]
+    if let Some(t0) = t_mstep_start {
+        let ns = t0.elapsed().as_nanos() as u64;
+        vi_profile_add(|p| p.mstep_elbo_ns = p.mstep_elbo_ns.saturating_add(ns));
+    }
     Ok((elbo, max_beta_change))
 }
 
@@ -3242,6 +3411,8 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
         config.prior_ss_e,
     )?;
 
+    #[cfg(test)]
+    let t_init_stats = vi_profile_enabled().then(std::time::Instant::now);
     let fused_2bit_spec = backend.fused_2bit_spec();
     let (x2, mean_x, msx) = if let Some(ref spec) = fused_2bit_spec {
         let (x2, mean_x) = compute_x2_mean_x_2bit(backend, spec, n, p)?;
@@ -3250,6 +3421,11 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
     } else {
         marker_sufficient_stats(backend, n, p)?
     };
+    #[cfg(test)]
+    if let Some(t0) = t_init_stats {
+        let ns = t0.elapsed().as_nanos() as u64;
+        vi_profile_add(|p| p.init_stats_ns = p.init_stats_ns.saturating_add(ns));
+    }
     if !(msx.is_finite() && msx > 0.0) {
         return Err("BayesR VI marker mean square must be positive".to_string());
     }
@@ -3333,6 +3509,8 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
     } else {
         None
     };
+    #[cfg(test)]
+    let t_gram_pre = vi_profile_enabled().then(std::time::Instant::now);
     let block_gram_cache = match config.block_gs_size {
         Some(b) if b >= 2 => build_block_gram_cache_with_limit(
             backend,
@@ -3344,6 +3522,25 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
         )?,
         _ => None,
     };
+    #[cfg(test)]
+    if let Some(t0) = t_gram_pre {
+        let ns = t0.elapsed().as_nanos() as u64;
+        let eff_b = block_gram_cache.as_ref().map_or(0, |c| c.block_size);
+        let detected_backend = if dense_matrix.is_some() {
+            ViProfileBackend::Dense
+        } else if fused_2bit_spec.is_some() {
+            ViProfileBackend::Fused2Bit
+        } else {
+            ViProfileBackend::DecodedBlock
+        };
+        vi_profile_add(|p| {
+            p.gram_precompute_ns = p.gram_precompute_ns.saturating_add(ns);
+            p.effective_block_size = eff_b;
+            if p.backend.is_none() {
+                p.backend = Some(detected_backend);
+            }
+        });
+    }
     let gram_cache_bytes = block_gram_cache.as_ref().map_or(0, |c| c.bytes);
     let mut block_gs_scratch = block_gram_cache
         .as_ref()
@@ -3694,6 +3891,8 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
                 genotype_rows_read = genotype_rows_read.saturating_add(active_indices.len());
             }
 
+            #[cfg(test)]
+            let t_act_sw = vi_profile_enabled().then(std::time::Instant::now);
             let (elbo, max_beta_change) = run_active_cavi_em_step(
                 dense_matrix,
                 active_cache.as_deref(),
@@ -3712,6 +3911,11 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
                 config,
                 &mut state,
             )?;
+            #[cfg(test)]
+            if let Some(t0) = t_act_sw {
+                let ns = t0.elapsed().as_nanos() as u64;
+                vi_profile_add(|p| p.active_sweep_ns = p.active_sweep_ns.saturating_add(ns));
+            }
             elbo_trace.push(elbo);
             elbo_sweep_indices.push(iter);
 
@@ -3905,6 +4109,8 @@ pub fn bayesr_vi_packed_core_impl_with_solver<'a>(
         pool,
     )?;
     if let Some(m_dense) = backend.maybe_predecode_dense_f32()? {
+        #[cfg(test)]
+        vi_profile_add(|p| p.backend = Some(ViProfileBackend::PredecodedDense));
         let mut dense_backend =
             DenseBayesBackend::new(&m_dense, sample_indices.len(), p)?.with_pool(pool);
         return match solver {
@@ -8820,6 +9026,890 @@ mod tests {
             )
             .expect("packed br1 fallback");
             assert_eq!(br1_res.gram_cache_bytes, 0);
+        }
+    }
+
+    fn strict_max_abs_diff(a: &[f64], b: &[f64]) -> Result<f64, String> {
+        if a.len() != b.len() {
+            return Err(format!("length mismatch: {} vs {}", a.len(), b.len()));
+        }
+        if a.is_empty() {
+            return Err("empty vectors are not allowed".to_string());
+        }
+        let mut max_diff = 0.0_f64;
+        for (idx, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            if !x.is_finite() || !y.is_finite() {
+                return Err(format!("non-finite value at index {idx}: x={x}, y={y}"));
+            }
+            let d = (x - y).abs();
+            if !d.is_finite() {
+                return Err(format!("non-finite diff at index {idx}: {d}"));
+            }
+            if d > max_diff {
+                max_diff = d;
+            }
+        }
+        Ok(max_diff)
+    }
+
+    fn strict_pearson_r(a: &[f64], b: &[f64]) -> Result<f64, String> {
+        if a.len() != b.len() {
+            return Err(format!("length mismatch: {} vs {}", a.len(), b.len()));
+        }
+        if a.len() < 2 {
+            return Err(format!("need at least 2 elements, got {}", a.len()));
+        }
+        for (idx, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            if !x.is_finite() || !y.is_finite() {
+                return Err(format!("non-finite value at index {idx}: x={x}, y={y}"));
+            }
+        }
+        let n = a.len() as f64;
+        let mean_a = a.iter().sum::<f64>() / n;
+        let mean_b = b.iter().sum::<f64>() / n;
+        let mut cov = 0.0_f64;
+        let mut va = 0.0_f64;
+        let mut vb = 0.0_f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let dx = x - mean_a;
+            let dy = y - mean_b;
+            cov += dx * dy;
+            va += dx * dx;
+            vb += dy * dy;
+        }
+        let denom = (va * vb).sqrt();
+        if !(denom.is_finite() && denom > 1e-12) {
+            return Err(format!(
+                "degenerate Pearson denominator: denom={denom}, va={va}, vb={vb}"
+            ));
+        }
+        let r = cov / denom;
+        if !r.is_finite() {
+            return Err(format!("non-finite Pearson r: {r}"));
+        }
+        Ok(r)
+    }
+
+    fn assert_finite_vi_result(label: &str, res: &BayesRViResult, gebv: &[f64]) {
+        assert!(
+            res.elbo.is_finite(),
+            "{label}: non-finite elbo={}",
+            res.elbo
+        );
+        assert!(
+            res.max_elbo_drop.is_finite(),
+            "{label}: non-finite max_elbo_drop={}",
+            res.max_elbo_drop
+        );
+        assert!(
+            res.beta.iter().all(|v| v.is_finite()),
+            "{label}: non-finite beta entry detected"
+        );
+        assert!(
+            gebv.iter().all(|v| v.is_finite()),
+            "{label}: non-finite GEBV entry detected"
+        );
+    }
+
+    #[test]
+    fn test_21_p12b_verification_helpers_reject_nan_inf_and_constant() {
+        let ref_v = [1.0_f64, 2.0, 3.0];
+        let nan_v = [1.0_f64, f64::NAN, 3.0];
+        let inf_v = [1.0_f64, f64::INFINITY, 3.0];
+        let zero_v = [0.0_f64, 0.0, 0.0];
+        let const_v = [5.0_f64, 5.0, 5.0];
+        let short_v = [1.0_f64, 2.0];
+
+        assert!(strict_max_abs_diff(&ref_v, &nan_v).is_err());
+        assert!(strict_pearson_r(&ref_v, &nan_v).is_err());
+        assert!(strict_max_abs_diff(&ref_v, &inf_v).is_err());
+        assert!(strict_pearson_r(&ref_v, &inf_v).is_err());
+        assert!(strict_pearson_r(&ref_v, &zero_v).is_err());
+        assert!(strict_pearson_r(&ref_v, &const_v).is_err());
+        assert!(strict_max_abs_diff(&ref_v, &short_v).is_err());
+        assert!(strict_pearson_r(&ref_v, &short_v).is_err());
+        assert!(strict_max_abs_diff(&[], &[]).is_err());
+        assert!(strict_pearson_r(&[1.0], &[1.0]).is_err());
+
+        let ok_db = strict_max_abs_diff(&ref_v, &[1.0, 2.5, 3.0]).expect("valid diff");
+        assert!((ok_db - 0.5).abs() < 1e-12);
+        let ok_r = strict_pearson_r(&ref_v, &[2.0, 4.0, 6.0]).expect("valid r");
+        assert!((ok_r - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    #[ignore = "P1.2b large-scale Packed/Streamed BED profiling benchmark; run with --release -- --ignored --nocapture"]
+    fn test_20_p12b_large_packed_bed_profiling() {
+        fn run_profiled<F, T>(f: F) -> (T, BayesRViProfileTimings, f64)
+        where
+            F: FnOnce() -> T,
+        {
+            VI_PROFILE.with(|c| *c.borrow_mut() = Some(BayesRViProfileTimings::default()));
+            let t0 = std::time::Instant::now();
+            let out = f();
+            let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let prof = VI_PROFILE
+                .with(|c| c.borrow_mut().take())
+                .unwrap_or_default();
+            (out, prof, total_ms)
+        }
+
+        fn compute_packed_gebv(
+            packed: &[u8],
+            bps: usize,
+            n: usize,
+            p: usize,
+            row_mean: &[f32],
+            row_inv_sd: &[f32],
+            beta: &[f64],
+            pool: Option<&Arc<rayon::ThreadPool>>,
+        ) -> Vec<f64> {
+            let mut g = vec![0.0_f64; n];
+            let chunk = n.div_ceil(8).max(256);
+            run_in_pool(pool, || {
+                g.par_chunks_mut(chunk)
+                    .enumerate()
+                    .for_each(|(c_idx, g_chunk)| {
+                        let s0 = c_idx * chunk;
+                        let clen = g_chunk.len();
+                        for j in 0..p {
+                            let bj = beta[j];
+                            if bj == 0.0 {
+                                continue;
+                            }
+                            let lut = crate::bayes::bayes_2bit_value_lut(
+                                false,
+                                row_mean[j],
+                                row_inv_sd[j],
+                            );
+                            let row_bytes = &packed[j * bps..(j + 1) * bps];
+                            for (k, g_out) in g_chunk.iter_mut().enumerate().take(clen) {
+                                let i = s0 + k;
+                                let code = ((row_bytes[i >> 2] >> ((i & 3) << 1)) & 3) as usize;
+                                *g_out += bj * (lut[code] as f64);
+                            }
+                        }
+                    });
+            });
+            g
+        }
+
+        fn print_profile_row(
+            label: &str,
+            res: &BayesRViResult,
+            prof: &BayesRViProfileTimings,
+            total_ms: f64,
+            seq_ms: f64,
+            max_db: f64,
+            gebv_r: f64,
+        ) {
+            let init_ms = prof.init_stats_ns as f64 / 1e6;
+            let gram_ms = prof.gram_precompute_ns as f64 / 1e6;
+            let estep_ms = prof.estep_total_ns as f64 / 1e6;
+            let p1_ms = prof.phase1_dot_ns as f64 / 1e6;
+            let p2_ms = prof.phase2_gs_ns as f64 / 1e6;
+            let p3_ms = prof.phase3_axpy_ns as f64 / 1e6;
+            let estep_other_ms = (estep_ms - (p1_ms + p2_ms + p3_ms)).max(0.0);
+            let mstep_ms = prof.mstep_elbo_ns as f64 / 1e6;
+            let act_ms = prof.active_sweep_ns as f64 / 1e6;
+            let denom = total_ms.max(1e-9);
+            let sw_ms = estep_ms / (res.full_sweeps.max(1) as f64);
+            println!(
+                "{label:<24} | tot={total_ms:7.1}ms ({:4.2}x) | sw={:3}/{:<3} eff_b={:3} | estep/sw={sw_ms:6.2}ms | init={init_ms:5.1}({:4.1}%) gram={gram_ms:6.1}({:4.1}%) p1_dot={p1_ms:6.1}({:4.1}%) p2_gs={p2_ms:5.1}({:4.1}%) p3_axpy={p3_ms:6.1}({:4.1}%) estep_other={estep_other_ms:6.1}({:4.1}%) mstep={mstep_ms:4.1} act={act_ms:5.1} | gmem={:5.2}MiB",
+                seq_ms / denom,
+                res.full_sweeps,
+                res.active_sweeps,
+                prof.effective_block_size,
+                100.0 * init_ms / denom,
+                100.0 * gram_ms / denom,
+                100.0 * p1_ms / denom,
+                100.0 * p2_ms / denom,
+                100.0 * p3_ms / denom,
+                100.0 * estep_other_ms / denom,
+                (res.gram_cache_bytes as f64) / (1024.0 * 1024.0),
+            );
+            println!(
+                "  verify: backend={:?} conv={:<5} stop={:?} max_db={:.2e} elbo={:.4} drop={:.2e} gebv_r={:.6}",
+                prof.backend, res.converged, res.stop_reason, max_db, res.elbo, res.max_elbo_drop, gebv_r
+            );
+        }
+
+        fn make_packed_fixture(
+            n: usize,
+            p: usize,
+            seed: u64,
+        ) -> (Vec<u8>, Vec<bool>, Vec<f32>, Vec<f32>, Vec<f64>, Vec<f64>) {
+            let bps = n.div_ceil(4);
+            let mut packed = vec![0u8; p * bps];
+            let row_flip = vec![false; p];
+            let mut row_mean = vec![0.0_f32; p];
+            let mut row_inv_sd = vec![0.0_f32; p];
+
+            // Match `bayes.rs` (`row_flip=false`) 2-bit contract:
+            //   00 (0u8) -> dosage 0.0
+            //   01 (1u8) -> missing
+            //   10 (2u8) -> dosage 1.0
+            //   11 (3u8) -> dosage 2.0
+            packed
+                .par_chunks_mut(bps)
+                .zip(row_mean.par_iter_mut().zip(row_inv_sd.par_iter_mut()))
+                .enumerate()
+                .for_each(|(j, (row_bytes, (mean_out, inv_sd_out)))| {
+                    let mut s = seed.wrapping_add((j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let mut sum = 0.0_f64;
+                    let mut sum2 = 0.0_f64;
+                    for b in 0..bps {
+                        let mut byte = 0u8;
+                        let base = b * 4;
+                        let lim = (n - base).min(4);
+                        for lane in 0..lim {
+                            s ^= s << 13;
+                            s ^= s >> 7;
+                            s ^= s << 17;
+                            let u = (s & 0xFFFF) as f64 / 65536.0;
+                            let (code, dose) = if u < 0.49 {
+                                (0u8, 0.0_f64)
+                            } else if u < 0.91 {
+                                (2u8, 1.0_f64)
+                            } else {
+                                (3u8, 2.0_f64)
+                            };
+                            byte |= code << (lane << 1);
+                            sum += dose;
+                            sum2 += dose * dose;
+                        }
+                        row_bytes[b] = byte;
+                    }
+                    let mean = sum / (n as f64);
+                    let var = (sum2 / (n as f64) - mean * mean).max(0.0);
+                    *mean_out = mean as f32;
+                    *inv_sd_out = if var > 1e-12 {
+                        (1.0 / var.sqrt()) as f32
+                    } else {
+                        0.0
+                    };
+                });
+
+            let causal = [13usize, 137, 521, 1029, 3011, 7777, 15001, 19111];
+            // Verify post-standardization mean ≈ 0 and var ≈ 1 under `bayes_2bit_value_lut`.
+            for &j in &[0usize, 1, 13, 137, 521, p / 2, p - 1] {
+                if j >= p {
+                    continue;
+                }
+                let lut = crate::bayes::bayes_2bit_value_lut(false, row_mean[j], row_inv_sd[j]);
+                let row_bytes = &packed[j * bps..(j + 1) * bps];
+                let mut s1 = 0.0_f64;
+                let mut s2 = 0.0_f64;
+                for i in 0..n {
+                    let code = ((row_bytes[i >> 2] >> ((i & 3) << 1)) & 3) as usize;
+                    let z = lut[code] as f64;
+                    s1 += z;
+                    s2 += z * z;
+                }
+                let z_mean = s1 / (n as f64);
+                let z_var = s2 / (n as f64) - z_mean * z_mean;
+                assert!(
+                    z_mean.abs() < 1e-5,
+                    "row {j} standardized mean drift: {z_mean:.3e}"
+                );
+                assert!(
+                    (z_var - 1.0).abs() < 1e-4,
+                    "row {j} standardized var drift: {z_var:.6}"
+                );
+            }
+
+            let mut y = vec![0.0_f64; n];
+            for (ci, &j) in causal.iter().enumerate() {
+                if j >= p {
+                    continue;
+                }
+                let beta_j = if ci % 2 == 0 { 0.45 } else { -0.40 };
+                let lut = crate::bayes::bayes_2bit_value_lut(false, row_mean[j], row_inv_sd[j]);
+                let row_bytes = &packed[j * bps..(j + 1) * bps];
+                for i in 0..n {
+                    let code = ((row_bytes[i >> 2] >> ((i & 3) << 1)) & 3) as usize;
+                    y[i] += beta_j * (lut[code] as f64);
+                }
+            }
+            let mut rng = StdRng::seed_from_u64(seed ^ 0x55AA_55AA);
+            for yi in &mut y {
+                *yi += 1.0 * rng.sample::<f64, _>(StandardNormal);
+            }
+            let x = vec![1.0_f64; n];
+            (packed, row_flip, row_mean, row_inv_sd, y, x)
+        }
+
+        let fused_env =
+            std::env::var("JX_BAYES_FUSED_2BIT").unwrap_or_else(|_| "1(default)".into());
+        let fused_active = !matches!(
+            fused_env.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no" | "n"
+        );
+        let expected_packed_non_dense = if fused_active {
+            ViProfileBackend::Fused2Bit
+        } else {
+            ViProfileBackend::DecodedBlock
+        };
+        let pool_owned = get_cached_pool(0).expect("pool");
+        let pool = pool_owned.as_ref();
+        println!(
+            "=== P1.2b Large Packed/Streamed BED Profiling (JX_BAYES_FUSED_2BIT={fused_env}, threads={}) ===",
+            pool.map_or_else(rayon::current_num_threads, |p| p.current_num_threads())
+        );
+
+        // Quick Dense ExactBlockGS three-phase timing verification (n=2000, p=2000, B=64).
+        {
+            let (dn, dp) = (2_000usize, 2_000usize);
+            let (d_packed, _, d_mean, d_inv_sd, d_y, d_x) = make_packed_fixture(dn, dp, 2027);
+            let d_bps = dn.div_ceil(4);
+            let mut m_dense = vec![0.0_f32; dp * dn];
+            for j in 0..dp {
+                let lut = crate::bayes::bayes_2bit_value_lut(false, d_mean[j], d_inv_sd[j]);
+                let row_bytes = &d_packed[j * d_bps..(j + 1) * d_bps];
+                let out_row = &mut m_dense[j * dn..(j + 1) * dn];
+                for i in 0..dn {
+                    let code = ((row_bytes[i >> 2] >> ((i & 3) << 1)) & 3) as usize;
+                    out_row[i] = lut[code];
+                }
+            }
+            let cfg_d_seq = BayesRViConfig {
+                max_iter: 40,
+                hyperparam_accel: HyperparamAccel::SquaremPi,
+                block_gs_size: None,
+                ..BayesRViConfig::default()
+            };
+            let (d_seq_res, d_seq_prof, d_seq_ms) = run_profiled(|| {
+                bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m_dense, &d_y, &d_x, 1, &cfg_d_seq)
+                    .expect("dense seq")
+            });
+            let cfg_d_blk = BayesRViConfig {
+                block_gs_size: Some(64),
+                ..cfg_d_seq.clone()
+            };
+            let (d_blk_res, d_blk_prof, d_blk_ms) = run_profiled(|| {
+                bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m_dense, &d_y, &d_x, 1, &cfg_d_blk)
+                    .expect("dense blk")
+            });
+            let d_seq_gebv = compute_packed_gebv(
+                &d_packed,
+                d_bps,
+                dn,
+                dp,
+                &d_mean,
+                &d_inv_sd,
+                &d_seq_res.beta,
+                pool,
+            );
+            let d_blk_gebv = compute_packed_gebv(
+                &d_packed,
+                d_bps,
+                dn,
+                dp,
+                &d_mean,
+                &d_inv_sd,
+                &d_blk_res.beta,
+                pool,
+            );
+            assert_finite_vi_result("Dense Seq+SQ", &d_seq_res, &d_seq_gebv);
+            assert_finite_vi_result("Dense BlockGS B=64", &d_blk_res, &d_blk_gebv);
+            let d_max_db = strict_max_abs_diff(&d_seq_res.beta, &d_blk_res.beta)
+                .expect("Dense strict_max_abs_diff");
+            let d_gebv_r =
+                strict_pearson_r(&d_seq_gebv, &d_blk_gebv).expect("Dense strict_pearson_r");
+            println!("\n--- Dense Sanity Profile n={dn} p={dp} max_iter=40 ---");
+            print_profile_row(
+                "Dense Seq+SQ",
+                &d_seq_res,
+                &d_seq_prof,
+                d_seq_ms,
+                d_seq_ms,
+                0.0,
+                1.0,
+            );
+            print_profile_row(
+                "Dense BlockGS B=64",
+                &d_blk_res,
+                &d_blk_prof,
+                d_blk_ms,
+                d_seq_ms,
+                d_max_db,
+                d_gebv_r,
+            );
+            assert_eq!(d_seq_prof.backend, Some(ViProfileBackend::Dense));
+            assert_eq!(d_blk_prof.backend, Some(ViProfileBackend::Dense));
+            assert_eq!(d_seq_prof.effective_block_size, 0);
+            assert_eq!(d_seq_res.gram_cache_bytes, 0);
+            assert!(d_blk_prof.phase1_dot_ns > 0, "Dense p1_dot timing missing");
+            assert!(d_blk_prof.phase2_gs_ns > 0, "Dense p2_gs timing missing");
+            assert!(
+                d_blk_prof.phase3_axpy_ns > 0,
+                "Dense p3_axpy timing missing"
+            );
+            assert_eq!(d_blk_prof.effective_block_size, 64);
+            assert!(d_blk_res.gram_cache_bytes > 0);
+            assert_eq!(d_blk_res.converged, d_seq_res.converged);
+            assert_eq!(d_blk_res.stop_reason, d_seq_res.stop_reason);
+            assert_eq!(d_blk_res.full_sweeps, d_seq_res.full_sweeps);
+            assert!(d_blk_res.max_elbo_drop <= 1e-6);
+            assert!(d_max_db < 5e-6, "Dense max_db={d_max_db:.3e}");
+            assert!(d_gebv_r > 0.999999, "Dense gebv_r={d_gebv_r:.6}");
+        }
+
+        for &(n, p, max_iter, do_bed, blocks) in &[
+            (
+                2_000usize,
+                20_000usize,
+                200usize,
+                true,
+                &[64usize, 128, 256][..],
+            ),
+            (
+                5_000usize,
+                50_000usize,
+                20usize,
+                true,
+                &[64usize, 128, 256][..],
+            ),
+            (
+                10_000usize,
+                100_000usize,
+                5usize,
+                false,
+                &[128usize, 256][..],
+            ),
+        ] {
+            let t_gen = std::time::Instant::now();
+            let (packed, row_flip, row_mean, row_inv_sd, y, x) = make_packed_fixture(n, p, 2026);
+            let bps = n.div_ceil(4);
+            let sample_idx: Vec<usize> = (0..n).collect();
+            println!(
+                "\n--- Scale n={n} p={p} max_iter={max_iter} (packed={:.1} MiB, gen={:.1} ms) ---",
+                (packed.len() as f64) / (1024.0 * 1024.0),
+                t_gen.elapsed().as_secs_f64() * 1e3
+            );
+
+            let cfg_seq = BayesRViConfig {
+                max_iter,
+                hyperparam_accel: HyperparamAccel::SquaremPi,
+                block_gs_size: None,
+                ..BayesRViConfig::default()
+            };
+            let (seq_res, seq_prof, seq_ms) = run_profiled(|| {
+                let mut src = BayesPackedSource::Resident {
+                    packed_flat: &packed,
+                    bytes_per_snp: bps,
+                };
+                bayesr_vi_packed_core_impl_with_solver(
+                    BayesRSolver::Vi,
+                    &mut src,
+                    n,
+                    &y,
+                    &row_flip,
+                    &row_mean,
+                    &row_inv_sd,
+                    None,
+                    &sample_idx,
+                    &x,
+                    1,
+                    &cfg_seq,
+                    None,
+                    pool,
+                )
+                .expect("packed seq")
+            });
+            let seq_gebv = compute_packed_gebv(
+                &packed,
+                bps,
+                n,
+                p,
+                &row_mean,
+                &row_inv_sd,
+                &seq_res.beta,
+                pool,
+            );
+            assert_finite_vi_result(&format!("{n}x{p} Resident Seq+SQ"), &seq_res, &seq_gebv);
+            let expected_resident_backend = if n == 2_000 && p == 20_000 {
+                ViProfileBackend::PredecodedDense
+            } else {
+                expected_packed_non_dense
+            };
+            print_profile_row(
+                "Resident Seq+SQ",
+                &seq_res,
+                &seq_prof,
+                seq_ms,
+                seq_ms,
+                0.0,
+                1.0,
+            );
+            assert_eq!(seq_prof.backend, Some(expected_resident_backend));
+            assert_eq!(seq_prof.effective_block_size, 0);
+            assert_eq!(seq_res.gram_cache_bytes, 0);
+            assert!(
+                seq_res.max_elbo_drop <= 1e-6,
+                "{n}x{p} Seq+SQ max_elbo_drop={:.3e}",
+                seq_res.max_elbo_drop
+            );
+
+            for &b_size in blocks {
+                let cfg_blk = BayesRViConfig {
+                    block_gs_size: Some(b_size),
+                    ..cfg_seq.clone()
+                };
+                let (blk_res, blk_prof, blk_ms) = run_profiled(|| {
+                    let mut src = BayesPackedSource::Resident {
+                        packed_flat: &packed,
+                        bytes_per_snp: bps,
+                    };
+                    bayesr_vi_packed_core_impl_with_solver(
+                        BayesRSolver::Vi,
+                        &mut src,
+                        n,
+                        &y,
+                        &row_flip,
+                        &row_mean,
+                        &row_inv_sd,
+                        None,
+                        &sample_idx,
+                        &x,
+                        1,
+                        &cfg_blk,
+                        None,
+                        pool,
+                    )
+                    .expect("packed blk")
+                });
+                let blk_gebv = compute_packed_gebv(
+                    &packed,
+                    bps,
+                    n,
+                    p,
+                    &row_mean,
+                    &row_inv_sd,
+                    &blk_res.beta,
+                    pool,
+                );
+                assert_finite_vi_result(
+                    &format!("{n}x{p} Resident B={b_size}"),
+                    &blk_res,
+                    &blk_gebv,
+                );
+                let max_db = strict_max_abs_diff(&seq_res.beta, &blk_res.beta)
+                    .expect("Resident BlockGS strict_max_abs_diff");
+                let gebv_r = strict_pearson_r(&seq_gebv, &blk_gebv)
+                    .expect("Resident BlockGS strict_pearson_r");
+                print_profile_row(
+                    &format!("Resident BlockGS B={b_size}"),
+                    &blk_res,
+                    &blk_prof,
+                    blk_ms,
+                    seq_ms,
+                    max_db,
+                    gebv_r,
+                );
+                assert_eq!(blk_prof.backend, Some(expected_resident_backend));
+                assert_eq!(blk_prof.effective_block_size, b_size);
+                assert!(blk_res.gram_cache_bytes > 0);
+                assert_eq!(blk_res.converged, seq_res.converged);
+                assert_eq!(blk_res.stop_reason, seq_res.stop_reason);
+                assert_eq!(blk_res.full_sweeps, seq_res.full_sweeps);
+                assert!(
+                    max_db < 5e-6,
+                    "{n}x{p} Resident B={b_size} max_db={max_db:.3e}"
+                );
+                assert!(
+                    blk_res.max_elbo_drop <= 1e-6,
+                    "{n}x{p} Resident B={b_size} max_elbo_drop={:.3e}",
+                    blk_res.max_elbo_drop
+                );
+                assert!(
+                    gebv_r > 0.999999,
+                    "{n}x{p} Resident B={b_size} gebv_r={gebv_r:.6}"
+                );
+            }
+
+            if n <= 5_000 {
+                let cfg_act = BayesRViConfig {
+                    block_gs_size: Some(128),
+                    ..cfg_seq.clone()
+                };
+                let (act_res, act_prof, act_ms) = run_profiled(|| {
+                    let mut src = BayesPackedSource::Resident {
+                        packed_flat: &packed,
+                        bytes_per_snp: bps,
+                    };
+                    bayesr_vi_packed_core_impl_with_solver(
+                        BayesRSolver::ActiveVi,
+                        &mut src,
+                        n,
+                        &y,
+                        &row_flip,
+                        &row_mean,
+                        &row_inv_sd,
+                        None,
+                        &sample_idx,
+                        &x,
+                        1,
+                        &cfg_act,
+                        None,
+                        pool,
+                    )
+                    .expect("packed act")
+                });
+                let act_gebv = compute_packed_gebv(
+                    &packed,
+                    bps,
+                    n,
+                    p,
+                    &row_mean,
+                    &row_inv_sd,
+                    &act_res.beta,
+                    pool,
+                );
+                assert_finite_vi_result(
+                    &format!("{n}x{p} Resident ActiveVi+B128"),
+                    &act_res,
+                    &act_gebv,
+                );
+                let max_db = strict_max_abs_diff(&seq_res.beta, &act_res.beta)
+                    .expect("ActiveVi strict_max_abs_diff");
+                let gebv_r =
+                    strict_pearson_r(&seq_gebv, &act_gebv).expect("ActiveVi strict_pearson_r");
+                print_profile_row(
+                    "Resident ActiveVi+B128",
+                    &act_res,
+                    &act_prof,
+                    act_ms,
+                    seq_ms,
+                    max_db,
+                    gebv_r,
+                );
+                assert_eq!(act_prof.backend, Some(expected_resident_backend));
+                assert_eq!(act_prof.effective_block_size, 128);
+                assert!(act_res.gram_cache_bytes > 0);
+                if n == 2_000 {
+                    assert!(act_res.converged, "2k x 20k ActiveVi+B128 should converge");
+                    assert_eq!(act_res.stop_reason, BayesRViStopReason::Converged);
+                    assert!(max_db < 1e-4, "2k x 20k ActiveVi+B128 max_db={max_db:.3e}");
+                } else {
+                    assert_eq!(act_res.stop_reason, BayesRViStopReason::MaxFullSweeps);
+                    assert!(max_db < 5e-3, "{n}x{p} ActiveVi+B128 max_db={max_db:.3e}");
+                }
+                assert!(
+                    act_res.max_elbo_drop <= 1e-6,
+                    "{n}x{p} ActiveVi+B128 max_elbo_drop={:.3e}",
+                    act_res.max_elbo_drop
+                );
+                assert!(gebv_r > 0.995, "{n}x{p} ActiveVi+B128 gebv_r={gebv_r:.6}");
+            }
+
+            if do_bed {
+                let base_path = std::env::temp_dir()
+                    .join(format!("janusx_p12b_{n}x{p}_{}", std::process::id()));
+                let bed_path = base_path.with_extension("bed");
+                let bim_path = base_path.with_extension("bim");
+                let fam_path = base_path.with_extension("fam");
+                let mut bed_bytes = Vec::with_capacity(3 + packed.len());
+                bed_bytes.extend_from_slice(&[0x6c, 0x1b, 0x01]);
+                bed_bytes.extend_from_slice(&packed);
+                std::fs::write(&bed_path, &bed_bytes).expect("write .bed");
+                let mut bim = String::with_capacity(p * 18);
+                for j in 0..p {
+                    bim.push_str(&format!("1 rs{j} 0 {} A G\n", (j + 1) * 100));
+                }
+                std::fs::write(&bim_path, bim).expect("write .bim");
+                let mut fam = String::with_capacity(n * 18);
+                for i in 0..n {
+                    fam.push_str(&format!("F{i} I{i} 0 0 1 -9\n"));
+                }
+                std::fs::write(&fam_path, fam).expect("write .fam");
+                let prefix_str = base_path.to_str().expect("utf-8");
+                let row_indices: Vec<i64> = (0..p as i64).collect();
+
+                // Independent BED read & 2-bit->f32 decode micro-benchmark.
+                // Note: without root purge on macOS, pass 1 right after write likely hits OS page cache.
+                let t_r1 = std::time::Instant::now();
+                let raw1 = std::fs::read(&bed_path).expect("read .bed pass1");
+                let read_pass1_ms = t_r1.elapsed().as_secs_f64() * 1e3;
+                let t_r2 = std::time::Instant::now();
+                let raw2 = std::fs::read(&bed_path).expect("read .bed pass2");
+                let read_pass2_ms = t_r2.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(raw1.len(), raw2.len());
+                drop(raw1);
+                let t_dec = std::time::Instant::now();
+                let mut dec_checksum = 0.0_f64;
+                let blk_rows = 256usize;
+                let mut dec_buf = vec![0.0_f32; blk_rows * n];
+                for r0 in (0..p).step_by(blk_rows) {
+                    let r1 = (r0 + blk_rows).min(p);
+                    let cnt = r1 - r0;
+                    run_in_pool(pool, || {
+                        dec_buf[..cnt * n]
+                            .par_chunks_mut(n)
+                            .enumerate()
+                            .for_each(|(li, dst)| {
+                                let j = r0 + li;
+                                let lut = crate::bayes::bayes_2bit_value_lut(
+                                    false,
+                                    row_mean[j],
+                                    row_inv_sd[j],
+                                );
+                                let row_bytes = &raw2[3 + j * bps..3 + (j + 1) * bps];
+                                for (i, out) in dst.iter_mut().enumerate() {
+                                    let code = ((row_bytes[i >> 2] >> ((i & 3) << 1)) & 3) as usize;
+                                    *out = lut[code];
+                                }
+                            });
+                    });
+                    dec_checksum += dec_buf[0] as f64;
+                }
+                let decode_f32_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+                std::hint::black_box(dec_checksum);
+                drop(raw2);
+                println!(
+                    "  [IO/Decode microbench] bed_read_pass1={read_pass1_ms:.2}ms (post-write, OS page-cache likely warm) | bed_read_pass2={read_pass2_ms:.2}ms (cached) | parallel_2bit_to_f32_decode={decode_f32_ms:.2}ms/sweep"
+                );
+
+                let (bed_seq_res, bed_seq_prof, bed_seq_ms) = run_profiled(|| {
+                    bayesr_vi_stream_bed_core_impl_with_solver(
+                        BayesRSolver::Vi,
+                        prefix_str,
+                        &y,
+                        n,
+                        &row_indices,
+                        &row_flip,
+                        &row_mean,
+                        &row_inv_sd,
+                        &sample_idx,
+                        &x,
+                        1,
+                        &cfg_seq,
+                        None,
+                        Some(64),
+                        pool,
+                    )
+                    .expect("bed seq")
+                });
+                let bed_seq_gebv = compute_packed_gebv(
+                    &packed,
+                    bps,
+                    n,
+                    p,
+                    &row_mean,
+                    &row_inv_sd,
+                    &bed_seq_res.beta,
+                    pool,
+                );
+                assert_finite_vi_result(
+                    &format!("{n}x{p} StreamBED Seq+SQ"),
+                    &bed_seq_res,
+                    &bed_seq_gebv,
+                );
+                let bed_seq_db = strict_max_abs_diff(&seq_res.beta, &bed_seq_res.beta)
+                    .expect("StreamBED Seq strict_max_abs_diff");
+                let bed_seq_r = strict_pearson_r(&seq_gebv, &bed_seq_gebv)
+                    .expect("StreamBED Seq strict_pearson_r");
+                print_profile_row(
+                    "StreamBED Seq+SQ",
+                    &bed_seq_res,
+                    &bed_seq_prof,
+                    bed_seq_ms,
+                    bed_seq_ms,
+                    bed_seq_db,
+                    bed_seq_r,
+                );
+                assert_eq!(bed_seq_prof.backend, Some(expected_packed_non_dense));
+                assert_eq!(bed_seq_prof.effective_block_size, 0);
+                assert_eq!(bed_seq_res.gram_cache_bytes, 0);
+                assert_eq!(bed_seq_res.converged, seq_res.converged);
+                assert_eq!(bed_seq_res.stop_reason, seq_res.stop_reason);
+                assert_eq!(bed_seq_res.full_sweeps, seq_res.full_sweeps);
+                assert!(bed_seq_res.max_elbo_drop <= 1e-6);
+                assert!(
+                    bed_seq_db < 1e-10,
+                    "{n}x{p} StreamBED Seq vs Resident Seq max_db={bed_seq_db:.3e}"
+                );
+                assert!(
+                    bed_seq_r > 0.9999999,
+                    "{n}x{p} StreamBED Seq gebv_r={bed_seq_r:.7}"
+                );
+
+                let cfg_b128 = BayesRViConfig {
+                    block_gs_size: Some(128),
+                    ..cfg_seq.clone()
+                };
+                let (bed_blk_res, bed_blk_prof, bed_blk_ms) = run_profiled(|| {
+                    bayesr_vi_stream_bed_core_impl_with_solver(
+                        BayesRSolver::Vi,
+                        prefix_str,
+                        &y,
+                        n,
+                        &row_indices,
+                        &row_flip,
+                        &row_mean,
+                        &row_inv_sd,
+                        &sample_idx,
+                        &x,
+                        1,
+                        &cfg_b128,
+                        None,
+                        Some(64),
+                        pool,
+                    )
+                    .expect("bed b128")
+                });
+                let bed_blk_gebv = compute_packed_gebv(
+                    &packed,
+                    bps,
+                    n,
+                    p,
+                    &row_mean,
+                    &row_inv_sd,
+                    &bed_blk_res.beta,
+                    pool,
+                );
+                assert_finite_vi_result(
+                    &format!("{n}x{p} StreamBED B=128"),
+                    &bed_blk_res,
+                    &bed_blk_gebv,
+                );
+                let bed_blk_db = strict_max_abs_diff(&bed_seq_res.beta, &bed_blk_res.beta)
+                    .expect("StreamBED B=128 strict_max_abs_diff");
+                let bed_blk_r = strict_pearson_r(&bed_seq_gebv, &bed_blk_gebv)
+                    .expect("StreamBED B=128 strict_pearson_r");
+                print_profile_row(
+                    "StreamBED BlockGS B=128",
+                    &bed_blk_res,
+                    &bed_blk_prof,
+                    bed_blk_ms,
+                    bed_seq_ms,
+                    bed_blk_db,
+                    bed_blk_r,
+                );
+                assert_eq!(bed_blk_prof.backend, Some(expected_packed_non_dense));
+                assert_eq!(bed_blk_prof.effective_block_size, 128);
+                assert!(bed_blk_res.gram_cache_bytes > 0);
+                assert_eq!(bed_blk_res.converged, bed_seq_res.converged);
+                assert_eq!(bed_blk_res.stop_reason, bed_seq_res.stop_reason);
+                assert_eq!(bed_blk_res.full_sweeps, bed_seq_res.full_sweeps);
+                assert!(
+                    bed_blk_db < 5e-6,
+                    "{n}x{p} StreamBED B=128 max_db={bed_blk_db:.3e}"
+                );
+                assert!(
+                    bed_blk_res.max_elbo_drop <= 1e-6,
+                    "{n}x{p} StreamBED B=128 max_elbo_drop={:.3e}",
+                    bed_blk_res.max_elbo_drop
+                );
+                assert!(
+                    bed_blk_r > 0.999999,
+                    "{n}x{p} StreamBED B=128 gebv_r={bed_blk_r:.6}"
+                );
+
+                let _ = std::fs::remove_file(&bed_path);
+                let _ = std::fs::remove_file(&bim_path);
+                let _ = std::fs::remove_file(&fam_path);
+            }
         }
     }
 }

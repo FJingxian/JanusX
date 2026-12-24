@@ -2334,6 +2334,14 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
     let mut cache_bytes_peak = 0usize;
     let mut inner_since_refresh = 0usize;
     let mut need_full_sweep = true;
+    // P1.1b-4 adaptive scheduling state (purely algorithmic, identical for dense & streamed BED
+    // so dense/BED parity holds to machine precision).
+    let mut effective_refresh_interval = config.active_refresh_interval;
+    let mut last_full_elbo_per_row = 0.0_f64;
+    let mut epoch_active_elbo_gain = 0.0_f64;
+    let mut epoch_active_rows = 0usize;
+    let mut low_efficiency_epochs = 0usize;
+    let mut full_mode_backoff = 0usize;
 
     // Outer-cycle SQUAREM state: tracks hyperparameters at consecutive full-sweep
     // boundaries so extrapolation captures global pi contraction across both active
@@ -2370,7 +2378,7 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
         let do_full_sweep = need_full_sweep
             || use_full_sweep_mode
             || full_sweeps < config.active_warmup_full_sweeps
-            || inner_since_refresh >= config.active_refresh_interval
+            || inner_since_refresh >= effective_refresh_interval
             || !can_run_active;
 
         if do_full_sweep {
@@ -2415,6 +2423,7 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
                 ));
             }
 
+            let full_elbo_gain = (elbo - prev_elbo).max(0.0);
             let conv_tol = config.elbo_abs_tol + config.elbo_rel_tol * prev_elbo.abs();
             let elbo_delta = (elbo - prev_elbo).abs();
             prev_elbo = elbo;
@@ -2424,6 +2433,28 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
                 converged = true;
                 break;
             }
+
+            // Evaluate the just-completed active epoch (if any) against the previous full sweep's
+            // ELBO-gain-per-row before updating `last_full_elbo_per_row`.
+            if epoch_active_rows > 0 {
+                let epoch_eff = epoch_active_elbo_gain / (epoch_active_rows as f64);
+                if last_full_elbo_per_row > 0.0 && epoch_eff < 0.5 * last_full_elbo_per_row {
+                    low_efficiency_epochs += 1;
+                    effective_refresh_interval = (effective_refresh_interval / 2).max(1);
+                    if low_efficiency_epochs >= 2 {
+                        full_mode_backoff = 2;
+                        low_efficiency_epochs = 0;
+                    }
+                } else {
+                    low_efficiency_epochs = 0;
+                    effective_refresh_interval = effective_refresh_interval
+                        .saturating_add(1)
+                        .min(config.active_refresh_interval);
+                }
+                epoch_active_elbo_gain = 0.0;
+                epoch_active_rows = 0;
+            }
+            last_full_elbo_per_row = full_elbo_gain / (p as f64);
 
             // Outer-cycle SQUAREM acceleration at every 2nd full sweep.
             if use_squarem && theta_dim > 0 {
@@ -2536,29 +2567,55 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
                     scan_indices.as_deref(),
                     config,
                 );
+                let mut reentry_this_refresh = 0usize;
                 if has_active_partition {
                     for j in 0..p {
                         if !is_active[j] && next_is_active[j] {
-                            reentry_count += 1;
+                            reentry_this_refresh += 1;
                         }
                     }
+                    reentry_count += reentry_this_refresh;
                 }
                 is_active = next_is_active;
                 active_indices = next_active_indices;
                 has_active_partition = true;
+
                 let active_max_change = active_indices
                     .iter()
                     .map(|&j| beta_changes[j])
                     .fold(0.0_f64, f64::max);
-                if active_max_change <= config.beta_tol {
-                    // Active markers are already stationary for current hyperparameters;
-                    // switch execution mode to full sweep and release idle row cache
-                    // without overwriting logical `is_active`.
+                let reentry_rate =
+                    (reentry_this_refresh as f64) / (active_indices.len().max(1) as f64);
+
+                // Adaptive fallback conditions:
+                // 1) Active markers are already stationary for current hyperparameters;
+                // 2) Active set covers >= 25% of markers (polygenic regime where full+SQUAREM dominates);
+                // 3) High re-entry churn (>= 15% of active set newly admitted);
+                // 4) Efficiency backoff after repeated low-ELBO-per-row active epochs.
+                let active_too_large = active_indices.len().saturating_mul(4) >= p;
+                let high_reentry_churn = reentry_this_refresh > 0 && reentry_rate >= 0.15;
+                let in_backoff = if full_mode_backoff > 0 {
+                    full_mode_backoff -= 1;
+                    true
+                } else {
+                    false
+                };
+
+                if active_max_change <= config.beta_tol
+                    || active_too_large
+                    || high_reentry_churn
+                    || in_backoff
+                {
                     use_full_sweep_mode = true;
                     need_full_sweep = true;
+                    inactive_summary = InactiveSetSummary::default();
                     active_cache = None;
                     cached_active_indices.clear();
-                } else if active_indices.len() * 4 < p * 3 {
+                } else {
+                    if reentry_this_refresh > 0 && reentry_rate >= 0.05 {
+                        effective_refresh_interval = effective_refresh_interval
+                            .min((config.active_refresh_interval / 2).max(2));
+                    }
                     use_full_sweep_mode = false;
                     inactive_summary =
                         build_inactive_summary(&state, &x2, &config.gamma, &is_active);
@@ -2579,13 +2636,6 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
                             use_full_sweep_mode = true;
                         }
                     }
-                } else {
-                    // Active set is too large (>= 75% of p) for active-only sweeps;
-                    // fall back to full-sweep execution while preserving logical `is_active`.
-                    use_full_sweep_mode = true;
-                    inactive_summary = InactiveSetSummary::default();
-                    active_cache = None;
-                    cached_active_indices.clear();
                 }
             }
         } else {
@@ -2631,12 +2681,21 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
                 ));
             }
 
+            let active_elbo_gain = (elbo - prev_elbo).max(0.0);
+            let active_rows_step = active_indices.len().max(1);
+            epoch_active_elbo_gain += active_elbo_gain;
+            epoch_active_rows = epoch_active_rows.saturating_add(active_rows_step);
+            let active_elbo_per_row = active_elbo_gain / (active_rows_step as f64);
+
             let conv_tol = config.elbo_abs_tol + config.elbo_rel_tol * prev_elbo.abs();
             let elbo_delta = (elbo - prev_elbo).abs();
             prev_elbo = elbo;
 
-            // Inner convergence triggers a mandatory full-genome CAVI verification sweep.
-            if elbo_delta <= conv_tol && max_beta_change <= config.beta_tol {
+            // Inner convergence OR diminishing ELBO-gain-per-row relative to the last full sweep
+            // triggers an immediate full-genome CAVI verification/refresh sweep.
+            if (elbo_delta <= conv_tol && max_beta_change <= config.beta_tol)
+                || (last_full_elbo_per_row > 0.0 && active_elbo_per_row < last_full_elbo_per_row)
+            {
                 need_full_sweep = true;
             }
         }
@@ -5377,6 +5436,57 @@ mod tests {
         assert!((active.elbo - full.elbo).abs() < 1e-4);
         assert!(pearson_corr(&active.beta, &full.beta) > 0.9999);
 
+        // True causal re-entry under ActiveVi + SQUAREM(pi): SNP 0 starts inactive after
+        // warmup=1 (verified above), must re-enter during periodic full refresh, and match
+        // Full CAVI + SQUAREM(pi).
+        let cfg_sq = BayesRViConfig {
+            hyperparam_accel: HyperparamAccel::SquaremPi,
+            ..cfg.clone()
+        };
+        let full_sq = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg_sq)
+            .expect("reentry Full CAVI + SquaremPi");
+        let active_sq = bayesr_vi_dense_dispatch(BayesRSolver::ActiveVi, &m, &y, &x, 1, &cfg_sq)
+            .expect("reentry ActiveVi + SquaremPi");
+        assert!(full_sq.converged && active_sq.converged);
+        assert_eq!(active_sq.stop_reason, BayesRViStopReason::Converged);
+        assert!(
+            active_sq.max_elbo_drop <= 1e-9,
+            "ActiveVi + SquaremPi max_elbo_drop={}",
+            active_sq.max_elbo_drop
+        );
+        assert!(
+            active_sq.full_sweeps >= 2,
+            "ActiveVi + SquaremPi must run periodic/final full refresh"
+        );
+        assert!(
+            active_sq.reentry_count > 0 && active_sq.pip[0] > 0.95,
+            "SNP 0 must re-enter from inactive under SquaremPi: reentry_count={}, pip[0]={}",
+            active_sq.reentry_count,
+            active_sq.pip[0]
+        );
+        assert!(active_sq.pip[50] > 0.95, "pip[50]={}", active_sq.pip[50]);
+        assert!((active_sq.elbo - full_sq.elbo).abs() < 1e-4);
+        assert!(pearson_corr(&active_sq.beta, &full_sq.beta) > 0.9999);
+
+        // Regression test: active_refresh_interval = usize::MAX must not overflow when
+        // dynamic refresh scheduling increments effective_refresh_interval.
+        let cfg_max_interval = BayesRViConfig {
+            active_refresh_interval: usize::MAX,
+            hyperparam_accel: HyperparamAccel::SquaremPi,
+            ..cfg.clone()
+        };
+        let active_max =
+            bayesr_vi_dense_dispatch(BayesRSolver::ActiveVi, &m, &y, &x, 1, &cfg_max_interval)
+                .expect("usize::MAX active_refresh_interval ActiveVi");
+        assert!(active_max.converged);
+        assert!(
+            active_max.max_elbo_drop <= 1e-9,
+            "usize::MAX interval max_elbo_drop={}",
+            active_max.max_elbo_drop
+        );
+        assert!((active_max.elbo - full_sq.elbo).abs() < 1e-4);
+        assert!(pearson_corr(&active_max.beta, &full_sq.beta) > 0.9999);
+
         // 14b: Packed 2-bit ActiveVi (with streaming block_rows < p) matches dense ActiveVi
         // and only reads/decodes active rows during cache refresh.
         let n_pack = 100usize;
@@ -6297,6 +6407,12 @@ mod tests {
                 act_sq.genotype_rows_read < act_none.genotype_rows_read,
                 "ActiveVi+SQ should scan fewer rows than ActiveVi(None) on sparse p>>n"
             );
+            assert!(
+                act_sq.genotype_rows_read <= full_sq.genotype_rows_read,
+                "P1.1b-4: ActiveVi+SQ ({}) should not regress vs Full+SQ ({}) on sparse p>>n",
+                act_sq.genotype_rows_read,
+                full_sq.genotype_rows_read
+            );
         }
 
         // 17b: Strong LD (n=200, p=600)
@@ -6386,6 +6502,12 @@ mod tests {
                 act_sq.elbo - full_sq.elbo,
             );
             assert!(beta_r > 0.9999 && gebv_r > 0.9999);
+            assert!(
+                act_sq.genotype_rows_read < full_sq.genotype_rows_read,
+                "P1.1b-4: ActiveVi+SQ ({}) should scan fewer rows than Full+SQ ({}) on strong LD",
+                act_sq.genotype_rows_read,
+                full_sq.genotype_rows_read
+            );
         }
 
         // 17c: Polygenic (n=200, p=600, 300 causal)
@@ -6463,6 +6585,12 @@ mod tests {
             assert!(
                 act_sq.genotype_rows_read < act_none.genotype_rows_read,
                 "ActiveVi+SQ should beat ActiveVi(None) on polygenic"
+            );
+            assert!(
+                act_sq.genotype_rows_read <= full_sq.genotype_rows_read,
+                "P1.1b-4: ActiveVi+SQ ({}) should fall back cleanly and not regress vs Full+SQ ({}) on polygenic",
+                act_sq.genotype_rows_read,
+                full_sq.genotype_rows_read
             );
         }
 
@@ -6623,10 +6751,17 @@ mod tests {
                 "ActiveVi+SQ dense vs streamed BED beta mismatch: {max_dense_bed_diff:.3e}"
             );
             assert!(beta_r > 0.9999);
-            assert!(bed_act_sq.genotype_rows_read > 0);
+            assert!(
+                bed_act_sq.genotype_rows_read > 0
+                    && bed_act_sq.genotype_rows_read < bed_full_sq.genotype_rows_read,
+                "P1.1b-4: Streamed BED ActiveVi+SQ ({}) should scan fewer rows than Full+SQ ({})",
+                bed_act_sq.genotype_rows_read,
+                bed_full_sq.genotype_rows_read
+            );
         }
 
-        // 17e: Re-entry (suppressor pair) under ActiveVi + SQUAREM(pi)
+        // 17e: Correlated suppressor-pair high-churn active-set benchmark under ActiveVi + SQUAREM(pi)
+        // (True causal SNP re-entry from inactive after warmup is strictly verified in test_14a.)
         {
             let n = 180usize;
             let p = 400usize;
@@ -6654,14 +6789,14 @@ mod tests {
             let x = vec![1.0_f64; n];
 
             let full_sq = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg_sq)
-                .expect("reentry full+sq");
+                .expect("high-churn full+sq");
             let act_sq = bayesr_vi_dense_dispatch(BayesRSolver::ActiveVi, &m, &y, &x, 1, &cfg_sq)
-                .expect("reentry act+sq");
-            assert_invariants("17e reentry full+sq", &full_sq);
-            assert_invariants("17e reentry act+sq", &act_sq);
+                .expect("high-churn act+sq");
+            assert_invariants("17e high-churn full+sq", &full_sq);
+            assert_invariants("17e high-churn act+sq", &act_sq);
             let beta_r = pearson_corr(&full_sq.beta, &act_sq.beta);
             println!(
-                "[P1.1b-3 17e Re-entry n={n} p={p}] Full+SQ: full={} rows={} | Act+SQ: full={} act={} rows={} reentry={} | beta_r={:.6} elbo_diff={:+.3e}",
+                "[P1.1b-4 17e High-churn n={n} p={p}] Full+SQ: full={} rows={} | Act+SQ: full={} act={} rows={} reentry={} | beta_r={:.6} elbo_diff={:+.3e}",
                 full_sq.full_sweeps,
                 full_sq.genotype_rows_read,
                 act_sq.full_sweeps,
@@ -6672,6 +6807,16 @@ mod tests {
                 act_sq.elbo - full_sq.elbo,
             );
             assert!(beta_r > 0.9999);
+            assert!(
+                act_sq.reentry_count > 0,
+                "P1.1b-4: correlated-pair high-churn benchmark should observe active-set re-entries"
+            );
+            assert!(
+                act_sq.genotype_rows_read <= full_sq.genotype_rows_read,
+                "P1.1b-4: ActiveVi+SQ ({}) should not regress vs Full+SQ ({}) on high-churn benchmark",
+                act_sq.genotype_rows_read,
+                full_sq.genotype_rows_read
+            );
         }
     }
 }

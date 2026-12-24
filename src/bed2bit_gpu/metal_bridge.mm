@@ -675,15 +675,10 @@ inline float imp_tg_reduce_sum_f32(
         red_buf4[simd_id].x = val;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_id == 0u) {
-        float v = (simd_lane < simd_count) ? red_buf4[simd_lane].x : 0.0f;
-        v = simd_sum(v);
-        if (simd_lane == 0u) {
-            red_buf4[0].x = v;
-        }
+    float res = 0.0f;
+    for (uint i = 0u; i < simd_count; ++i) {
+        res += red_buf4[i].x;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float res = red_buf4[0].x;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return res;
 }
@@ -700,52 +695,47 @@ inline float4 imp_tg_reduce_sum_f32x4(
         red_buf4[simd_id] = val;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_id == 0u) {
-        float4 v = (simd_lane < simd_count) ? red_buf4[simd_lane] : float4(0.0f);
-        v = float4(simd_sum(v.x), simd_sum(v.y), simd_sum(v.z), simd_sum(v.w));
-        if (simd_lane == 0u) {
-            red_buf4[0] = v;
-        }
+    float4 res = float4(0.0f);
+    for (uint i = 0u; i < simd_count; ++i) {
+        res += red_buf4[i];
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float4 res = red_buf4[0];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return res;
 }
 
-kernel void imp_em_hmm_batch_f32(
-    device const ulong* packed_mismatches [[buffer(0)]],
-    device const MetalImpEmTrackDesc* tracks [[buffer(1)]],
-    device const float* recomb_prob [[buffer(2)]],
-    device const float* genetic_dist_cm [[buffer(3)]],
-    device float* ckpt_fwd [[buffer(4)]],
-    device float* ckpt_sum [[buffer(5)]],
-    device float* scratch_fwd [[buffer(6)]],
-    device float2* out_stats_df [[buffer(7)]],
-    constant MetalImpEmHmmParams& p [[buffer(8)]],
-    uint track_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint simd_lane [[thread_index_in_simdgroup]],
-    uint simd_id [[simdgroup_index_in_threadgroup]],
-    uint simd_count [[simdgroups_per_threadgroup]]
+template <uint MAX_K>
+inline void imp_em_hmm_batch_impl(
+    device const ulong* packed_mismatches,
+    device const MetalImpEmTrackDesc* tracks,
+    device const float* recomb_prob,
+    device const float* genetic_dist_cm,
+    device float* ckpt_fwd,
+    device float* ckpt_sum,
+    device float* scratch_fwd,
+    device float2* out_stats_df,
+    constant MetalImpEmHmmParams& p,
+    threadgroup float* scratch_sum,
+    threadgroup float4* red_buf4,
+    uint track_id,
+    uint tid,
+    uint simd_lane,
+    uint simd_id,
+    uint simd_count
 ) {
     if (track_id >= p.track_count) return;
     const MetalImpEmTrackDesc desc = tracks[track_id];
     const uint S = desc.state_count;
     const uint M = p.marker_count;
     const uint n_blocks = p.n_blocks;
-    if (S < 2u || S > 1024u || M == 0u) return;
-
-    threadgroup float scratch_sum[128];
-    threadgroup float4 red_buf4[16];
+    if (S < 2u || S > MAX_K * 128u || M == 0u) return;
 
     const float inv_s = 1.0f / float(S);
     const float h_factor = float(S) / float(S - 1u);
     const float error_prob = p.error_prob;
     const float match_prob = p.match_prob;
 
-    float f[8];
-    for (uint k = 0u; k < 8u; ++k) {
+    float f[MAX_K];
+    for (uint k = 0u; k < MAX_K; ++k) {
         uint s = tid + k * 128u;
         if (s >= S) break;
         f[k] = inv_s;
@@ -757,7 +747,7 @@ kernel void imp_em_hmm_batch_f32(
         const uint start = b * 128u;
         const uint len = min(128u, M - start);
         const ulong ckpt_base = desc.ckpt_offset + ulong(b) * ulong(S);
-        for (uint k = 0u; k < 8u; ++k) {
+        for (uint k = 0u; k < MAX_K; ++k) {
             uint s = tid + k * 128u;
             if (s >= S) break;
             ckpt_fwd[ckpt_base + ulong(s)] = f[k];
@@ -772,7 +762,7 @@ kernel void imp_em_hmm_batch_f32(
                 const float shift = ps * inv_s;
                 const float scale = (1.0f - ps) / prev_sum;
                 float f_sum = 0.0f;
-                for (uint k = 0u; k < 8u; ++k) {
+                for (uint k = 0u; k < MAX_K; ++k) {
                     uint s = tid + k * 128u;
                     if (s >= S) break;
                     bool mm = imp_read_mm(packed_mismatches, desc, m, s, M);
@@ -789,8 +779,8 @@ kernel void imp_em_hmm_batch_f32(
     threadgroup_barrier(mem_flags::mem_device);
 
     // Pass 2: Reverse blockwise forward-to-scratch + fused backward & statistics.
-    float bwd[8];
-    for (uint k = 0u; k < 8u; ++k) {
+    float bwd[MAX_K];
+    for (uint k = 0u; k < MAX_K; ++k) {
         uint s = tid + k * 128u;
         if (s >= S) break;
         bwd[k] = 1.0f;
@@ -804,7 +794,7 @@ kernel void imp_em_hmm_batch_f32(
         const uint start = ub * 128u;
         const uint len = min(128u, M - start);
         const ulong ckpt_base = desc.ckpt_offset + ulong(ub) * ulong(S);
-        for (uint k = 0u; k < 8u; ++k) {
+        for (uint k = 0u; k < MAX_K; ++k) {
             uint s = tid + k * 128u;
             if (s >= S) break;
             f[k] = ckpt_fwd[ckpt_base + ulong(s)];
@@ -814,7 +804,7 @@ kernel void imp_em_hmm_batch_f32(
         // 2a: Recompute block forward states into scratch_fwd / scratch_sum.
         for (uint local = 0u; local < len; ++local) {
             const ulong sc_base = desc.scratch_offset + ulong(local) * ulong(S);
-            for (uint k = 0u; k < 8u; ++k) {
+            for (uint k = 0u; k < MAX_K; ++k) {
                 uint s = tid + k * 128u;
                 if (s >= S) break;
                 scratch_fwd[sc_base + ulong(s)] = f[k];
@@ -828,7 +818,7 @@ kernel void imp_em_hmm_batch_f32(
                 const float shift = ps * inv_s;
                 const float scale = (1.0f - ps) / prev_sum;
                 float f_sum = 0.0f;
-                for (uint k = 0u; k < 8u; ++k) {
+                for (uint k = 0u; k < MAX_K; ++k) {
                     uint s = tid + k * 128u;
                     if (s >= S) break;
                     bool mm = imp_read_mm(packed_mismatches, desc, m, s, M);
@@ -857,7 +847,7 @@ kernel void imp_em_hmm_batch_f32(
             float s_sum = 0.0f;
             float d_sum = 0.0f;
             float b_sum = 0.0f;
-            for (uint k = 0u; k < 8u; ++k) {
+            for (uint k = 0u; k < MAX_K; ++k) {
                 uint s = tid + k * 128u;
                 if (s >= S) break;
                 const float old_f = scratch_fwd[sc_base + ulong(s)];
@@ -893,7 +883,7 @@ kernel void imp_em_hmm_batch_f32(
             }
             if (m > 0u) {
                 const float b_scale = (1.0f - ps) / totals.w;
-                for (uint k = 0u; k < 8u; ++k) {
+                for (uint k = 0u; k < MAX_K; ++k) {
                     uint s = tid + k * 128u;
                     if (s >= S) break;
                     bwd[k] = b_scale * bwd[k] + shift;
@@ -911,9 +901,7 @@ kernel void imp_em_hmm_batch_f32(
     }
 }
 
-// Overlap-Tile parallel EM-HMM kernel (TILE_CORE=256, dynamic TILE_HALO, SUB_LEN=32)
-// with non-negative switch numerator (Option C: eliminates 1 - J/P cancellation).
-kernel void imp_em_hmm_tiled_batch_f32(
+kernel void imp_em_hmm_batch_k3_f32(
     device const ulong* packed_mismatches [[buffer(0)]],
     device const MetalImpEmTrackDesc* tracks [[buffer(1)]],
     device const float* recomb_prob [[buffer(2)]],
@@ -921,13 +909,90 @@ kernel void imp_em_hmm_tiled_batch_f32(
     device float* ckpt_fwd [[buffer(4)]],
     device float* ckpt_sum [[buffer(5)]],
     device float* scratch_fwd [[buffer(6)]],
-    device float2* out_tile_stats_df [[buffer(7)]],
+    device float2* out_stats_df [[buffer(7)]],
     constant MetalImpEmHmmParams& p [[buffer(8)]],
-    uint2 gid [[threadgroup_position_in_grid]],
+    uint track_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_id [[simdgroup_index_in_threadgroup]],
     uint simd_count [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float scratch_sum[128];
+    threadgroup float4 red_buf4[16];
+    imp_em_hmm_batch_impl<3u>(
+        packed_mismatches, tracks, recomb_prob, genetic_dist_cm,
+        ckpt_fwd, ckpt_sum, scratch_fwd, out_stats_df, p,
+        scratch_sum, red_buf4, track_id, tid, simd_lane, simd_id, simd_count);
+}
+
+kernel void imp_em_hmm_batch_k4_f32(
+    device const ulong* packed_mismatches [[buffer(0)]],
+    device const MetalImpEmTrackDesc* tracks [[buffer(1)]],
+    device const float* recomb_prob [[buffer(2)]],
+    device const float* genetic_dist_cm [[buffer(3)]],
+    device float* ckpt_fwd [[buffer(4)]],
+    device float* ckpt_sum [[buffer(5)]],
+    device float* scratch_fwd [[buffer(6)]],
+    device float2* out_stats_df [[buffer(7)]],
+    constant MetalImpEmHmmParams& p [[buffer(8)]],
+    uint track_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float scratch_sum[128];
+    threadgroup float4 red_buf4[16];
+    imp_em_hmm_batch_impl<4u>(
+        packed_mismatches, tracks, recomb_prob, genetic_dist_cm,
+        ckpt_fwd, ckpt_sum, scratch_fwd, out_stats_df, p,
+        scratch_sum, red_buf4, track_id, tid, simd_lane, simd_id, simd_count);
+}
+
+kernel void imp_em_hmm_batch_f32(
+    device const ulong* packed_mismatches [[buffer(0)]],
+    device const MetalImpEmTrackDesc* tracks [[buffer(1)]],
+    device const float* recomb_prob [[buffer(2)]],
+    device const float* genetic_dist_cm [[buffer(3)]],
+    device float* ckpt_fwd [[buffer(4)]],
+    device float* ckpt_sum [[buffer(5)]],
+    device float* scratch_fwd [[buffer(6)]],
+    device float2* out_stats_df [[buffer(7)]],
+    constant MetalImpEmHmmParams& p [[buffer(8)]],
+    uint track_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float scratch_sum[128];
+    threadgroup float4 red_buf4[16];
+    imp_em_hmm_batch_impl<8u>(
+        packed_mismatches, tracks, recomb_prob, genetic_dist_cm,
+        ckpt_fwd, ckpt_sum, scratch_fwd, out_stats_df, p,
+        scratch_sum, red_buf4, track_id, tid, simd_lane, simd_id, simd_count);
+}
+
+// Overlap-Tile parallel EM-HMM kernel (TILE_CORE=256, dynamic TILE_HALO, SUB_LEN=32)
+// with non-negative switch numerator (Option C: eliminates 1 - J/P cancellation).
+template <uint MAX_K>
+inline void imp_em_hmm_tiled_batch_impl(
+    device const ulong* packed_mismatches,
+    device const MetalImpEmTrackDesc* tracks,
+    device const float* recomb_prob,
+    device const float* genetic_dist_cm,
+    device float* ckpt_fwd,
+    device float* ckpt_sum,
+    device float* scratch_fwd,
+    device float2* out_tile_stats_df,
+    constant MetalImpEmHmmParams& p,
+    threadgroup float* scratch_sum,
+    threadgroup float4* red_buf4,
+    uint2 gid,
+    uint tid,
+    uint simd_lane,
+    uint simd_id,
+    uint simd_count
 ) {
     const uint track_id = gid.x;
     const uint tile_id = gid.y;
@@ -936,7 +1001,7 @@ kernel void imp_em_hmm_tiled_batch_f32(
     const MetalImpEmTrackDesc desc = tracks[track_id];
     const uint S = desc.state_count;
     const uint M = p.marker_count;
-    if (S < 2u || S > 1024u || M == 0u) return;
+    if (S < 2u || S > MAX_K * 128u || M == 0u) return;
 
     const uint core_start = tile_id * 256u;
     if (core_start >= M) return;
@@ -951,16 +1016,13 @@ kernel void imp_em_hmm_tiled_batch_f32(
     const ulong tile_scratch_base = desc.scratch_offset + ulong(tile_id) * 32ul * ulong(S);
     const ulong tile_sum_base = (ulong(track_id) * ulong(n_tiles) + ulong(tile_id)) * 8ul;
 
-    threadgroup float scratch_sum[32];
-    threadgroup float4 red_buf4[16];
-
     const float inv_s = 1.0f / float(S);
     const float h_factor = float(S) / float(S - 1u);
     const float error_prob = p.error_prob;
     const float match_prob = p.match_prob;
 
-    float f[8];
-    for (uint k = 0u; k < 8u; ++k) {
+    float f[MAX_K];
+    for (uint k = 0u; k < MAX_K; ++k) {
         uint s = tid + k * 128u;
         if (s >= S) break;
         f[k] = inv_s;
@@ -973,7 +1035,7 @@ kernel void imp_em_hmm_tiled_batch_f32(
         const float shift = ps * inv_s;
         const float scale = (1.0f - ps) / prev_sum;
         float f_sum = 0.0f;
-        for (uint k = 0u; k < 8u; ++k) {
+        for (uint k = 0u; k < MAX_K; ++k) {
             uint s = tid + k * 128u;
             if (s >= S) break;
             bool mm = imp_read_mm(packed_mismatches, desc, m, s, M);
@@ -990,7 +1052,7 @@ kernel void imp_em_hmm_tiled_batch_f32(
         const uint sub_start = core_start + sub * 32u;
         const uint sub_len = min(32u, core_end - sub_start);
         const ulong ckpt_base = tile_ckpt_base + ulong(sub) * ulong(S);
-        for (uint k = 0u; k < 8u; ++k) {
+        for (uint k = 0u; k < MAX_K; ++k) {
             uint s = tid + k * 128u;
             if (s >= S) break;
             ckpt_fwd[ckpt_base + ulong(s)] = f[k];
@@ -1005,7 +1067,7 @@ kernel void imp_em_hmm_tiled_batch_f32(
                 const float shift = ps * inv_s;
                 const float scale = (1.0f - ps) / prev_sum;
                 float f_sum = 0.0f;
-                for (uint k = 0u; k < 8u; ++k) {
+                for (uint k = 0u; k < MAX_K; ++k) {
                     uint s = tid + k * 128u;
                     if (s >= S) break;
                     bool mm = imp_read_mm(packed_mismatches, desc, m, s, M);
@@ -1021,8 +1083,8 @@ kernel void imp_em_hmm_tiled_batch_f32(
     threadgroup_barrier(mem_flags::mem_device);
 
     // 3. Right halo backward warmup.
-    float bwd[8];
-    for (uint k = 0u; k < 8u; ++k) {
+    float bwd[MAX_K];
+    for (uint k = 0u; k < MAX_K; ++k) {
         uint s = tid + k * 128u;
         if (s >= S) break;
         bwd[k] = 1.0f;
@@ -1033,7 +1095,7 @@ kernel void imp_em_hmm_tiled_batch_f32(
             const float ps = recomb_prob[m];
             const float shift = ps * inv_s;
             float b_sum = 0.0f;
-            for (uint k = 0u; k < 8u; ++k) {
+            for (uint k = 0u; k < MAX_K; ++k) {
                 uint s = tid + k * 128u;
                 if (s >= S) break;
                 bool mm = imp_read_mm(packed_mismatches, desc, m, s, M);
@@ -1045,7 +1107,7 @@ kernel void imp_em_hmm_tiled_batch_f32(
             const float total_bwd =
                 imp_tg_reduce_sum_f32(b_sum, red_buf4, simd_lane, simd_id, simd_count);
             const float b_scale = (1.0f - ps) / total_bwd;
-            for (uint k = 0u; k < 8u; ++k) {
+            for (uint k = 0u; k < MAX_K; ++k) {
                 uint s = tid + k * 128u;
                 if (s >= S) break;
                 bwd[k] = b_scale * bwd[k] + shift;
@@ -1063,7 +1125,7 @@ kernel void imp_em_hmm_tiled_batch_f32(
         const uint sub_start = core_start + sub * 32u;
         const uint sub_len = min(32u, core_end - sub_start);
         const ulong ckpt_base = tile_ckpt_base + ulong(sub) * ulong(S);
-        for (uint k = 0u; k < 8u; ++k) {
+        for (uint k = 0u; k < MAX_K; ++k) {
             uint s = tid + k * 128u;
             if (s >= S) break;
             f[k] = ckpt_fwd[ckpt_base + ulong(s)];
@@ -1072,7 +1134,7 @@ kernel void imp_em_hmm_tiled_batch_f32(
 
         for (uint local = 0u; local < sub_len; ++local) {
             const ulong sc_base = tile_scratch_base + ulong(local) * ulong(S);
-            for (uint k = 0u; k < 8u; ++k) {
+            for (uint k = 0u; k < MAX_K; ++k) {
                 uint s = tid + k * 128u;
                 if (s >= S) break;
                 scratch_fwd[sc_base + ulong(s)] = f[k];
@@ -1086,7 +1148,7 @@ kernel void imp_em_hmm_tiled_batch_f32(
                 const float shift = ps * inv_s;
                 const float scale = (1.0f - ps) / prev_sum;
                 float f_sum = 0.0f;
-                for (uint k = 0u; k < 8u; ++k) {
+                for (uint k = 0u; k < MAX_K; ++k) {
                     uint s = tid + k * 128u;
                     if (s >= S) break;
                     bool mm = imp_read_mm(packed_mismatches, desc, m, s, M);
@@ -1114,7 +1176,7 @@ kernel void imp_em_hmm_tiled_batch_f32(
             float s_sum = 0.0f;
             float d_sum = 0.0f;
             float b_sum = 0.0f;
-            for (uint k = 0u; k < 8u; ++k) {
+            for (uint k = 0u; k < MAX_K; ++k) {
                 uint s = tid + k * 128u;
                 if (s >= S) break;
                 const float old_f = scratch_fwd[sc_base + ulong(s)];
@@ -1150,7 +1212,7 @@ kernel void imp_em_hmm_tiled_batch_f32(
             }
             if (m > core_start) {
                 const float b_scale = (1.0f - ps) / totals.w;
-                for (uint k = 0u; k < 8u; ++k) {
+                for (uint k = 0u; k < MAX_K; ++k) {
                     uint s = tid + k * 128u;
                     if (s >= S) break;
                     bwd[k] = b_scale * bwd[k] + shift;
@@ -1166,6 +1228,78 @@ kernel void imp_em_hmm_tiled_batch_f32(
         out_tile_stats_df[out_base + 1ul] = switch_dist_acc;
         out_tile_stats_df[out_base + 2ul] = switch_prob_acc;
     }
+}
+
+kernel void imp_em_hmm_tiled_batch_k3_f32(
+    device const ulong* packed_mismatches [[buffer(0)]],
+    device const MetalImpEmTrackDesc* tracks [[buffer(1)]],
+    device const float* recomb_prob [[buffer(2)]],
+    device const float* genetic_dist_cm [[buffer(3)]],
+    device float* ckpt_fwd [[buffer(4)]],
+    device float* ckpt_sum [[buffer(5)]],
+    device float* scratch_fwd [[buffer(6)]],
+    device float2* out_tile_stats_df [[buffer(7)]],
+    constant MetalImpEmHmmParams& p [[buffer(8)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float scratch_sum[32];
+    threadgroup float4 red_buf4[16];
+    imp_em_hmm_tiled_batch_impl<3u>(
+        packed_mismatches, tracks, recomb_prob, genetic_dist_cm,
+        ckpt_fwd, ckpt_sum, scratch_fwd, out_tile_stats_df, p,
+        scratch_sum, red_buf4, gid, tid, simd_lane, simd_id, simd_count);
+}
+
+kernel void imp_em_hmm_tiled_batch_k4_f32(
+    device const ulong* packed_mismatches [[buffer(0)]],
+    device const MetalImpEmTrackDesc* tracks [[buffer(1)]],
+    device const float* recomb_prob [[buffer(2)]],
+    device const float* genetic_dist_cm [[buffer(3)]],
+    device float* ckpt_fwd [[buffer(4)]],
+    device float* ckpt_sum [[buffer(5)]],
+    device float* scratch_fwd [[buffer(6)]],
+    device float2* out_tile_stats_df [[buffer(7)]],
+    constant MetalImpEmHmmParams& p [[buffer(8)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float scratch_sum[32];
+    threadgroup float4 red_buf4[16];
+    imp_em_hmm_tiled_batch_impl<4u>(
+        packed_mismatches, tracks, recomb_prob, genetic_dist_cm,
+        ckpt_fwd, ckpt_sum, scratch_fwd, out_tile_stats_df, p,
+        scratch_sum, red_buf4, gid, tid, simd_lane, simd_id, simd_count);
+}
+
+kernel void imp_em_hmm_tiled_batch_f32(
+    device const ulong* packed_mismatches [[buffer(0)]],
+    device const MetalImpEmTrackDesc* tracks [[buffer(1)]],
+    device const float* recomb_prob [[buffer(2)]],
+    device const float* genetic_dist_cm [[buffer(3)]],
+    device float* ckpt_fwd [[buffer(4)]],
+    device float* ckpt_sum [[buffer(5)]],
+    device float* scratch_fwd [[buffer(6)]],
+    device float2* out_tile_stats_df [[buffer(7)]],
+    constant MetalImpEmHmmParams& p [[buffer(8)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float scratch_sum[32];
+    threadgroup float4 red_buf4[16];
+    imp_em_hmm_tiled_batch_impl<8u>(
+        packed_mismatches, tracks, recomb_prob, genetic_dist_cm,
+        ckpt_fwd, ckpt_sum, scratch_fwd, out_tile_stats_df, p,
+        scratch_sum, red_buf4, gid, tid, simd_lane, simd_id, simd_count);
 }
 
 struct MetalImpPhaseBaumSampleDesc {
@@ -2816,7 +2950,11 @@ struct JxMetalBed2BitCtx {
     id<MTLComputePipelineState> pso_pcg_step_update_xr_part = nil;
     id<MTLComputePipelineState> pso_pcg_step_finish_beta = nil;
     id<MTLComputePipelineState> pso_pcg_step_update_p = nil;
+    id<MTLComputePipelineState> pso_imp_em_hmm_batch_k3 = nil;
+    id<MTLComputePipelineState> pso_imp_em_hmm_batch_k4 = nil;
     id<MTLComputePipelineState> pso_imp_em_hmm_batch = nil;
+    id<MTLComputePipelineState> pso_imp_em_hmm_tiled_batch_k3 = nil;
+    id<MTLComputePipelineState> pso_imp_em_hmm_tiled_batch_k4 = nil;
     id<MTLComputePipelineState> pso_imp_em_hmm_tiled_batch = nil;
     id<MTLComputePipelineState> pso_imp_phase_baum_single = nil;
     id<MTLComputePipelineState> pso_imp_phase_baum_three_k3 = nil;
@@ -3834,8 +3972,16 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
             id<MTLLibrary> imp_em_lib =
                 [device newLibraryWithSource:imp_em_src options:opts_strict error:&imp_em_err];
             if (imp_em_lib != nil) {
+                ctx->pso_imp_em_hmm_batch_k3 =
+                    make_pso(device, imp_em_lib, "imp_em_hmm_batch_k3_f32", nullptr, 0u);
+                ctx->pso_imp_em_hmm_batch_k4 =
+                    make_pso(device, imp_em_lib, "imp_em_hmm_batch_k4_f32", nullptr, 0u);
                 ctx->pso_imp_em_hmm_batch =
                     make_pso(device, imp_em_lib, "imp_em_hmm_batch_f32", nullptr, 0u);
+                ctx->pso_imp_em_hmm_tiled_batch_k3 =
+                    make_pso(device, imp_em_lib, "imp_em_hmm_tiled_batch_k3_f32", nullptr, 0u);
+                ctx->pso_imp_em_hmm_tiled_batch_k4 =
+                    make_pso(device, imp_em_lib, "imp_em_hmm_tiled_batch_k4_f32", nullptr, 0u);
                 ctx->pso_imp_em_hmm_tiled_batch =
                     make_pso(device, imp_em_lib, "imp_em_hmm_tiled_batch_f32", nullptr, 0u);
                 ctx->pso_imp_phase_baum_single =
@@ -9539,6 +9685,7 @@ int jx_metal_bed2bit_imp_em_hmm_batch(
     const uint32_t block_len = std::min<uint32_t>(128u, marker_count);
     uint64_t total_ckpt_floats = 0ull;
     uint64_t total_scratch_floats = 0ull;
+    uint32_t max_states = 0u;
     std::vector<ImpEmTrackDesc> staged_tracks(track_count);
     for (uint32_t t = 0u; t < track_count; ++t) {
         const uint32_t s = tracks[t].state_count;
@@ -9546,6 +9693,7 @@ int jx_metal_bed2bit_imp_em_hmm_batch(
             write_err(err_buf, err_cap, "imp_em_hmm_batch track state_count out of [2, 1024]");
             return -2;
         }
+        if (s > max_states) max_states = s;
         const uint64_t bits_needed = static_cast<uint64_t>(s) * static_cast<uint64_t>(marker_count);
         const uint64_t words_needed = (bits_needed + 63ull) >> 6;
         if (tracks[t].words_offset > packed_words_len ||
@@ -9577,9 +9725,9 @@ int jx_metal_bed2bit_imp_em_hmm_batch(
             !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_tracks, ctx->cap_imp_em_tracks, tracks_bytes, err_buf, err_cap) ||
             !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_recomb, ctx->cap_imp_em_recomb, marker_bytes, err_buf, err_cap) ||
             !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_dist, ctx->cap_imp_em_dist, marker_bytes, err_buf, err_cap) ||
-            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_ckpt_fwd, ctx->cap_imp_em_ckpt_fwd, ckpt_fwd_bytes, err_buf, err_cap) ||
-            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_ckpt_sum, ctx->cap_imp_em_ckpt_sum, ckpt_sum_bytes, err_buf, err_cap) ||
-            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_scratch_fwd, ctx->cap_imp_em_scratch_fwd, scratch_fwd_bytes, err_buf, err_cap) ||
+            !ensure_private_buffer(ctx->device, ctx->buf_imp_em_ckpt_fwd, ctx->cap_imp_em_ckpt_fwd, ckpt_fwd_bytes, err_buf, err_cap) ||
+            !ensure_private_buffer(ctx->device, ctx->buf_imp_em_ckpt_sum, ctx->cap_imp_em_ckpt_sum, ckpt_sum_bytes, err_buf, err_cap) ||
+            !ensure_private_buffer(ctx->device, ctx->buf_imp_em_scratch_fwd, ctx->cap_imp_em_scratch_fwd, scratch_fwd_bytes, err_buf, err_cap) ||
             !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_out, ctx->cap_imp_em_out, out_bytes, err_buf, err_cap)) {
             return -4;
         }
@@ -9616,7 +9764,13 @@ int jx_metal_bed2bit_imp_em_hmm_batch(
             write_err(err_buf, err_cap, "Metal failed to create compute encoder for imp_em_hmm_batch");
             return -5;
         }
-        [enc setComputePipelineState:ctx->pso_imp_em_hmm_batch];
+        id<MTLComputePipelineState> batch_pso =
+            (max_states <= 384u && ctx->pso_imp_em_hmm_batch_k3 != nil)
+                ? ctx->pso_imp_em_hmm_batch_k3
+            : (max_states <= 512u && ctx->pso_imp_em_hmm_batch_k4 != nil)
+                ? ctx->pso_imp_em_hmm_batch_k4
+                : ctx->pso_imp_em_hmm_batch;
+        [enc setComputePipelineState:batch_pso];
         [enc setBuffer:ctx->buf_imp_em_packed offset:0 atIndex:0];
         [enc setBuffer:ctx->buf_imp_em_tracks offset:0 atIndex:1];
         [enc setBuffer:ctx->buf_imp_em_recomb offset:0 atIndex:2];
@@ -9696,6 +9850,7 @@ int jx_metal_bed2bit_imp_em_hmm_tiled_batch(
     const uint32_t n_tiles = (marker_count + 255u) / 256u;
     uint64_t total_ckpt_floats = 0ull;
     uint64_t total_scratch_floats = 0ull;
+    uint32_t max_states = 0u;
     std::vector<ImpEmTrackDesc> staged_tracks(track_count);
     for (uint32_t t = 0u; t < track_count; ++t) {
         const uint32_t s = tracks[t].state_count;
@@ -9703,6 +9858,7 @@ int jx_metal_bed2bit_imp_em_hmm_tiled_batch(
             write_err(err_buf, err_cap, "imp_em_hmm_tiled_batch track state_count out of [2, 1024]");
             return -2;
         }
+        if (s > max_states) max_states = s;
         const uint64_t bits_needed = static_cast<uint64_t>(s) * static_cast<uint64_t>(marker_count);
         const uint64_t words_needed = (bits_needed + 63ull) >> 6;
         if (tracks[t].words_offset > packed_words_len ||
@@ -9735,9 +9891,9 @@ int jx_metal_bed2bit_imp_em_hmm_tiled_batch(
             !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_tracks, ctx->cap_imp_em_tracks, tracks_bytes, err_buf, err_cap) ||
             !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_recomb, ctx->cap_imp_em_recomb, marker_bytes, err_buf, err_cap) ||
             !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_dist, ctx->cap_imp_em_dist, marker_bytes, err_buf, err_cap) ||
-            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_ckpt_fwd, ctx->cap_imp_em_ckpt_fwd, ckpt_fwd_bytes, err_buf, err_cap) ||
-            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_ckpt_sum, ctx->cap_imp_em_ckpt_sum, ckpt_sum_bytes, err_buf, err_cap) ||
-            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_scratch_fwd, ctx->cap_imp_em_scratch_fwd, scratch_fwd_bytes, err_buf, err_cap) ||
+            !ensure_private_buffer(ctx->device, ctx->buf_imp_em_ckpt_fwd, ctx->cap_imp_em_ckpt_fwd, ckpt_fwd_bytes, err_buf, err_cap) ||
+            !ensure_private_buffer(ctx->device, ctx->buf_imp_em_ckpt_sum, ctx->cap_imp_em_ckpt_sum, ckpt_sum_bytes, err_buf, err_cap) ||
+            !ensure_private_buffer(ctx->device, ctx->buf_imp_em_scratch_fwd, ctx->cap_imp_em_scratch_fwd, scratch_fwd_bytes, err_buf, err_cap) ||
             !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_out, ctx->cap_imp_em_out, out_bytes, err_buf, err_cap)) {
             return -4;
         }
@@ -9775,7 +9931,13 @@ int jx_metal_bed2bit_imp_em_hmm_tiled_batch(
             write_err(err_buf, err_cap, "Metal failed to create compute encoder for imp_em_hmm_tiled_batch");
             return -5;
         }
-        [enc setComputePipelineState:ctx->pso_imp_em_hmm_tiled_batch];
+        id<MTLComputePipelineState> tiled_pso =
+            (max_states <= 384u && ctx->pso_imp_em_hmm_tiled_batch_k3 != nil)
+                ? ctx->pso_imp_em_hmm_tiled_batch_k3
+            : (max_states <= 512u && ctx->pso_imp_em_hmm_tiled_batch_k4 != nil)
+                ? ctx->pso_imp_em_hmm_tiled_batch_k4
+                : ctx->pso_imp_em_hmm_tiled_batch;
+        [enc setComputePipelineState:tiled_pso];
         [enc setBuffer:ctx->buf_imp_em_packed offset:0 atIndex:0];
         [enc setBuffer:ctx->buf_imp_em_tracks offset:0 atIndex:1];
         [enc setBuffer:ctx->buf_imp_em_recomb offset:0 atIndex:2];

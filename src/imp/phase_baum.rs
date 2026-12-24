@@ -9405,7 +9405,8 @@ mod tests {
         };
 
         const MARKERS: usize = 160;
-        for &states in &[73usize, 280usize] {
+        // Cover all three MAX_K template specializations: K=3 (<=384), K=4 (<=512), K=8 (>512).
+        for &states in &[73usize, 280usize, 440usize, 640usize] {
             for &three_track in &[true, false] {
                 let mut rows = Vec::with_capacity(MARKERS);
                 let mut masked0 = vec![0u64; MARKERS.div_ceil(64)];

@@ -5540,7 +5540,7 @@ fn estimate_em_parameters(
         if budget_bytes > marker_overhead_bytes.saturating_add(est_track_bytes) {
             let chunk_samples = (((budget_bytes - marker_overhead_bytes) / est_sample_bytes)
                 as usize)
-                .clamp(1, 64);
+                .clamp(1, MAX_EM_TARGET_SAMPLES);
             let profile = phase_profiling_enabled();
             let em_diag = std::env::var("JANUSX_IMP_EM_DIAG").is_ok_and(|v| v.trim() == "1");
             let switch_diag = hmm::imp_em_switch_diag_enabled();

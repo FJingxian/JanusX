@@ -3910,9 +3910,54 @@ impl BedChunkReader {
 }
 
 // -------- PgenChunkReader --------
+enum PgenChunkBackend {
+    Pgen(crate::pgen::PgenReader),
+    ResidentPackedBed(std::sync::Arc<crate::gload::ResidentPackedBed>),
+}
+
+impl PgenChunkBackend {
+    fn read_source_block_f32(
+        &mut self,
+        source_start: usize,
+        requested: usize,
+        n_samples_full: usize,
+        out: &mut [f32],
+    ) -> Result<usize, String> {
+        match self {
+            Self::Pgen(reader) => reader.read_source_block_f32(source_start, requested, out),
+            Self::ResidentPackedBed(resident) => {
+                let bytes = resident
+                    .packed_bed_bytes()
+                    .ok_or_else(|| "resident packed BED payload is unavailable".to_string())?;
+                let bytes_per_snp = n_samples_full.div_ceil(4);
+                let available = resident.n_snps.saturating_sub(source_start);
+                let rows = requested.min(available);
+                for row in 0..rows {
+                    let start = (source_start + row)
+                        .checked_mul(bytes_per_snp)
+                        .ok_or_else(|| "resident packed BED offset overflow".to_string())?;
+                    let end = start
+                        .checked_add(bytes_per_snp)
+                        .ok_or_else(|| "resident packed BED offset overflow".to_string())?;
+                    let row_bytes = bytes.get(start..end).ok_or_else(|| {
+                        format!(
+                            "resident packed BED row {} out of bounds (len={})",
+                            source_start + row,
+                            bytes.len()
+                        )
+                    })?;
+                    let dst = &mut out[row * n_samples_full..(row + 1) * n_samples_full];
+                    crate::pgen::decode_bed_row_to_values(row_bytes, n_samples_full, dst);
+                }
+                Ok(rows)
+            }
+        }
+    }
+}
+
 #[pyclass]
 pub struct PgenChunkReader {
-    reader: crate::pgen::PgenReader,
+    reader: PgenChunkBackend,
     sites: std::sync::Mutex<core::BimChunkReader>,
     next_row: usize,
     n_samples_full: usize,
@@ -3926,6 +3971,79 @@ pub struct PgenChunkReader {
     het_threshold: f32,
     preserve_alt_orientation: bool,
     sites_checked: bool,
+}
+
+impl PgenChunkReader {
+    fn next_chunk_raw(
+        &mut self,
+        chunk_size: usize,
+    ) -> Result<Option<(usize, Vec<f32>, Vec<SiteInfo>)>, String> {
+        if chunk_size == 0 {
+            return Err("chunk_size must be > 0".to_string());
+        }
+        if self.sample_indices.is_empty() {
+            return Ok(None);
+        }
+        if self.next_row >= self.n_snps {
+            if !self.sites_checked {
+                self.sites
+                    .lock()
+                    .map_err(|_| "PGEN site reader lock is poisoned".to_string())?
+                    .ensure_exhausted(self.n_snps)?;
+                self.sites_checked = true;
+            }
+            return Ok(None);
+        }
+        let n_selected = self.sample_indices.len();
+        let mut data = Vec::with_capacity(chunk_size.saturating_mul(n_selected));
+        let mut sites = Vec::with_capacity(chunk_size);
+        while sites.len() < chunk_size && self.next_row < self.n_snps {
+            let source_start = self.next_row;
+            let requested = (chunk_size - sites.len()).min(self.n_snps - source_start);
+            let mut raw = vec![0.0f32; requested.saturating_mul(self.n_samples_full)];
+            let rows = self.reader.read_source_block_f32(
+                source_start,
+                requested,
+                self.n_samples_full,
+                &mut raw,
+            )?;
+            if rows == 0 {
+                break;
+            }
+            let source_sites = self
+                .sites
+                .lock()
+                .map_err(|_| "PGEN site reader lock is poisoned".to_string())?
+                .read_range(source_start, source_start + rows)?;
+            self.next_row = source_start + rows;
+
+            for row in 0..rows {
+                let raw_row = &raw[row * self.n_samples_full..(row + 1) * self.n_samples_full];
+                let start = data.len();
+                data.extend(self.sample_indices.iter().map(|&sample| raw_row[sample]));
+                let mut site = source_sites[row].clone();
+                let keep = process_bed_chunk_row(
+                    &mut data[start..],
+                    &mut site,
+                    self.maf,
+                    self.miss,
+                    self.fill_missing,
+                    self.apply_het_filter,
+                    self.het_threshold,
+                    self.preserve_alt_orientation,
+                );
+                if keep {
+                    sites.push(SiteInfo::from(site));
+                } else {
+                    data.truncate(start);
+                }
+            }
+        }
+        if sites.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((n_selected, data, sites)))
+    }
 }
 
 #[pymethods]
@@ -3955,14 +4073,37 @@ impl PgenChunkReader {
     ) -> PyResult<Self> {
         validate_additive_model(model.as_deref(), "model")?;
         let normalized = crate::pgen::normalize_pgen_prefix(&prefix);
+        let pgen_source = format!("{normalized}.pgen");
         let all_sample_ids =
             crate::pgen::read_psam_iids(&normalized).map_err(PyRuntimeError::new_err)?;
         let n_samples_full = all_sample_ids.len();
-        let n_snps = crate::pgen::count_pgen_variants(&normalized, n_samples_full)
-            .map_err(PyRuntimeError::new_err)?;
-        let pgen_path = PathBuf::from(format!("{normalized}.pgen"));
-        let reader = crate::pgen::PgenReader::open(&pgen_path, n_samples_full, n_snps)
-            .map_err(PyRuntimeError::new_err)?;
+        let (n_snps, reader) = if let Some(resident) =
+            crate::gload::lookup_resident_packed_bed(&pgen_source)
+                .filter(|entry| entry.n_samples_full == n_samples_full)
+        {
+            if let Some(pgen_reader) = resident
+                .open_pgen_reader()
+                .map_err(PyRuntimeError::new_err)?
+            {
+                (resident.n_snps, PgenChunkBackend::Pgen(pgen_reader))
+            } else if resident.packed_bed_bytes().is_some() {
+                (resident.n_snps, PgenChunkBackend::ResidentPackedBed(resident))
+            } else {
+                let n_snps = crate::pgen::count_pgen_variants(&normalized, n_samples_full)
+                    .map_err(PyRuntimeError::new_err)?;
+                let pgen_path = PathBuf::from(&pgen_source);
+                let disk_reader = crate::pgen::PgenReader::open(&pgen_path, n_samples_full, n_snps)
+                    .map_err(PyRuntimeError::new_err)?;
+                (n_snps, PgenChunkBackend::Pgen(disk_reader))
+            }
+        } else {
+            let n_snps = crate::pgen::count_pgen_variants(&normalized, n_samples_full)
+                .map_err(PyRuntimeError::new_err)?;
+            let pgen_path = PathBuf::from(&pgen_source);
+            let disk_reader = crate::pgen::PgenReader::open(&pgen_path, n_samples_full, n_snps)
+                .map_err(PyRuntimeError::new_err)?;
+            (n_snps, PgenChunkBackend::Pgen(disk_reader))
+        };
         let (sample_indices, selected_sample_ids) =
             build_sample_selection(&all_sample_ids, sample_ids, sample_indices)
                 .map_err(PyRuntimeError::new_err)?;
@@ -3975,7 +4116,7 @@ impl PgenChunkReader {
         Ok(Self {
             reader,
             sites: std::sync::Mutex::new(
-                core::BimChunkReader::open(&normalized).map_err(PyRuntimeError::new_err)?,
+                core::BimChunkReader::open(&pgen_source).map_err(PyRuntimeError::new_err)?,
             ),
             next_row: 0,
             n_samples_full,
@@ -4015,67 +4156,11 @@ impl PgenChunkReader {
         if chunk_size == 0 {
             return Err(PyValueError::new_err("chunk_size must be > 0"));
         }
-        if self.sample_indices.is_empty() {
+        let Some((n_selected, data, sites)) =
+            self.next_chunk_raw(chunk_size).map_err(PyRuntimeError::new_err)?
+        else {
             return Ok(None);
-        }
-        if self.next_row >= self.n_snps {
-            if !self.sites_checked {
-                self.sites
-                    .lock()
-                    .map_err(|_| PyRuntimeError::new_err("PGEN site reader lock is poisoned"))?
-                    .ensure_exhausted(self.n_snps)
-                    .map_err(PyRuntimeError::new_err)?;
-                self.sites_checked = true;
-            }
-            return Ok(None);
-        }
-        let n_selected = self.sample_indices.len();
-        let mut data = Vec::with_capacity(chunk_size.saturating_mul(n_selected));
-        let mut sites = Vec::with_capacity(chunk_size);
-        while sites.len() < chunk_size && self.next_row < self.n_snps {
-            let source_start = self.next_row;
-            let requested = (chunk_size - sites.len()).min(self.n_snps - source_start);
-            let mut raw = vec![0.0f32; requested.saturating_mul(self.n_samples_full)];
-            let rows = self
-                .reader
-                .read_source_block_f32(source_start, requested, &mut raw)
-                .map_err(PyRuntimeError::new_err)?;
-            if rows == 0 {
-                break;
-            }
-            let source_sites = self
-                .sites
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("PGEN site reader lock is poisoned"))?
-                .read_range(source_start, source_start + rows)
-                .map_err(PyRuntimeError::new_err)?;
-            self.next_row = source_start + rows;
-
-            for row in 0..rows {
-                let raw_row = &raw[row * self.n_samples_full..(row + 1) * self.n_samples_full];
-                let start = data.len();
-                data.extend(self.sample_indices.iter().map(|&sample| raw_row[sample]));
-                let mut site = source_sites[row].clone();
-                let keep = process_bed_chunk_row(
-                    &mut data[start..],
-                    &mut site,
-                    self.maf,
-                    self.miss,
-                    self.fill_missing,
-                    self.apply_het_filter,
-                    self.het_threshold,
-                    self.preserve_alt_orientation,
-                );
-                if keep {
-                    sites.push(SiteInfo::from(site));
-                } else {
-                    data.truncate(start);
-                }
-            }
-        }
-        if sites.is_empty() {
-            return Ok(None);
-        }
+        };
         let mat = Array2::from_shape_vec((sites.len(), n_selected), data)
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         #[allow(deprecated)]
@@ -11805,5 +11890,91 @@ mod tests {
         );
         assert!(subset_keep);
         assert!(subset_flip);
+    }
+
+    #[test]
+    fn pgen_chunk_reader_uses_resident_snapshot_when_disk_changes() {
+        pyo3::Python::initialize();
+        let dir = std::env::temp_dir().join(format!(
+            "janusx_pgen_chunk_reader_resident_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let prefix = dir.join("toy");
+        let prefix_str = prefix.to_string_lossy().to_string();
+
+        // Write a valid 2-SNP, 4-sample PLINK 2 PGEN (mode 0x10) + PVAR + PSAM dataset.
+        let n_samples = 4usize;
+        let n_snps = 2usize;
+        let bps = n_samples.div_ceil(4);
+        std::fs::write(format!("{prefix_str}.psam"), "#IID\nS1\nS2\nS3\nS4\n")
+            .expect("write psam");
+        std::fs::write(
+            format!("{prefix_str}.pvar"),
+            "#CHROM\tPOS\tID\tREF\tALT\n1\t100\trs1\tA\tG\n1\t200\trs2\tC\tT\n",
+        )
+        .expect("write pvar");
+        let mut meta = vec![0u8; n_snps.div_ceil(2)];
+        meta.resize(n_snps.div_ceil(2) + n_snps, bps as u8);
+        let data_offset = (12 + 8 + meta.len()) as u64;
+        let mut pgen = Vec::new();
+        pgen.extend_from_slice(&[0x6C, 0x1B, 0x10]);
+        pgen.extend_from_slice(&(n_snps as u32).to_le_bytes());
+        pgen.extend_from_slice(&(n_samples as u32).to_le_bytes());
+        pgen.push(0);
+        pgen.extend_from_slice(&data_offset.to_le_bytes());
+        pgen.extend_from_slice(&meta);
+        // Row 0: categories [0, 1, 2, 0] -> dosages [0.0, 1.0, 2.0, 0.0]
+        pgen.push(0u8 | (1u8 << 2) | (2u8 << 4) | (0u8 << 6));
+        // Row 1: categories [2, 2, 1, 0] -> dosages [2.0, 2.0, 1.0, 0.0]
+        pgen.push(2u8 | (2u8 << 2) | (1u8 << 4) | (0u8 << 6));
+        std::fs::write(format!("{prefix_str}.pgen"), &pgen).expect("write pgen");
+
+        let pgen_path = dir.join("toy.pgen");
+        let pvar_path = dir.join("toy.pvar");
+
+        let (entry, token) =
+            crate::gload::load_resident_packed_bed(&prefix_str, 1).expect("preload PGEN resident");
+        assert!(entry.open_pgen_reader().expect("open resident").is_some());
+
+        // Overwrite on-disk .pgen and .pvar with invalid bytes to prove
+        // PgenChunkReader serves from the in-memory resident snapshot.
+        std::fs::write(&pgen_path, b"CORRUPT_PGEN_BYTES").expect("corrupt disk pgen");
+        std::fs::write(&pvar_path, b"CORRUPT_PVAR_BYTES").expect("corrupt disk pvar");
+
+        let mut reader = super::PgenChunkReader::new(
+            prefix_str.clone(),
+            Some(0.0),
+            Some(1.0),
+            Some(false),
+            None,
+            None,
+            Some("add".to_string()),
+            Some(1.0),
+            Some(true),
+        )
+        .expect("PgenChunkReader should open from resident snapshot");
+        assert_eq!(reader.n_snps(), 2);
+        assert_eq!(reader.n_samples(), 4);
+
+        let (n_selected, data, sites) = reader
+            .next_chunk_raw(4)
+            .expect("read resident chunk")
+            .expect("expected 2 SNPs");
+        assert_eq!(n_selected, 4);
+        assert_eq!(data, vec![0.0, 1.0, 2.0, 0.0, 2.0, 2.0, 1.0, 0.0]);
+        assert_eq!(sites.len(), 2);
+        assert_eq!(sites[0].snp, "rs1");
+        assert_eq!(sites[1].snp, "rs2");
+        assert!(reader.next_chunk_raw(4).expect("eof chunk").is_none());
+
+        drop(reader);
+        drop(entry);
+        crate::gload::clear_resident_packed_bed(Some(token));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -228,12 +228,29 @@ def _gs_file_input_grm_cache_candidates(
     outdir: Path,
     *,
     prefix_name: str,
+    source_path: Path | None = None,
 ) -> list[Path]:
-    # File-input GS first materializes a PLINK BED cache. The shared cache
-    # naming keeps a ".bed" source tag so BED and PGEN inputs cannot collide.
-    return sorted(
-        outdir.glob(f"~{prefix_name}.bed.maf*.geno*.snp0.cGRM.npy")
+    from janusx.gfreader.gfreader import resolve_validated_genotype_cache
+    from janusx.script._common.grmio import grm_cache_prefix_with_params
+
+    src_path = Path(source_path) if source_path is not None else (outdir / f"{prefix_name}.txt")
+    cache_info = resolve_validated_genotype_cache(
+        str(src_path),
+        snps_only=False,
+        force_kind="txt",
+        cache_dir=str(outdir),
     )
+    if cache_info is None or not cache_info.get("valid"):
+        return []
+    grm_prefix = grm_cache_prefix_with_params(
+        str(cache_info["cache_path"]),
+        maf=0.02,
+        geno=0.05,
+        snps_only=False,
+        cache_dir=str(outdir),
+    )
+    grm_path = Path(f"{grm_prefix}.cGRM.npy")
+    return [grm_path] if grm_path.is_file() else []
 
 
 def find_gs_summary(outdir: Path, prefix_name: str) -> Path:
@@ -957,7 +974,10 @@ def validate_gs_file_input_debug_outputs(
     prefix_name: str,
     trait_name: str,
     expected_models: Iterable[str] | None = None,
+    source_path: Path | None = None,
 ) -> Path:
+    from janusx.gfreader.gfreader import resolve_validated_genotype_cache
+
     summary_path = validate_gs_output_basics(outdir, prefix_name=prefix_name, trait_name=trait_name)
     if expected_models is None:
         expected_model_names = ["BLUP", "BayesA", "BayesB", "BayesC"]
@@ -969,13 +989,35 @@ def validate_gs_file_input_debug_outputs(
             fail(f"Unsupported GS model expectation: {method_name!r}")
         validate_text_effect_artifact(summary_path, method_name=method_name, expected_rows=None)
 
+    src_path = Path(source_path) if source_path is not None else (outdir / f"{prefix_name}.txt")
+    cache_info = resolve_validated_genotype_cache(
+        str(src_path),
+        snps_only=False,
+        force_kind="txt",
+        cache_dir=str(outdir),
+    )
+    if cache_info is None:
+        fail(f"Expected GS file-input source for cache validation is missing: {src_path}")
     require_file(
-        outdir / f"~{prefix_name}.snp0.bed",
+        Path(str(cache_info["cache_path"])),
         "Expected GS file-input cached PLINK BED is missing.",
     )
+    require_file(
+        Path(str(cache_info["meta_path"])),
+        "Expected GS file-input genotype cache signature JSON is missing.",
+    )
+    if not cache_info.get("valid"):
+        fail(
+            "Expected GS file-input cached PLINK BED failed signature validation: "
+            f"{cache_info['cache_path']}"
+        )
     require_any_file(
         "Unified GS/GWAS GRM cache missing for file-input route.",
-        _gs_file_input_grm_cache_candidates(outdir, prefix_name=prefix_name),
+        _gs_file_input_grm_cache_candidates(
+            outdir,
+            prefix_name=prefix_name,
+            source_path=src_path,
+        ),
     )
     require_no_matching_files(
         outdir,
@@ -1494,6 +1536,7 @@ def run_gs_file_suite(
         outdir,
         prefix_name=SIM_TXT_PREFIX_NAME,
         trait_name=TRAIT_NAME,
+        source_path=txt_matrix,
     )
     if postgs_enabled:
         run(["jx", "postgs", "-json", str(gs_summary), "-o", str(outdir / SIM_TXT_PREFIX_NAME)])

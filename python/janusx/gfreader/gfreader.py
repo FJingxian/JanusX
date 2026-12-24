@@ -1,5 +1,8 @@
-from typing import Union
+from typing import Any, Union
+import errno
 import gzip
+import hashlib
+import json
 import os
 import re
 import warnings
@@ -435,6 +438,9 @@ def _link_or_copy(src: str, dst: str) -> None:
     shutil.copy2(src, dst)
 
 
+_GENOTYPE_CACHE_VERSION = 2
+
+
 def _cache_prefix(prefix: str, cache_dir: Union[str, None] = None) -> str:
     base = os.path.basename(prefix)
     if base.startswith("~"):
@@ -445,7 +451,323 @@ def _cache_prefix(prefix: str, cache_dir: Union[str, None] = None) -> str:
         return os.path.join(cache_dir, f"~{bare}")
     if base.startswith("~"):
         return prefix
-    return os.path.join(os.path.dirname(prefix), f"~{base}")
+    return os.path.join(os.path.dirname(prefix), f"~{bare}")
+
+
+def _source_cache_key(
+    source_path: str,
+    *,
+    source_label: str,
+    snps_only: bool,
+    preserve_phase: bool,
+    cache_format: str,
+) -> str:
+    real_src = os.path.realpath(str(source_path))
+    payload = (
+        f"v{_GENOTYPE_CACHE_VERSION}|{real_src}|{str(source_label).upper()}|"
+        f"{str(cache_format).lower()}|snp{int(bool(snps_only))}|"
+        f"phase{int(bool(preserve_phase))}"
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
+def _cache_meta_path(cache_prefix: str) -> str:
+    low = str(cache_prefix).lower()
+    if low.endswith(".pgen"):
+        base = str(cache_prefix)[:-5]
+    elif low.endswith(".bed"):
+        base = str(cache_prefix)[:-4]
+    else:
+        base = str(cache_prefix)
+    return f"{base}.jxcache.json"
+
+
+_FILE_SAMPLE_SIDECAR_SUFFIXES_BIN: tuple[str, ...] = (".bin.id", ".id", ".fam")
+_FILE_SAMPLE_SIDECAR_SUFFIXES_DEFAULT: tuple[str, ...] = (".id", ".fam")
+_FILE_SITE_SIDECAR_SUFFIXES_BIN: tuple[str, ...] = (
+    ".bin.site",
+    ".bsite",
+    ".site",
+    ".site.tsv",
+    ".site.txt",
+    ".site.csv",
+    ".sites.tsv",
+    ".sites.txt",
+    ".sites.csv",
+    ".bim",
+)
+_FILE_SITE_SIDECAR_SUFFIXES_DEFAULT: tuple[str, ...] = (
+    ".site",
+    ".site.tsv",
+    ".site.txt",
+    ".site.csv",
+    ".sites.tsv",
+    ".sites.txt",
+    ".sites.csv",
+    ".bim",
+)
+
+
+def _collect_source_companion_meta(
+    source_path: str,
+    *,
+    source_label: str,
+) -> list[dict[str, Any]]:
+    source_upper = str(source_label).upper()
+    low = str(source_path).lower()
+    if source_upper not in {"TXT", "NPY", "BIN"} and not low.endswith(
+        (".txt", ".tsv", ".csv", ".npy", ".bin")
+    ):
+        return []
+    is_bin = source_upper == "BIN" or low.endswith(".bin")
+    id_suffixes = (
+        _FILE_SAMPLE_SIDECAR_SUFFIXES_BIN
+        if is_bin
+        else _FILE_SAMPLE_SIDECAR_SUFFIXES_DEFAULT
+    )
+    site_suffixes = (
+        _FILE_SITE_SIDECAR_SUFFIXES_BIN
+        if is_bin
+        else _FILE_SITE_SIDECAR_SUFFIXES_DEFAULT
+    )
+    prefixes: list[str] = []
+    for candidate_src in (os.path.abspath(str(source_path)), os.path.realpath(str(source_path))):
+        base_prefix = _strip_known_suffix(candidate_src)
+        if base_prefix and base_prefix not in prefixes:
+            prefixes.append(base_prefix)
+
+    companions: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for role, suffixes in (("sample_id", id_suffixes), ("site", site_suffixes)):
+        for suf in suffixes:
+            for base_prefix in prefixes:
+                cand = f"{base_prefix}{suf}"
+                if not os.path.isfile(cand):
+                    continue
+                real_cand = os.path.realpath(cand)
+                key = (role, real_cand)
+                if key in seen:
+                    continue
+                seen.add(key)
+                st = os.stat(cand)
+                companions.append(
+                    {
+                        "role": role,
+                        "suffix": suf,
+                        "realpath": real_cand,
+                        "size": int(st.st_size),
+                        "mtime_ns": int(st.st_mtime_ns),
+                    }
+                )
+    return companions
+
+
+def _build_source_cache_meta(
+    source_path: str,
+    *,
+    source_label: str,
+    snps_only: bool,
+    preserve_phase: bool,
+    cache_format: str,
+) -> dict[str, Any]:
+    st = os.stat(source_path)
+    return {
+        "version": _GENOTYPE_CACHE_VERSION,
+        "source_realpath": os.path.realpath(str(source_path)),
+        "source_format": str(source_label).upper(),
+        "source_size": int(st.st_size),
+        "source_mtime_ns": int(st.st_mtime_ns),
+        "snps_only": bool(snps_only),
+        "preserve_phase": bool(preserve_phase),
+        "cache_format": str(cache_format).lower(),
+        "companions": _collect_source_companion_meta(
+            source_path,
+            source_label=source_label,
+        ),
+    }
+
+
+def _is_cache_resource_error(exc: Exception) -> bool:
+    if _looks_like_permission_error(exc):
+        return True
+    if isinstance(exc, OSError):
+        err_no = getattr(exc, "errno", None)
+        if err_no in {
+            errno.EACCES,
+            errno.EPERM,
+            errno.EROFS,
+            errno.ENOSPC,
+            getattr(errno, "EDQUOT", -1),
+        }:
+            return True
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "no space left on device",
+            "read-only file system",
+            "disk quota exceeded",
+            "permission denied",
+            "operation not permitted",
+        )
+    )
+
+
+def _canonical_cache_source_label(source_label: str, source_path: str) -> str:
+    label = str(source_label).strip().upper()
+    low = str(source_path).lower()
+    if label in {"VCF", "HMP", "NPY", "BIN"}:
+        return label
+    if low.endswith(".npy"):
+        return "NPY"
+    if low.endswith(".bin"):
+        return "BIN"
+    return label or "TXT"
+
+
+def _genotype_cache_prefix_candidates(
+    prefix: str,
+    source_path: str,
+    *,
+    source_label: str,
+    snps_only: bool,
+    cache_dir: Union[str, None] = None,
+    create_auto_dir: bool = False,
+) -> tuple[list[str], Union[str, None]]:
+    """
+    Build ordered cache prefix candidates shared by both cache creation and
+    read-only cache lookup (primary source dir, then JANUSX_CACHE_DIR or the
+    automatic system temp cache directory).
+    """
+    canonical_label = _canonical_cache_source_label(source_label, source_path)
+
+    def _make_prefix(target_dir: Union[str, None]) -> str:
+        if canonical_label == "VCF":
+            return _vcf_cache_prefix(
+                prefix,
+                snps_only=bool(snps_only),
+                cache_dir=target_dir,
+                source_path=source_path,
+            )
+        return _cli_source_cache_prefix(
+            prefix,
+            source_path,
+            source_label=canonical_label,
+            snps_only=bool(snps_only),
+            cache_dir=target_dir,
+        )
+
+    if cache_dir is not None:
+        return [_make_prefix(cache_dir)], cache_dir
+
+    candidates = [_make_prefix(None)]
+    env_cache_dir = _cache_dir_from_env()
+    if env_cache_dir:
+        fallback_dir: Union[str, None] = env_cache_dir
+    else:
+        fallback_dir = os.path.join(tempfile.gettempdir(), "janusx_cache")
+        if create_auto_dir:
+            os.makedirs(fallback_dir, mode=0o755, exist_ok=True)
+    fallback_prefix = _make_prefix(fallback_dir)
+    if fallback_prefix not in candidates:
+        candidates.append(fallback_prefix)
+    return candidates, fallback_dir
+
+
+def resolve_validated_genotype_cache(
+    path_or_prefix: str,
+    *,
+    snps_only: bool = True,
+    force_kind: Union[str, None] = None,
+    cache_dir: Union[str, None] = None,
+) -> Union[dict[str, Any], None]:
+    """
+    Read-only authoritative lookup for JanusX-managed genotype caches.
+
+    Returns a descriptor dict for cacheable inputs (VCF/HMP/TXT/NPY/BIN) or
+    None for inputs that do not use a converted PLINK cache (e.g. PLINK).
+    The `valid` flag is True only when both the cache files are complete and
+    the `.jxcache.json` signature matches the current source and companions.
+    """
+    kind, prefix, src_path = _resolve_input(path_or_prefix, force_kind=force_kind)
+    if kind not in {"vcf", "hmp", "txt", "npy", "bin"} or not src_path or not os.path.isfile(src_path):
+        return None
+
+    source_label = _canonical_cache_source_label(kind.upper(), src_path)
+    use_pgen = source_label in {"VCF", "HMP"}
+    preserve_phase = source_label == "VCF"
+    cache_format = "pgen" if use_pgen else "bed"
+    expected_meta = _build_source_cache_meta(
+        src_path,
+        source_label=source_label,
+        snps_only=bool(snps_only),
+        preserve_phase=preserve_phase,
+        cache_format=cache_format,
+    )
+    dedup_candidates, _ = _genotype_cache_prefix_candidates(
+        prefix,
+        src_path,
+        source_label=source_label,
+        snps_only=bool(snps_only),
+        cache_dir=cache_dir,
+        create_auto_dir=False,
+    )
+
+    def _descriptor(cp: str, *, valid: bool) -> dict[str, Any]:
+        if use_pgen:
+            pvar_path = (
+                f"{cp}.pvar.zst"
+                if os.path.isfile(f"{cp}.pvar.zst")
+                else f"{cp}.pvar"
+            )
+            files = [f"{cp}.pgen", pvar_path, f"{cp}.psam"]
+            cache_path = f"{cp}.pgen"
+        else:
+            files = [f"{cp}.bed", f"{cp}.bim", f"{cp}.fam"]
+            cache_path = f"{cp}.bed"
+        return {
+            "kind": kind,
+            "source_path": src_path,
+            "cache_format": cache_format,
+            "cache_prefix": cp,
+            "cache_path": cache_path,
+            "meta_path": _cache_meta_path(cp),
+            "files": files,
+            "valid": bool(valid),
+        }
+
+    for cp in dedup_candidates:
+        meta_path = _cache_meta_path(cp)
+        complete = _is_pgen_prefix(f"{cp}.pgen") if use_pgen else _is_bed_prefix(cp)
+        if complete and _read_cache_meta(meta_path) == expected_meta:
+            return _descriptor(cp, valid=True)
+
+    return _descriptor(dedup_candidates[0], valid=False)
+
+
+def _read_cache_meta(meta_path: str) -> Union[dict[str, Any], None]:
+    if not os.path.isfile(meta_path):
+        return None
+    try:
+        with open(meta_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _write_cache_meta_atomic(meta_path: str, meta: dict[str, Any]) -> None:
+    tmp_path = f"{meta_path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, sort_keys=True)
+        os.replace(tmp_path, meta_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def _vcf_cache_prefix(
@@ -455,16 +777,48 @@ def _vcf_cache_prefix(
     maf: Union[float, None] = None,
     missing_rate: Union[float, None] = None,
     cache_dir: Union[str, None] = None,
+    source_path: Union[str, None] = None,
 ) -> str:
     """
     VCF->PLINK cache prefix.
-    Keep source-cache independent from runtime maf/missing filters, but include
-    SNP-only mode to avoid cache-mode stickiness across runs.
+    Keep source-cache independent from runtime maf/missing filters, while
+    disambiguating source path, format, SNP-only mode, and cache policy.
     """
     mode_tag = ".snp1" if bool(snps_only) else ".snp0"
     _ = maf
     _ = missing_rate
-    return f"{_cache_prefix(prefix, cache_dir=cache_dir)}{mode_tag}"
+    base = f"{_cache_prefix(prefix, cache_dir=cache_dir)}{mode_tag}"
+    if source_path is not None:
+        key = _source_cache_key(
+            source_path,
+            source_label="VCF",
+            snps_only=bool(snps_only),
+            preserve_phase=True,
+            cache_format="pgen",
+        )
+        return f"{base}.{key}"
+    return base
+
+
+def _cli_source_cache_prefix(
+    prefix: str,
+    source_path: str,
+    *,
+    source_label: str,
+    snps_only: bool = False,
+    cache_dir: Union[str, None] = None,
+) -> str:
+    source_upper = _canonical_cache_source_label(source_label, source_path)
+    use_pgen = source_upper in {"VCF", "HMP"}
+    mode_tag = ".snp1" if bool(snps_only) else ".snp0"
+    key = _source_cache_key(
+        source_path,
+        source_label=source_upper,
+        snps_only=bool(snps_only),
+        preserve_phase=(source_upper == "VCF"),
+        cache_format=("pgen" if use_pgen else "bed"),
+    )
+    return f"{_cache_prefix(prefix, cache_dir=cache_dir)}{mode_tag}.{key}"
 
 
 def _cache_lock(lock_key: str, timeout_s: float = 7200.0, poll_s: float = 0.2):
@@ -906,30 +1260,16 @@ def _convert_genotypes_pgen_cache(
     snps_only: bool,
     preserve_phase: bool,
 ) -> None:
-    try:
-        convert_genotypes(
-            source_path,
-            cache_prefix,
-            out_fmt="pgen",
-            threads=int(threads),
-            snps_only=bool(snps_only),
-            preserve_alt_orientation=True,
-            preserve_phase=bool(preserve_phase),
-            compress_pvar=True,
-        )
-    except TypeError as ex:
-        msg = str(ex).lower()
-        if ("keyword" not in msg) and ("argument" not in msg) and ("unexpected" not in msg):
-            raise
-        # Backward compatibility with older compiled extensions that do not yet
-        # expose preserve_alt_orientation / preserve_phase / compress_pvar.
-        convert_genotypes(
-            source_path,
-            cache_prefix,
-            out_fmt="pgen",
-            threads=int(threads),
-            snps_only=bool(snps_only),
-        )
+    convert_genotypes(
+        source_path,
+        cache_prefix,
+        out_fmt="pgen",
+        threads=int(threads),
+        snps_only=bool(snps_only),
+        preserve_alt_orientation=True,
+        preserve_phase=bool(preserve_phase),
+        compress_pvar=True,
+    )
 
 
 def _ensure_plink_cache_from_source_at(
@@ -942,8 +1282,17 @@ def _ensure_plink_cache_from_source_at(
     threads: int = 0,
 ) -> str:
     eff_threads = 0 if threads is None else max(0, int(threads))
-    source_upper = str(source_label).upper()
+    source_upper = _canonical_cache_source_label(source_label, source_path)
     use_pgen = source_upper in {"VCF", "HMP"}
+    preserve_phase = source_upper == "VCF"
+    expected_meta = _build_source_cache_meta(
+        source_path,
+        source_label=source_upper,
+        snps_only=bool(snps_only),
+        preserve_phase=preserve_phase,
+        cache_format=("pgen" if use_pgen else "bed"),
+    )
+    meta_path = _cache_meta_path(cache_prefix)
     if use_pgen:
         pgen_path = f"{cache_prefix}.pgen"
         pvar_candidates = (f"{cache_prefix}.pvar.zst", f"{cache_prefix}.pvar")
@@ -952,6 +1301,7 @@ def _ensure_plink_cache_from_source_at(
             any_pgen_file = (
                 os.path.exists(pgen_path)
                 or os.path.exists(psam_path)
+                or os.path.exists(meta_path)
                 or any(os.path.exists(p) for p in pvar_candidates)
             )
             if any_pgen_file:
@@ -962,65 +1312,34 @@ def _ensure_plink_cache_from_source_at(
                         "Removing cache files and rebuilding."
                     )
                 else:
-                    pvar_existing = next((p for p in pvar_candidates if os.path.isfile(p)), None)
-                    src_mtime = os.path.getmtime(source_path)
-                    cache_mtime = min(
-                        os.path.getmtime(p)
-                        for p in (pgen_path, pvar_existing, psam_path)
-                        if p is not None
-                    )
-                    if cache_mtime >= src_mtime:
+                    cached_meta = _read_cache_meta(meta_path)
+                    if cached_meta == expected_meta:
                         return pgen_path
                     rebuild_reason = (
-                        f"Detected stale {source_label} PGEN cache for '{prefix}': cache files are older than "
-                        f"source '{source_path}'. Removing and rebuilding."
+                        f"Detected stale or mismatched {source_label} PGEN cache for '{prefix}' "
+                        f"(source '{source_path}'). Removing and rebuilding."
                     )
                 if rebuild_reason is not None:
                     warnings.warn(rebuild_reason, RuntimeWarning, stacklevel=2)
                     _remove_plink_cache_files(pgen_path)
 
-            try:
-                _convert_genotypes_pgen_cache(
-                    source_path,
-                    cache_prefix,
-                    threads=eff_threads,
-                    snps_only=bool(snps_only),
-                    preserve_phase=(source_upper == "VCF"),
-                )
-            except Exception as ex:
-                ex_msg = str(ex).lower()
-                source_low = str(source_path).lower()
-                hmp_src = (source_upper == "HMP") or source_low.endswith((".hmp", ".hmp.gz"))
-                looks_like_old_hmp_bug = (
-                    "plink prefix not found or missing .bed/.bim/.fam" in ex_msg
-                    and hmp_src
-                )
-                if (source_upper == "HMP") and looks_like_old_hmp_bug:
-                    warnings.warn(
-                        (
-                            "Current Rust extension does not support direct HMP->PGEN conversion "
-                            "in convert_genotypes; falling back to streaming HMP conversion."
-                        ),
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-                    _convert_hmp_to_plink_streaming(
-                        source_path=source_path,
-                        out_prefix=cache_prefix,
-                        snps_only=bool(snps_only),
-                        fmt="pgen",
-                    )
-                else:
-                    raise
+            _convert_genotypes_pgen_cache(
+                source_path,
+                cache_prefix,
+                threads=eff_threads,
+                snps_only=bool(snps_only),
+                preserve_phase=preserve_phase,
+            )
             if not _is_pgen_prefix(pgen_path):
                 raise RuntimeError(
                     f"PGEN cache not created: {cache_prefix}.pgen/.pvar[.zst]/.psam"
                 )
+            _write_cache_meta_atomic(meta_path, expected_meta)
             return pgen_path
 
     cache_files = [f"{cache_prefix}.bed", f"{cache_prefix}.bim", f"{cache_prefix}.fam"]
     with _cache_lock(cache_prefix):
-        cache_present = any(os.path.exists(p) for p in cache_files)
+        cache_present = any(os.path.exists(p) for p in cache_files) or os.path.exists(meta_path)
         if cache_present:
             rebuild_reason = None
             if not _is_bed_prefix(cache_prefix):
@@ -1029,13 +1348,12 @@ def _ensure_plink_cache_from_source_at(
                     "Removing cache files and rebuilding."
                 )
             else:
-                src_mtime = os.path.getmtime(source_path)
-                cache_mtime = min(os.path.getmtime(p) for p in cache_files)
-                if cache_mtime >= src_mtime:
+                cached_meta = _read_cache_meta(meta_path)
+                if cached_meta == expected_meta:
                     return cache_prefix
                 rebuild_reason = (
-                    f"Detected stale {source_label} cache for '{prefix}': cache files are older than "
-                    f"source '{source_path}'. Removing and rebuilding."
+                    f"Detected stale or mismatched {source_label} cache for '{prefix}' "
+                    f"(source '{source_path}'). Removing and rebuilding."
                 )
             if rebuild_reason is not None:
                 warnings.warn(rebuild_reason, RuntimeWarning, stacklevel=2)
@@ -1057,7 +1375,7 @@ def _ensure_plink_cache_from_source_at(
                 "plink prefix not found or missing .bed/.bim/.fam" in ex_msg
                 and txt_src
             )
-            if (source_upper == "TXT") and looks_like_txt_unsupported:
+            if (source_upper in {"TXT", "NPY", "BIN"}) and looks_like_txt_unsupported:
                 delim = "," if source_low.endswith(".csv") else None
                 _convert_txt_to_plink_streaming(
                     source_path=source_path,
@@ -1071,74 +1389,8 @@ def _ensure_plink_cache_from_source_at(
             raise RuntimeError(
                 f"PLINK cache not created: {cache_prefix}.bed/.bim/.fam"
             )
+        _write_cache_meta_atomic(meta_path, expected_meta)
         return cache_prefix
-
-
-def _convert_hmp_to_plink_streaming(
-    *,
-    source_path: str,
-    out_prefix: str,
-    snps_only: bool,
-    chunk_size: int = 50000,
-    fmt: str = "plink",
-) -> None:
-    """
-    Python-side HMP -> PLINK streaming converter used as compatibility fallback.
-
-    This path avoids full matrix materialization and works with older Rust wheels.
-    """
-    reader = HmpChunkReader(
-        str(source_path),
-        0.0,
-        1.0,
-        False,
-        None,
-        None,
-        "add",
-        0.0,
-    )
-    sample_ids = [str(x) for x in reader.sample_ids]
-    if len(sample_ids) == 0:
-        raise RuntimeError(f"HMP has no samples: {source_path}")
-
-    def _iter_chunks():
-        while True:
-            out = reader.next_chunk(int(chunk_size))
-            if out is None:
-                break
-            geno, sites = out
-            geno_np = np.asarray(geno, dtype=np.float32)
-            sites_list = list(sites)
-            if bool(snps_only):
-                keep_idx: list[int] = []
-                for i, s in enumerate(sites_list):
-                    r = str(getattr(s, "ref_allele", "")).upper()
-                    a = str(getattr(s, "alt_allele", "")).upper()
-                    if (
-                        len(r) == 1
-                        and len(a) == 1
-                        and r in {"A", "C", "G", "T"}
-                        and a in {"A", "C", "G", "T"}
-                    ):
-                        keep_idx.append(i)
-                if len(keep_idx) == 0:
-                    continue
-                if len(keep_idx) != len(sites_list):
-                    geno_np = np.asarray(geno_np[keep_idx, :], dtype=np.float32)
-                    sites_list = [sites_list[i] for i in keep_idx]
-            if geno_np.shape[0] == 0:
-                continue
-            yield geno_np, sites_list
-
-    fmt_norm = str(fmt).strip().lower() or "plink"
-    save_genotype_streaming(
-        str(out_prefix),
-        sample_ids,
-        _iter_chunks(),
-        fmt=fmt_norm,
-        total_snps=None,
-        desc=f"Caching HMP as {'PGEN' if fmt_norm == 'pgen' else 'PLINK'}",
-    )
 
 
 def _convert_txt_to_plink_streaming(
@@ -1209,32 +1461,23 @@ def _ensure_plink_cache(
     missing_rate: Union[float, None] = None,
     het: Union[float, None] = None,
 ) -> str:
-    primary = _vcf_cache_prefix(
+    candidates, fallback_dir = _genotype_cache_prefix_candidates(
         prefix,
-        snps_only=snps_only,
-        maf=maf,
-        missing_rate=missing_rate,
+        vcf_path,
+        source_label="VCF",
+        snps_only=bool(snps_only),
+        create_auto_dir=True,
     )
-    cache_dir = _cache_dir_from_env()
-    fallback = (
-        _vcf_cache_prefix(
-            prefix,
-            snps_only=snps_only,
-            maf=maf,
-            missing_rate=missing_rate,
-            cache_dir=cache_dir,
-        )
-        if cache_dir
-        else None
-    )
+    primary = candidates[0]
+    fallback = candidates[1] if len(candidates) > 1 else None
 
     # If source-side cache directory is not writable, prefer fallback cache dir.
     if fallback is not None and not _dir_is_writable(os.path.dirname(primary) or "."):
         _warn_cache_once(
-            f"vcf:{prefix}:{cache_dir}",
+            f"vcf:{prefix}:{fallback_dir}",
             _genotype_cache_fallback_message(
                 os.path.dirname(primary) or ".",
-                str(cache_dir),
+                str(fallback_dir),
             ),
         )
         return _ensure_plink_cache_at(
@@ -1261,8 +1504,8 @@ def _ensure_plink_cache(
         if fallback is None or (fallback == primary) or (not _looks_like_permission_error(ex)):
             raise
         _warn_cache_once(
-            f"vcf-perm:{prefix}:{cache_dir}",
-            _genotype_cache_permission_retry_message(primary, str(cache_dir)),
+            f"vcf-perm:{prefix}:{fallback_dir}",
+            _genotype_cache_permission_retry_message(primary, str(fallback_dir)),
         )
         return _ensure_plink_cache_at(
             fallback,
@@ -1283,32 +1526,30 @@ def _ensure_plink_cache_for_cli_source(
     snps_only: bool = False,
     threads: int = 0,
 ) -> str:
-    mode_tag = ".snp1" if bool(snps_only) else ".snp0"
-    primary = f"{_cache_prefix(prefix)}{mode_tag}"
-    cache_dir = _cache_dir_from_env()
-    fallback = (
-        f"{_cache_prefix(prefix, cache_dir=cache_dir)}{mode_tag}"
-        if cache_dir
-        else None
+    canonical_label = _canonical_cache_source_label(source_label, source_path)
+    candidates, fallback_dir = _genotype_cache_prefix_candidates(
+        prefix,
+        source_path,
+        source_label=canonical_label,
+        snps_only=bool(snps_only),
+        create_auto_dir=True,
     )
-    if fallback is None:
-        auto_cache_dir = os.path.join(tempfile.gettempdir(), "janusx_cache")
-        os.makedirs(auto_cache_dir, mode=0o755, exist_ok=True)
-        fallback = f"{_cache_prefix(prefix, cache_dir=auto_cache_dir)}{mode_tag}"
+    primary = candidates[0]
+    fallback = candidates[1] if len(candidates) > 1 else None
 
     if fallback is not None and not _dir_is_writable(os.path.dirname(primary) or "."):
         _warn_cache_once(
-            f"{source_label.lower()}:{prefix}:{cache_dir}",
+            f"{canonical_label.lower()}:{prefix}:{fallback_dir}",
             _genotype_cache_fallback_message(
                 os.path.dirname(primary) or ".",
-                str(cache_dir),
+                str(fallback_dir),
             ),
         )
         return _ensure_plink_cache_from_source_at(
             fallback,
             prefix,
             source_path,
-            source_label=source_label,
+            source_label=canonical_label,
             snps_only=bool(snps_only),
             threads=threads,
         )
@@ -1318,7 +1559,7 @@ def _ensure_plink_cache_for_cli_source(
             primary,
             prefix,
             source_path,
-            source_label=source_label,
+            source_label=canonical_label,
             snps_only=bool(snps_only),
             threads=threads,
         )
@@ -1326,14 +1567,14 @@ def _ensure_plink_cache_for_cli_source(
         if fallback is None or (fallback == primary) or (not _looks_like_permission_error(ex)):
             raise
         _warn_cache_once(
-            f"{source_label.lower()}-perm:{prefix}:{cache_dir}",
-            _genotype_cache_permission_retry_message(primary, str(cache_dir)),
+            f"{canonical_label.lower()}-perm:{prefix}:{fallback_dir}",
+            _genotype_cache_permission_retry_message(primary, str(fallback_dir)),
         )
         return _ensure_plink_cache_from_source_at(
             fallback,
             prefix,
             source_path,
-            source_label=source_label,
+            source_label=canonical_label,
             snps_only=bool(snps_only),
             threads=threads,
         )
@@ -1424,7 +1665,7 @@ def prepare_cli_input_cache(
             return _ensure_plink_cache_for_cli_source(
                 prefix,
                 src,
-                source_label="TXT",
+                source_label="NPY",
                 snps_only=bool(snps_only),
                 threads=threads,
             )
@@ -1437,7 +1678,7 @@ def prepare_cli_input_cache(
             return _ensure_plink_cache_for_cli_source(
                 prefix,
                 src,
-                source_label="TXT",
+                source_label="BIN",
                 snps_only=bool(snps_only),
                 threads=threads,
             )
@@ -1451,13 +1692,13 @@ def _remove_plink_cache_files(cache_prefix: str) -> None:
     low = str(cache_prefix).lower()
     if low.endswith(".pgen"):
         base = str(cache_prefix)[:-5]
-        exts: tuple[str, ...] = ("pgen", "pvar", "pvar.zst", "psam")
+        exts: tuple[str, ...] = ("pgen", "pvar", "pvar.zst", "psam", "jxcache.json")
     elif low.endswith(".bed"):
         base = str(cache_prefix)[:-4]
-        exts = ("bed", "bim", "fam")
+        exts = ("bed", "bim", "fam", "jxcache.json")
     else:
         base = _strip_known_suffix(str(cache_prefix))
-        exts = ("bed", "bim", "fam", "pgen", "pvar", "pvar.zst", "psam")
+        exts = ("bed", "bim", "fam", "pgen", "pvar", "pvar.zst", "psam", "jxcache.json")
     for ext in exts:
         path = f"{base}.{ext}"
         if os.path.exists(path):
@@ -1609,27 +1850,17 @@ _PLINK_INDENTED_LINE = re.compile(rb"\n[ \t\v\f\x1c-\x1f]")
 _PLINK_LINE_WHITESPACE = b"\n \t\v\f\x1c\x1d\x1e\x1f"
 
 
-def _count_plink_bim_rows(prefix: str, *, strict_pgen_header: bool = False) -> int:
+def _count_plink_bim_rows(prefix: str) -> int:
     resolved = detect_existing_plink_kind(str(prefix))
     if resolved is None:
         raise FileNotFoundError(f"Cannot resolve PLINK variant metadata for {prefix}")
     kind, plink_prefix = resolved
     if kind == "pfile" and _PgenChunkReader is not None:
         # PGEN stores the variant count in its binary header.  Use the native
-        # reader for inspection so opening a large PFILE does not first scan
-        # the entire companion PVAR text file.  The reader still consumes
-        # PVAR rows sequentially when genotype/site data are requested.
-        try:
-            reader = _PgenChunkReader(prefix=plink_prefix)
-            n_snps = int(reader.n_snps)
-            if n_snps > 0:
-                return n_snps
-        except Exception as ex:
-            if strict_pgen_header and _is_likely_broken_plink_cache_error(ex):
-                raise
-            # Keep a compatibility fallback for wheels built before the
-            # native PGEN header-count path was available.
-            pass
+        # reader directly so corrupt PGEN headers fail immediately instead of
+        # silently falling back to PVAR row counting.
+        reader = _PgenChunkReader(prefix=plink_prefix)
+        return int(reader.n_snps)
     variant_path = (
         pvar_path_for_prefix(plink_prefix)
         if kind == "pfile"
@@ -2232,12 +2463,16 @@ def load_genotype_chunks(
                 preserve_alt_orientation=bool(preserve_alt_orientation),
             )
 
+        yielded_any = False
         try:
-            yield from _iter_cached_bed()
+            for item in _iter_cached_bed():
+                yielded_any = True
+                yield item
         except Exception as ex:
-            # If a prior run was interrupted, cache files may exist but be incomplete.
-            # Rebuild once and retry transparently.
-            if not _is_likely_broken_plink_cache_error(ex):
+            # Only auto-rebuild when nothing has been yielded downstream yet;
+            # once data have been delivered, replaying from row 0 would corrupt
+            # downstream analyses.
+            if yielded_any or (not _is_likely_broken_plink_cache_error(ex)):
                 raise
             warnings.warn(
                 (
@@ -2287,8 +2522,10 @@ def load_genotype_chunks(
         if src_path is None:
             raise ValueError("HMP source path not found.")
 
-        # Prefer BED cache for HMP so downstream workloads (e.g. GWAS GRM) can
-        # reuse packed-BED kernels. Keep a direct-HMP fallback for compatibility.
+        # Prefer PGEN cache for HMP so downstream workloads (e.g. GWAS GRM) can
+        # reuse packed kernels. Direct-HMP fallback is allowed only before any
+        # chunk has been yielded downstream.
+        yielded_any = False
         try:
             cache_prefix = _ensure_plink_cache_for_cli_source(
                 prefix,
@@ -2321,9 +2558,11 @@ def load_genotype_chunks(
                 )
 
             try:
-                yield from _iter_cached_hmp_bed()
+                for item in _iter_cached_hmp_bed():
+                    yielded_any = True
+                    yield item
             except Exception as ex:
-                if not _is_likely_broken_plink_cache_error(ex):
+                if yielded_any or (not _is_likely_broken_plink_cache_error(ex)):
                     raise
                 warnings.warn(
                     (
@@ -2340,12 +2579,26 @@ def load_genotype_chunks(
                     source_label="HMP",
                     snps_only=bool(snps_only),
                 )
-                yield from _iter_cached_hmp_bed()
+                for item in _iter_cached_hmp_bed():
+                    yielded_any = True
+                    yield item
             return
         except Exception as ex:
+            has_site_selection = (
+                snp_range is not None
+                or snp_indices is not None
+                or bim_range is not None
+                or snp_sites is not None
+                or chr_keys is not None
+                or bp_min is not None
+                or bp_max is not None
+                or bool(ranges)
+            )
+            if yielded_any or has_site_selection or (not _is_cache_resource_error(ex)):
+                raise
             warnings.warn(
                 (
-                    "HMP->PLINK cache path is unavailable; "
+                    "HMP->PLINK cache path is unavailable due to storage/permission error; "
                     f"falling back to direct HMP streaming. reason={ex}"
                 ),
                 RuntimeWarning,
@@ -2536,7 +2789,6 @@ def inspect_genotype_file(
         try:
             return _read_plink_fam_sample_ids(cache_prefix), _count_plink_bim_rows(
                 cache_prefix,
-                strict_pgen_header=True,
             )
         except Exception as ex:
             if not _is_likely_broken_plink_cache_error(ex):
@@ -2560,7 +2812,6 @@ def inspect_genotype_file(
             )
             return _read_plink_fam_sample_ids(cache_prefix), _count_plink_bim_rows(
                 cache_prefix,
-                strict_pgen_header=True,
             )
 
     if kind == "hmp":
@@ -2575,10 +2826,11 @@ def inspect_genotype_file(
             )
             return _read_plink_fam_sample_ids(cache_prefix), _count_plink_bim_rows(
                 cache_prefix,
-                strict_pgen_header=True,
             )
-        except Exception:
-            # Compatibility fallback: keep direct HMP inspect available.
+        except Exception as ex:
+            if not _is_cache_resource_error(ex):
+                raise
+            # Resource/permission fallback: keep direct HMP inspect available.
             reader = HmpChunkReader(
                 src_path,
                 0.0,

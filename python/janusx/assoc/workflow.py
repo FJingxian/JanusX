@@ -3085,21 +3085,6 @@ def load_phenotype(
 # Low-memory LMM/LM: streaming GRM + PCA with caching
 # ======================================================================
 
-def _cache_prefix_tilde(
-    genofile: str,
-    *,
-    snps_only: bool = True,
-    maf: float = 0.02,
-    max_missing_rate: float = 0.05,
-    het_threshold: float = 1.0,
-) -> str:
-    """
-    Cache prefix used by gfreader for VCF/HMP/TXT temporary converted files.
-    """
-    base = genotype_cache_prefix(genofile, snps_only=bool(snps_only))
-    return f"{base}.snp{1 if bool(snps_only) else 0}"
-
-
 def _detect_cache_need(
     genofile: str,
     *,
@@ -3112,45 +3097,16 @@ def _detect_cache_need(
     """
     Detect whether genotype cache build is expected before inspect/load.
     """
-    low = str(genofile).lower()
-    kind_forced = str(force_kind or "").strip().lower()
-    if kind_forced == "vcf" or low.endswith(".vcf.gz") or low.endswith(".vcf"):
-        cprefix = _cache_prefix_tilde(
-            genofile,
-            snps_only=snps_only,
-            maf=float(maf),
-            max_missing_rate=float(max_missing_rate),
-            het_threshold=float(het_threshold),
-        )
-        pvar_path = (
-            f"{cprefix}.pvar.zst"
-            if os.path.isfile(f"{cprefix}.pvar.zst")
-            else f"{cprefix}.pvar"
-        )
-        targets = [f"{cprefix}.pgen", pvar_path, f"{cprefix}.psam"]
-        all_exist = all(os.path.isfile(p) for p in targets)
-        stale = False
-        if all_exist and os.path.isfile(genofile):
-            src_mtime = os.path.getmtime(genofile)
-            cache_mtime = min(os.path.getmtime(p) for p in targets)
-            stale = cache_mtime < src_mtime
-        return (not all_exist) or stale, "vcf", targets
+    _ = maf, max_missing_rate, het_threshold
+    from janusx.gfreader.gfreader import resolve_validated_genotype_cache
 
-    if kind_forced == "hmp" or low.endswith(".hmp.gz") or low.endswith(".hmp"):
-        cprefix = f"{genotype_cache_prefix(genofile, snps_only=bool(snps_only))}.snp{1 if bool(snps_only) else 0}"
-        pvar_path = (
-            f"{cprefix}.pvar.zst"
-            if os.path.isfile(f"{cprefix}.pvar.zst")
-            else f"{cprefix}.pvar"
-        )
-        targets = [f"{cprefix}.pgen", pvar_path, f"{cprefix}.psam"]
-        all_exist = all(os.path.isfile(p) for p in targets)
-        stale = False
-        if all_exist and os.path.isfile(genofile):
-            src_mtime = os.path.getmtime(genofile)
-            cache_mtime = min(os.path.getmtime(p) for p in targets)
-            stale = cache_mtime < src_mtime
-        return (not all_exist) or stale, "hmp", targets
+    info = resolve_validated_genotype_cache(
+        str(genofile),
+        snps_only=bool(snps_only),
+        force_kind=force_kind,
+    )
+    if info is not None:
+        return (not bool(info.get("valid"))), str(info["kind"]), list(info["files"])
 
     file_prefix, matrix_path = _resolve_file_input_matrix(genofile)
     if file_prefix and matrix_path:
@@ -4690,34 +4646,15 @@ def prepare_streaming_context(
         )
     stream_genofile = str(genofile)
     preloaded_packed: Union[dict[str, object], None] = None
-    genofile_low = str(genofile).lower()
-    cache_candidates: list[str] = []
-    if genofile_low.endswith(".vcf") or genofile_low.endswith(".vcf.gz"):
-        # VCF caches are parameterized by maf/missing/snps_only in gfreader.
-        cache_candidates.append(str(cache_prefix))
-    elif str(force_kind or "").strip().lower() == "hmp" or genofile_low.endswith(".hmp") or genofile_low.endswith(".hmp.gz"):
-        # HMP source-cache path currently uses non-parameterized '~base' prefix.
-        cache_candidates.append(
-            genotype_cache_prefix(
-                genofile,
-                snps_only=bool(snps_only),
-                logger=logger,
-                warning_collector=deferred_cache_warnings,
-            )
-        )
-        # Keep parameterized candidate for forward compatibility.
-        cache_candidates.append(str(cache_prefix))
-    for cp in cache_candidates:
-        if (
-            os.path.isfile(f"{cp}.pgen")
-            and (os.path.isfile(f"{cp}.pvar.zst") or os.path.isfile(f"{cp}.pvar"))
-            and os.path.isfile(f"{cp}.psam")
-        ):
-            stream_genofile = f"{cp}.pgen"
-            break
-        if all(os.path.isfile(f"{cp}.{ext}") for ext in ("bed", "bim", "fam")):
-            stream_genofile = f"{cp}.bed"
-            break
+    from janusx.gfreader.gfreader import resolve_validated_genotype_cache
+
+    validated_cache = resolve_validated_genotype_cache(
+        str(genofile),
+        snps_only=bool(snps_only),
+        force_kind=force_kind,
+    )
+    if validated_cache is not None and validated_cache.get("valid"):
+        stream_genofile = str(validated_cache["cache_path"])
 
     need_bed_cache_now = bool(
         require_kinship
@@ -4915,31 +4852,24 @@ def prepare_streaming_context(
             if _is_cache_warning_message(msg):
                 deferred_cache_warnings.append(msg)
 
-    # For VCF/HMP inputs, cache BED may be generated during GRM/Q stage.
-    # Re-check once so downstream full-rust packed routes can use it.
-    if _as_plink_prefix(stream_genofile) is None and len(cache_candidates) > 0:
-        for cp in cache_candidates:
-            has_pgen_cache = (
-                os.path.isfile(f"{cp}.pgen")
-                and os.path.isfile(f"{cp}.psam")
-                and (os.path.isfile(f"{cp}.pvar.zst") or os.path.isfile(f"{cp}.pvar"))
+    # For VCF/HMP inputs, converted cache may be generated during GRM/Q stage.
+    # Re-check via the authoritative signature-validated cache lookup so
+    # downstream full-rust packed routes can use it without bypassing validation.
+    if _as_plink_prefix(stream_genofile) is None:
+        from janusx.gfreader.gfreader import resolve_validated_genotype_cache
+
+        cache_info_after = resolve_validated_genotype_cache(
+            str(genofile),
+            snps_only=bool(snps_only),
+            force_kind=force_kind,
+        )
+        if cache_info_after is not None and cache_info_after.get("valid"):
+            stream_genofile = str(cache_info_after["cache_path"])
+            _log_file_only(
+                logger,
+                logging.INFO,
+                f"Streaming genotype switched to packed cache: {stream_genofile}",
             )
-            if has_pgen_cache:
-                stream_genofile = f"{cp}.pgen"
-                _log_file_only(
-                    logger,
-                    logging.INFO,
-                    f"Streaming genotype switched to packed cache: {stream_genofile}",
-                )
-                break
-            if all(os.path.isfile(f"{cp}.{ext}") for ext in ("bed", "bim", "fam")):
-                stream_genofile = f"{cp}.bed"
-                _log_file_only(
-                    logger,
-                    logging.INFO,
-                    f"Streaming genotype switched to packed cache: {stream_genofile}",
-                )
-                break
 
     if (
         (not packed_preload_is_ready(preloaded_packed))

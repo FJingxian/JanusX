@@ -950,39 +950,15 @@ def run_farmcpu_fullmem(
                 str(preloaded_packed_ready.get("prefix", ""))
             )
         if packed_prefix is None:
-            cache_guess = _gwas_cache_prefix_with_params(
-                gfile,
-                maf=float(args.maf),
-                geno=float(args.geno),
+            from janusx.gfreader.gfreader import resolve_validated_genotype_cache
+
+            cache_info = resolve_validated_genotype_cache(
+                str(gfile),
                 snps_only=bool(snps_only),
-                logger=logger,
+                force_kind=determine_genotype_source_force_kind_from_args(args),
             )
-            cache_bed_path = (
-                canonical_plink_input_path(cache_guess, "bfile")
-                if cache_guess
-                else None
-            )
-            packed_prefix = (
-                cache_bed_path
-                if cache_bed_path and os.path.isfile(cache_bed_path)
-                else None
-            )
-        if packed_prefix is None:
-            cache_guess_plain = genotype_cache_prefix(
-                gfile,
-                snps_only=bool(snps_only),
-                logger=logger,
-            )
-            cache_plain_bed_path = (
-                canonical_plink_input_path(cache_guess_plain, "bfile")
-                if cache_guess_plain
-                else None
-            )
-            packed_prefix = (
-                cache_plain_bed_path
-                if cache_plain_bed_path and os.path.isfile(cache_plain_bed_path)
-                else None
-            )
+            if cache_info is not None and cache_info.get("valid"):
+                packed_prefix = str(cache_info["cache_path"])
 
         geno = None
         packed_ctx: Union[dict[str, object], None] = None

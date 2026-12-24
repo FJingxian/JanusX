@@ -512,6 +512,154 @@ impl PgenWriter {
         self.write_encoded_hardcall_chunks(&chunks, metas)
     }
 
+    /// Validate, encode, and write a batch of phased imputation rows in parallel
+    /// across `worker_pool`, matching `write_row` semantics for biallelic hard
+    /// calls and PLINK 2 aux2 phase tracks.
+    pub(crate) fn write_phased_rows_parallel(
+        &mut self,
+        rows: &[&crate::imp::types::PhasedRow],
+        worker_pool: &rayon::ThreadPool,
+    ) -> Result<(), String> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let n_threads = worker_pool.current_num_threads().max(1);
+        if n_threads <= 1 || rows.len() <= 32 {
+            for row in rows {
+                self.write_row(&row.meta, &row.calls, None)?;
+            }
+            return Ok(());
+        }
+
+        let n_samples = self.n_samples;
+        let mut metas = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.calls.len() != n_samples {
+                return Err(format!(
+                    "{}:{} has {} calls; PGEN output expects {}",
+                    row.meta.chrom,
+                    row.meta.pos,
+                    row.calls.len(),
+                    n_samples
+                ));
+            }
+            if row.meta.alt_alleles.len() != 1 {
+                return Err(format!(
+                    "PGEN output supports biallelic variants only; {}:{} has {} ALT alleles",
+                    row.meta.chrom,
+                    row.meta.pos,
+                    row.meta.alt_alleles.len()
+                ));
+            }
+            let id = if row.meta.id.is_empty() {
+                "."
+            } else {
+                row.meta.id.as_str()
+            };
+            let meta = HardcallRowMeta {
+                chrom: row.meta.chrom.as_str(),
+                pos: row.meta.pos,
+                id,
+                ref_allele: row.meta.ref_allele.as_str(),
+                alt_allele: row.meta.alt_alleles[0].as_str(),
+            };
+            validate_hardcall_meta(&meta)?;
+            metas.push(meta);
+        }
+
+        let start_variant_idx = self.variant_count;
+        let target_chunks = (n_threads * 2).min(rows.len().div_ceil(64)).max(1);
+        let chunk_rows = rows.len().div_ceil(target_chunks).clamp(64, 512);
+        let n_chunks = rows.len().div_ceil(chunk_rows);
+
+        let chunks: Vec<EncodedHardcallChunk> = worker_pool.install(|| {
+            (0..n_chunks)
+                .into_par_iter()
+                .map(|chunk_idx| {
+                    let sub_start = chunk_idx * chunk_rows;
+                    let sub_end = (sub_start + chunk_rows).min(rows.len());
+                    let sub_len = sub_end - sub_start;
+                    let mut state = HardcallEncodeState::default();
+                    let mut row_i8 = vec![0i8; n_samples];
+                    let mut het_states = Vec::with_capacity(n_samples);
+                    let mut payload = Vec::with_capacity(sub_len * (n_samples.div_ceil(8) + 8));
+                    let mut types = Vec::with_capacity(sub_len);
+                    let mut lengths = Vec::with_capacity(sub_len);
+                    let mut max_record_len = 0u32;
+                    let mut max_record_type = 0u8;
+
+                    for local_idx in 0..sub_len {
+                        let row_idx = sub_start + local_idx;
+                        let row = rows[row_idx];
+                        let allele_count = row.meta.allele_count();
+                        het_states.clear();
+                        for (sample, call) in row.calls.iter().enumerate() {
+                            call.validate_alleles(allele_count)?;
+                            let g = match call.alleles {
+                                [Some(0), Some(0)] => 0i8,
+                                [Some(0), Some(1)] => {
+                                    het_states.push(if call.phased { 1u8 } else { 0u8 });
+                                    1i8
+                                }
+                                [Some(1), Some(0)] => {
+                                    het_states.push(if call.phased { 2u8 } else { 0u8 });
+                                    1i8
+                                }
+                                [Some(1), Some(1)] => 2i8,
+                                [None, None] => -9i8,
+                                _ => {
+                                    return Err(format!(
+                                        "PGEN output requires complete biallelic hard calls at {}:{} sample {}",
+                                        row.meta.chrom,
+                                        row.meta.pos,
+                                        sample + 1
+                                    ));
+                                }
+                            };
+                            row_i8[sample] = g;
+                        }
+                        let global_idx = start_variant_idx + row_idx;
+                        let allow_ld = local_idx > 0 && (global_idx % PGEN_BLOCK_VARIANTS) != 0;
+                        let hc_type = encode_hardcall_row_compressed(&row_i8, allow_ld, &mut state);
+                        let phase_opt = encode_phase_track_from_het_states(&het_states);
+                        let (record_type, record_len) = match phase_opt.as_deref() {
+                            Some(phase_bytes) if !phase_bytes.is_empty() => {
+                                (hc_type | 0x10, state.best_record.len() + phase_bytes.len())
+                            }
+                            _ => (hc_type, state.best_record.len()),
+                        };
+                        if record_len > u32::MAX as usize {
+                            return Err(
+                                "PGEN record exceeds the 32-bit record-length limit".to_owned()
+                            );
+                        }
+                        let encoded_len = record_len as u32;
+                        payload.extend_from_slice(&state.best_record);
+                        if let Some(phase_bytes) = phase_opt.as_deref() {
+                            if !phase_bytes.is_empty() {
+                                payload.extend_from_slice(phase_bytes);
+                            }
+                        }
+                        types.push(record_type);
+                        lengths.push(encoded_len);
+                        max_record_len = max_record_len.max(encoded_len);
+                        max_record_type = max_record_type.max(record_type);
+                    }
+
+                    Ok(EncodedHardcallChunk {
+                        payload,
+                        types,
+                        lengths,
+                        max_record_len,
+                        max_record_type,
+                    })
+                })
+                .collect::<Result<Vec<EncodedHardcallChunk>, String>>()
+        })?;
+
+        self.write_encoded_hardcall_chunks(&chunks, &metas)
+    }
+
     /// Flush streaming buffers while keeping the temporary PGEN files
     /// unpublished. `finish` performs the final header/index assembly and
     /// publication.

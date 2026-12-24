@@ -1471,6 +1471,193 @@ fn assemble_sample_batch(
     statistics
 }
 
+/// Assemble all `target_samples` for a marker tile in a single Rayon pass,
+/// keeping each `output_row` cache-resident while preserving exact `batch_size`
+/// floating-point summation order for AF and DR2.
+#[allow(clippy::too_many_arguments)]
+fn assemble_tile_all_samples(
+    output_rows: &mut [PhasedRow],
+    tile_posteriors: &[f32],
+    posterior_width: usize,
+    target_samples: usize,
+    summation_batch_size: usize,
+    phased_target: &PhasedWindow,
+    target_row_indices: &[Option<usize>],
+    posterior_marker_by_output: &[Option<usize>],
+    reference_present: &[bool],
+    reference_frequencies: &[Option<f32>],
+    target_frequencies: &[Option<f32>],
+    collect_dosage_statistics: bool,
+    pool: &ThreadPool,
+) {
+    debug_assert_eq!(output_rows.len(), target_row_indices.len());
+    debug_assert_eq!(output_rows.len(), posterior_marker_by_output.len());
+    debug_assert_eq!(output_rows.len(), reference_present.len());
+    debug_assert_eq!(output_rows.len(), reference_frequencies.len());
+    debug_assert_eq!(output_rows.len(), target_frequencies.len());
+    debug_assert!(posterior_width > 0);
+    debug_assert_eq!(tile_posteriors.len(), target_samples * 2 * posterior_width);
+    let step = summation_batch_size.max(1);
+
+    pool.install(|| {
+        output_rows
+            .par_chunks_mut(SAMPLE_ASSEMBLY_CHUNK_MARKERS)
+            .enumerate()
+            .for_each(|(chunk_index, rows)| {
+                let marker_base = chunk_index * SAMPLE_ASSEMBLY_CHUNK_MARKERS;
+                for (offset, output_row) in rows.iter_mut().enumerate() {
+                    let marker = marker_base + offset;
+                    let target_index = target_row_indices[marker];
+                    let phased_calls = target_index.map(|index| &phased_target.rows[index].calls);
+                    let is_ref = reference_present[marker];
+                    let posterior_col = if phased_calls.is_none() && is_ref {
+                        Some(
+                            posterior_marker_by_output[marker]
+                                .expect("reference-only output marker has a posterior marker"),
+                        )
+                    } else {
+                        None
+                    };
+                    let p_alt = reference_frequencies[marker]
+                        .or(target_frequencies[marker])
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                    let assemble_dosage = output_row.dosage.is_some();
+                    let assemble_ap1 = output_row.ap1.is_some();
+                    let assemble_ap2 = output_row.ap2.is_some();
+                    let assemble_gp = output_row.gp.is_some();
+
+                    if !collect_dosage_statistics
+                        && !assemble_dosage
+                        && !assemble_ap1
+                        && !assemble_ap2
+                        && !assemble_gp
+                    {
+                        // Fast path for PGEN hard-call output: single flat scan,
+                        // zero dosage/AP/GP allocation or f64 summation.
+                        if let Some(calls) = phased_calls {
+                            for sample in 0..target_samples {
+                                let call = calls.get(sample).unwrap();
+                                output_row.calls.set_call_unchecked(
+                                    sample,
+                                    DiploidCall {
+                                        alleles: call.alleles,
+                                        phased: true,
+                                    },
+                                );
+                            }
+                        } else if let Some(col) = posterior_col {
+                            let stride = 2 * posterior_width;
+                            let mut idx0 = col;
+                            for sample in 0..target_samples {
+                                let p0 = tile_posteriors[idx0];
+                                let p1 = tile_posteriors[idx0 + posterior_width];
+                                idx0 += stride;
+                                output_row.calls.set_call_unchecked(
+                                    sample,
+                                    DiploidCall {
+                                        alleles: [
+                                            Some(hard_call_alt(p0)),
+                                            Some(hard_call_alt(p1)),
+                                        ],
+                                        phased: true,
+                                    },
+                                );
+                            }
+                        } else {
+                            let hc = hard_call_alt(p_alt);
+                            for sample in 0..target_samples {
+                                output_row.calls.set_call_unchecked(
+                                    sample,
+                                    DiploidCall {
+                                        alleles: [Some(hc), Some(hc)],
+                                        phased: true,
+                                    },
+                                );
+                            }
+                        }
+                        continue;
+                    }
+
+                    let mut total_sum = 0.0f64;
+                    let mut total_sq_sum = 0.0f64;
+                    let stride = 2 * posterior_width;
+                    for sample_start in (0..target_samples).step_by(step) {
+                        let sample_end = (sample_start + step).min(target_samples);
+                        let mut batch_sum = 0.0f64;
+                        let mut batch_sq_sum = 0.0f64;
+                        for sample in sample_start..sample_end {
+                            let phased = phased_calls.map(|calls| calls.get(sample).unwrap());
+                            let (mut p0, mut p1) = if let Some(phased_call) = phased {
+                                (
+                                    phased_call.alleles[0].unwrap_or(0) as f32,
+                                    phased_call.alleles[1].unwrap_or(0) as f32,
+                                )
+                            } else if let Some(col) = posterior_col {
+                                let base = sample * stride;
+                                (
+                                    tile_posteriors[base + col],
+                                    tile_posteriors[base + posterior_width + col],
+                                )
+                            } else {
+                                (p_alt, p_alt)
+                            };
+                            p0 = p0.clamp(0.0, 1.0);
+                            p1 = p1.clamp(0.0, 1.0);
+                            let call = phased.unwrap_or_else(|| DiploidCall {
+                                alleles: [Some(hard_call_alt(p0)), Some(hard_call_alt(p1))],
+                                phased: true,
+                            });
+                            output_row.calls.set_call_unchecked(
+                                sample,
+                                DiploidCall {
+                                    alleles: call.alleles,
+                                    phased: true,
+                                },
+                            );
+                            let dosage = (p0 + p1) as f64;
+                            if collect_dosage_statistics {
+                                batch_sum += dosage;
+                                batch_sq_sum += dosage * dosage;
+                            }
+                            if assemble_dosage {
+                                output_row.dosage.as_mut().unwrap().push(dosage as f32);
+                            }
+                            if assemble_ap1 {
+                                output_row.ap1.as_mut().unwrap().push(p0);
+                            }
+                            if assemble_ap2 {
+                                output_row.ap2.as_mut().unwrap().push(p1);
+                            }
+                            if assemble_gp {
+                                output_row.gp.as_mut().unwrap().push([
+                                    (1.0 - p0) * (1.0 - p1),
+                                    p0 * (1.0 - p1) + (1.0 - p0) * p1,
+                                    p0 * p1,
+                                ]);
+                            }
+                        }
+                        total_sum += batch_sum;
+                        total_sq_sum += batch_sq_sum;
+                    }
+                    if collect_dosage_statistics {
+                        let mean_ds = total_sum / target_samples as f64;
+                        let variance =
+                            (total_sq_sum / target_samples as f64 - mean_ds.powi(2)).max(0.0);
+                        let af = (mean_ds / 2.0).clamp(0.0, 1.0) as f32;
+                        let expected = 2.0 * af as f64 * (1.0 - af as f64);
+                        output_row.info_af = Some(af);
+                        output_row.info_dr2 = Some(if expected > f64::EPSILON {
+                            (variance / expected).clamp(0.0, 1.0) as f32
+                        } else {
+                            0.0
+                        });
+                    }
+                }
+            });
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble_direct_target_batch(
     output_rows: &mut [PhasedRow],
@@ -3183,7 +3370,7 @@ fn impute_window_with_output(
         posterior_elapsed += posterior_started.map_or(Duration::ZERO, |started| started.elapsed());
         let assembly_started = profile_impute.then(Instant::now);
         if let Some(store) = posterior_store.as_mut() {
-            store.append(&batch_posteriors)?;
+            store.append_parallel(&batch_posteriors, pool)?;
             assembly_elapsed += assembly_started.map_or(Duration::ZERO, |s| s.elapsed());
             batch_start = batch_end;
             continue;
@@ -3242,6 +3429,9 @@ fn impute_window_with_output(
     if let (Some(store), Some(emit)) = (posterior_store.as_mut(), emit.as_mut()) {
         // Bound both the posterior tile and assembled GT/DS/AP/GP storage.
         let mut output_start = 0usize;
+        let mut finalize_read_elapsed = Duration::ZERO;
+        let mut finalize_assemble_elapsed = Duration::ZERO;
+        let mut finalize_emit_elapsed = Duration::ZERO;
         for posterior_start in (0..posterior_layout_markers).step_by(tile_markers) {
             let posterior_end = (posterior_start + tile_markers).min(posterior_layout_markers);
             let posterior_width = posterior_end - posterior_start;
@@ -3250,8 +3440,10 @@ fn impute_window_with_output(
             } else {
                 posterior_marker_indices[posterior_end]
             };
-            let output_width = output_end - output_start;
+            let read_started = profile_impute.then(Instant::now);
             let tile_posteriors = store.read_tile(posterior_start, posterior_end)?;
+            finalize_read_elapsed += read_started.map_or(Duration::ZERO, |s| s.elapsed());
+            let assemble_started = profile_impute.then(Instant::now);
             let tile_posterior_marker_by_output = posterior_marker_by_output
                 [output_start..output_end]
                 .iter()
@@ -3269,46 +3461,23 @@ fn impute_window_with_output(
                     )
                 })
                 .collect::<Vec<_>>();
-            let mut sums = vec![(0.0, 0.0); output_width];
-            // Preserve the original batch summation order for AF and DR2.
-            for sample_start in (0..target_samples).step_by(batch_size) {
-                let sample_end = (sample_start + batch_size).min(target_samples);
-                let stats = assemble_sample_batch(
-                    &mut rows,
-                    &tile_posteriors
-                        [sample_start * 2 * posterior_width..sample_end * 2 * posterior_width],
-                    posterior_width,
-                    sample_start,
-                    target,
-                    phased_target,
-                    &target_row_indices[output_start..output_end],
-                    &tile_posterior_marker_by_output,
-                    &reference_present[output_start..output_end],
-                    &reference_frequencies[output_start..output_end],
-                    &target_frequencies[output_start..output_end],
-                    orientation_flips,
-                    collect_dosage_statistics,
-                    pool,
-                );
-                for (sum, (x, y)) in sums.iter_mut().zip(stats) {
-                    sum.0 += x;
-                    sum.1 += y;
-                }
-            }
-            if collect_dosage_statistics {
-                for (row, (sum, square_sum)) in rows.iter_mut().zip(sums) {
-                    let mean_ds = sum / target_samples as f64;
-                    let variance = (square_sum / target_samples as f64 - mean_ds.powi(2)).max(0.0);
-                    let af = (mean_ds / 2.0).clamp(0.0, 1.0) as f32;
-                    let expected = 2.0 * af as f64 * (1.0 - af as f64);
-                    row.info_af = Some(af);
-                    row.info_dr2 = Some(if expected > f64::EPSILON {
-                        (variance / expected).clamp(0.0, 1.0) as f32
-                    } else {
-                        0.0
-                    });
-                }
-            }
+            assemble_tile_all_samples(
+                &mut rows,
+                &tile_posteriors,
+                posterior_width,
+                target_samples,
+                batch_size,
+                phased_target,
+                &target_row_indices[output_start..output_end],
+                &tile_posterior_marker_by_output,
+                &reference_present[output_start..output_end],
+                &reference_frequencies[output_start..output_end],
+                &target_frequencies[output_start..output_end],
+                collect_dosage_statistics,
+                pool,
+            );
+            finalize_assemble_elapsed += assemble_started.map_or(Duration::ZERO, |s| s.elapsed());
+            let emit_started = profile_impute.then(Instant::now);
             let first = owned.partition_point(|&m| m < output_start);
             let last = owned.partition_point(|&m| m < output_end);
             let indices = owned[first..last]
@@ -3316,7 +3485,21 @@ fn impute_window_with_output(
                 .map(|m| m - output_start)
                 .collect::<Vec<_>>();
             emit(&rows, &indices)?;
+            finalize_emit_elapsed += emit_started.map_or(Duration::ZERO, |s| s.elapsed());
             output_start = output_end;
+        }
+        if profile_impute {
+            crate::bed2bit_gpu::emit_native_notice(
+                "info",
+                &format!(
+                    "JANUSX_IMP_FINALIZE_PROFILE window={}:{} read_tile_s={:.6} assemble_s={:.6} emit_s={:.6}",
+                    target.chrom,
+                    target.index,
+                    finalize_read_elapsed.as_secs_f64(),
+                    finalize_assemble_elapsed.as_secs_f64(),
+                    finalize_emit_elapsed.as_secs_f64(),
+                ),
+            );
         }
         debug_assert_eq!(output_start, metadata.len());
         if let (Some(profile_started), Some(finalize_started)) = (profile_started, finalize_started)

@@ -115,12 +115,7 @@ impl ImpOutputWriter {
     ) -> Result<(), String> {
         match self {
             Self::Vcf(writer) => writer.write_rows(rows, worker_pool),
-            Self::Pgen(writer) => {
-                for row in rows {
-                    writer.write_row(&row.meta, &row.calls, None)?;
-                }
-                Ok(())
-            }
+            Self::Pgen(writer) => writer.write_phased_rows_parallel(rows, worker_pool),
         }
     }
 

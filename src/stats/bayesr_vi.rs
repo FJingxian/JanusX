@@ -46,6 +46,7 @@ const INV_VAR_B_FIXED: f64 = 1.0e-10;
 const PI_FLOOR: f64 = 1.0e-15;
 const VAR_FLOOR: f64 = 1.0e-12;
 const RESIDUAL_RECOMPUTE_INTERVAL: usize = 50;
+const ACTIVE_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Independent solver dispatch selector for BayesR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,10 +123,33 @@ impl ScanOrder {
     }
 }
 
-/// Configuration for P0 CPU Full CAVI BayesR Variational EM.
+/// Termination reason for BayesR VI solvers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BayesRViStopReason {
+    Converged,
+    MaxFullSweeps,
+    MaxTotalSweeps,
+}
+
+impl BayesRViStopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Converged => "converged",
+            Self::MaxFullSweeps => "max_full_sweeps",
+            Self::MaxTotalSweeps => "max_total_sweeps",
+        }
+    }
+}
+
+/// Configuration for CPU Full CAVI and Active-Set Variational BayesR.
 #[derive(Clone, Debug)]
 pub struct BayesRViConfig {
+    /// Maximum number of full-genome CAVI sweeps.
     pub max_iter: usize,
+    /// Optional hard cap on total sweeps (full + active). When `None`, defaults
+    /// to `max_iter` for Full CAVI and `max_iter * (active_refresh_interval + 1)`
+    /// for ActiveVI.
+    pub max_total_sweeps: Option<usize>,
     pub elbo_abs_tol: f64,
     pub elbo_rel_tol: f64,
     pub beta_tol: f64,
@@ -148,12 +172,23 @@ pub struct BayesRViConfig {
     pub update_sigma_lambda2: bool,
     pub update_fixed_effects: bool,
     pub scan_order: ScanOrder,
+    /// PIP threshold to enter the dynamic active set during full-genome refresh (P1.1).
+    pub active_pip_enter: f64,
+    /// Hysteresis PIP threshold below which an active SNP may leave the active set (P1.1).
+    pub active_pip_exit: f64,
+    /// Maximum number of inner active-only sweeps between periodic full-genome scans (P1.1).
+    pub active_refresh_interval: usize,
+    /// Number of initial full-genome CAVI sweeps before pruning to an active set (P1.1).
+    pub active_warmup_full_sweeps: usize,
+    /// Minimum number of highest-PIP SNPs retained in the active set (P1.1).
+    pub active_min_size: usize,
 }
 
 impl Default for BayesRViConfig {
     fn default() -> Self {
         Self {
             max_iter: 500,
+            max_total_sweeps: None,
             elbo_abs_tol: 1.0e-6,
             elbo_rel_tol: 1.0e-8,
             beta_tol: 1.0e-6,
@@ -176,6 +211,11 @@ impl Default for BayesRViConfig {
             update_sigma_lambda2: true,
             update_fixed_effects: true,
             scan_order: ScanOrder::Forward,
+            active_pip_enter: 0.05,
+            active_pip_exit: 0.01,
+            active_refresh_interval: 10,
+            active_warmup_full_sweeps: 2,
+            active_min_size: 32,
         }
     }
 }
@@ -259,7 +299,7 @@ impl BayesRViState {
     }
 }
 
-/// Output of P0 CPU Full CAVI Variational BayesR.
+/// Output of Variational BayesR (`Vi` and `ActiveVi`).
 #[derive(Clone, Debug)]
 pub struct BayesRViResult {
     pub beta: Vec<f64>,
@@ -279,7 +319,20 @@ pub struct BayesRViResult {
     pub elbo_trace: Vec<f64>,
     pub max_elbo_drop: f64,
     pub converged: bool,
+    pub stop_reason: BayesRViStopReason,
+    pub max_full_sweeps: usize,
+    pub max_total_sweeps: usize,
     pub actual_iterations: usize,
+    pub full_sweeps: usize,
+    pub active_sweeps: usize,
+    pub final_active_size: usize,
+    pub mean_active_size: f64,
+    pub reentry_count: usize,
+    pub cache_refreshes: usize,
+    /// Logical marker rows scanned/decoded during solver sweeps and active-cache refreshes
+    /// (excludes initialization statistics and periodic/final residual recomputations).
+    pub genotype_rows_read: usize,
+    pub cache_bytes_peak: usize,
     pub solver: BayesRSolver,
 }
 
@@ -716,6 +769,11 @@ pub fn bayesr_vi_core_impl<B: BayesMarkerBackend>(
     if config.max_iter == 0 {
         return Err("BayesR VI max_iter must be > 0".to_string());
     }
+    if let Some(mts) = config.max_total_sweeps {
+        if mts < config.max_iter {
+            return Err("BayesR VI max_total_sweeps must be >= max_iter".to_string());
+        }
+    }
     if !(config.elbo_abs_tol.is_finite() && config.elbo_abs_tol >= 0.0) {
         return Err("BayesR VI elbo_abs_tol must be finite and >= 0".to_string());
     }
@@ -1117,6 +1175,11 @@ pub fn bayesr_vi_core_impl<B: BayesMarkerBackend>(
         0.0
     };
 
+    let stop_reason = if converged {
+        BayesRViStopReason::Converged
+    } else {
+        BayesRViStopReason::MaxFullSweeps
+    };
     Ok(BayesRViResult {
         beta: state.beta_mean,
         alpha: state.alpha,
@@ -1135,13 +1198,1108 @@ pub fn bayesr_vi_core_impl<B: BayesMarkerBackend>(
         elbo_trace,
         max_elbo_drop,
         converged,
+        stop_reason,
+        max_full_sweeps: config.max_iter,
+        max_total_sweeps: config.max_total_sweeps.unwrap_or(config.max_iter),
         actual_iterations,
+        full_sweeps: actual_iterations,
+        active_sweeps: 0,
+        final_active_size: p,
+        mean_active_size: p as f64,
+        reentry_count: 0,
+        cache_refreshes: 0,
+        genotype_rows_read: actual_iterations.saturating_mul(p),
+        cache_bytes_peak: 0,
         solver: BayesRSolver::Vi,
     })
 }
 
+/// Exact sufficient-statistic summary of the frozen inactive marker set
+/// $\mathcal{I} = \{0, \dots, p-1\} \setminus \mathcal{A}$.
+///
+/// Because $q_j(\beta_j, z_j)$ for $j \in \mathcal{I}$ is held fixed during inner
+/// active-set sweeps, these 7 scalars allow both the M-step and exact global
+/// ELBO evaluation over all $p$ markers to run in $O(|\mathcal{A}| + n)$ time
+/// with zero approximation error.
+#[derive(Clone, Debug, Default)]
+struct InactiveSetSummary {
+    phi_sum: [f64; BAYESR_VI_COMPONENTS],
+    scaled_second_moment_sum: f64,
+    rss_var_corr: f64,
+    entropy_const: f64,
+}
+
+fn build_inactive_summary(
+    state: &BayesRViState,
+    x2: &[f64],
+    gamma: &[f64; BAYESR_VI_COMPONENTS],
+    is_active: &[bool],
+) -> InactiveSetSummary {
+    let mut summary = InactiveSetSummary::default();
+    let p = x2.len();
+    let mut log_gamma = [0.0_f64; BAYESR_VI_COMPONENTS];
+    for k in 1..BAYESR_VI_COMPONENTS {
+        log_gamma[k] = gamma[k].ln();
+    }
+    for j in 0..p {
+        if is_active[j] {
+            continue;
+        }
+        let base = j * BAYESR_VI_COMPONENTS;
+        let phi0 = state.phi[base];
+        summary.phi_sum[0] += phi0;
+        if phi0 > 0.0 {
+            summary.entropy_const -= phi0 * phi0.ln();
+        }
+        for k in 1..BAYESR_VI_COMPONENTS {
+            let phik = state.phi[base + k];
+            summary.phi_sum[k] += phik;
+            if phik > 0.0 {
+                let mu = state.cond_mean[base + k];
+                let s2 = state.cond_var[base + k];
+                summary.scaled_second_moment_sum += phik * (mu * mu + s2) / gamma[k];
+                summary.entropy_const -= phik * phik.ln();
+                summary.entropy_const += 0.5 * phik * (1.0 + s2.ln() - log_gamma[k]);
+            }
+        }
+        let var_j =
+            (state.beta_second_moment[j] - state.beta_mean[j] * state.beta_mean[j]).max(0.0);
+        summary.rss_var_corr += x2[j] * var_j;
+    }
+    summary
+}
+
+/// Exact global ELBO evaluated in $O(|\mathcal{A}| + n)$ time by combining
+/// active markers with the frozen `InactiveSetSummary`.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_elbo_active(
+    state: &BayesRViState,
+    x2: &[f64],
+    active_indices: &[usize],
+    inactive: &InactiveSetSummary,
+    gamma: &[f64; BAYESR_VI_COMPONENTS],
+    n: usize,
+    prior_ss_e: f64,
+    df0_e: f64,
+    s0_lambda2: f64,
+    df0_lambda: f64,
+    dirichlet_alpha: &[f64; BAYESR_VI_COMPONENTS],
+    hyperparam_update: HyperparameterUpdate,
+    include_sigma_e2_prior: bool,
+    include_sigma_lambda2_prior: bool,
+    include_pi_prior: bool,
+) -> Result<f64, String> {
+    if !(state.sigma_e2.is_finite() && state.sigma_e2 > 0.0) {
+        return Err("evaluate_elbo_active: sigma_e2 must be finite and > 0".to_string());
+    }
+    if !(state.sigma_lambda2.is_finite() && state.sigma_lambda2 > 0.0) {
+        return Err("evaluate_elbo_active: sigma_lambda2 must be finite and > 0".to_string());
+    }
+
+    let rss_mean = ddot_f64(&state.residual, &state.residual);
+    let mut rss_var_corr = inactive.rss_var_corr;
+    for &j in active_indices {
+        let var_j =
+            (state.beta_second_moment[j] - state.beta_mean[j] * state.beta_mean[j]).max(0.0);
+        rss_var_corr += x2[j] * var_j;
+    }
+    let expected_rss = rss_mean + rss_var_corr;
+    let log_lik = -0.5 * (n as f64) * (2.0 * PI * state.sigma_e2).ln()
+        - expected_rss / (2.0 * state.sigma_e2);
+
+    let alpha_ss: f64 = state.alpha.iter().map(|a| a * a).sum();
+    let log_prior_alpha = -0.5 * INV_VAR_B_FIXED * alpha_ss;
+
+    let mut log_pi = [0.0_f64; BAYESR_VI_COMPONENTS];
+    let mut tau2 = [0.0_f64; BAYESR_VI_COMPONENTS];
+    let mut log_tau2 = [0.0_f64; BAYESR_VI_COMPONENTS];
+    for k in 0..BAYESR_VI_COMPONENTS {
+        log_pi[k] = state.pi[k].ln();
+        tau2[k] = gamma[k] * state.sigma_lambda2;
+        if k > 0 {
+            log_tau2[k] = tau2[k].ln();
+        }
+    }
+
+    // Exact inactive-set contribution to -KL(q || p).
+    let mut neg_kl = inactive.entropy_const;
+    for k in 0..BAYESR_VI_COMPONENTS {
+        neg_kl += inactive.phi_sum[k] * log_pi[k];
+    }
+    let inactive_active_mass = inactive.phi_sum[1] + inactive.phi_sum[2] + inactive.phi_sum[3];
+    neg_kl -= 0.5 * inactive_active_mass * state.sigma_lambda2.ln();
+    neg_kl -= 0.5 * inactive.scaled_second_moment_sum / state.sigma_lambda2;
+
+    // Active-set contribution to -KL(q || p).
+    for &j in active_indices {
+        let base = j * BAYESR_VI_COMPONENTS;
+        let phi0 = state.phi[base];
+        if phi0 > 0.0 {
+            neg_kl -= phi0 * (phi0.ln() - log_pi[0]);
+        }
+        for k in 1..BAYESR_VI_COMPONENTS {
+            let phik = state.phi[base + k];
+            if phik > 0.0 {
+                let mu = state.cond_mean[base + k];
+                let s2 = state.cond_var[base + k];
+                neg_kl -= phik * (phik.ln() - log_pi[k]);
+                neg_kl += 0.5 * phik * (1.0 + s2.ln() - log_tau2[k] - (mu * mu + s2) / tau2[k]);
+            }
+        }
+    }
+
+    let mut log_prior_hyper = 0.0_f64;
+    if hyperparam_update == HyperparameterUpdate::Map {
+        if include_sigma_e2_prior {
+            log_prior_hyper +=
+                -(0.5 * df0_e + 1.0) * state.sigma_e2.ln() - prior_ss_e / (2.0 * state.sigma_e2);
+        }
+        if include_sigma_lambda2_prior {
+            log_prior_hyper += -(0.5 * df0_lambda + 1.0) * state.sigma_lambda2.ln()
+                - (df0_lambda * s0_lambda2) / (2.0 * state.sigma_lambda2);
+        }
+        if include_pi_prior {
+            for k in 0..BAYESR_VI_COMPONENTS {
+                let c = dirichlet_alpha[k] - 1.0;
+                if c != 0.0 {
+                    log_prior_hyper += c * log_pi[k];
+                }
+            }
+        }
+    }
+
+    let total = log_lik + log_prior_alpha + neg_kl + log_prior_hyper;
+    if !total.is_finite() {
+        return Err("evaluate_elbo_active: ELBO became non-finite".to_string());
+    }
+    Ok(total)
+}
+
+/// Select the dynamic active set with hysteresis and minimum active-set floor.
+fn select_active_set(
+    state: &BayesRViState,
+    beta_changes: &[f64],
+    was_active: &[bool],
+    scan_order_indices: Option<&[usize]>,
+    config: &BayesRViConfig,
+) -> (Vec<bool>, Vec<usize>) {
+    let p = beta_changes.len();
+    let mut is_active = vec![false; p];
+    let mut active_count = 0usize;
+    let delta_enter_tol = (config.beta_tol * 1.0e3).max(1.0e-3);
+    for j in 0..p {
+        let pip_j = state.pip(j);
+        let keep = pip_j >= config.active_pip_enter
+            || beta_changes[j] > delta_enter_tol
+            || (was_active[j] && pip_j >= config.active_pip_exit);
+        if keep {
+            is_active[j] = true;
+            active_count += 1;
+        }
+    }
+
+    let min_keep = p.min(config.active_min_size);
+    if active_count < min_keep {
+        let mut candidates: Vec<(usize, f64)> = (0..p)
+            .filter(|&j| !is_active[j])
+            .map(|j| (j, state.pip(j)))
+            .collect();
+        let need = min_keep - active_count;
+        if need < candidates.len() {
+            candidates.select_nth_unstable_by(need, |a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            candidates.truncate(need);
+        }
+        for (j, _) in candidates {
+            is_active[j] = true;
+        }
+    }
+
+    let mut active_indices = Vec::with_capacity(p.min(active_count.max(min_keep)));
+    if let Some(order) = scan_order_indices {
+        for &j in order {
+            if is_active[j] {
+                active_indices.push(j);
+            }
+        }
+    } else {
+        for (j, &flag) in is_active.iter().enumerate() {
+            if flag {
+                active_indices.push(j);
+            }
+        }
+    }
+    (is_active, active_indices)
+}
+
+/// Refresh decoded `f32` rows for `active_indices` from a non-dense backend
+/// using `backend.block_rows()`-bounded `fill_block` slices so only active rows
+/// are read/decoded, without any $O(p)$ index map, oversized backend scratch
+/// buffer, or simultaneous old+new cache allocation.
+///
+/// Returns `(cache_available, rows_read, current_cache_bytes)`.
+fn refresh_active_row_cache<B: BayesMarkerBackend>(
+    backend: &mut B,
+    active_indices: &[usize],
+    n: usize,
+    active_cache: &mut Option<Vec<f32>>,
+) -> Result<(bool, usize, usize), String> {
+    let max_rows = backend.block_rows().max(1);
+    let needed_elems = active_indices.len().checked_mul(n);
+    let needed_bytes = needed_elems.and_then(|elems| elems.checked_mul(std::mem::size_of::<f32>()));
+    let planned_scratch_bytes = max_rows
+        .checked_mul(n)
+        .and_then(|elems| elems.checked_mul(std::mem::size_of::<f32>()));
+    let (Some(elems), Some(bytes), Some(planned_scratch)) =
+        (needed_elems, needed_bytes, planned_scratch_bytes)
+    else {
+        *active_cache = None;
+        return Ok((false, 0, 0));
+    };
+    let effective_scratch = planned_scratch.max(backend.scratch_capacity_bytes());
+    if bytes
+        .checked_add(effective_scratch)
+        .map_or(true, |total| total > ACTIVE_CACHE_MAX_BYTES)
+    {
+        *active_cache = None;
+        return Ok((false, 0, 0));
+    }
+
+    // Reuse buffer in place when capacity suffices and stays within the combined
+    // cache + scratch budget; explicitly drop before allocating a replacement so
+    // old and new caches never coexist.
+    let mut buf = match active_cache.take() {
+        Some(mut existing) => {
+            let existing_bytes = existing
+                .capacity()
+                .saturating_mul(std::mem::size_of::<f32>());
+            let fits_combined_budget = existing_bytes
+                .checked_add(effective_scratch)
+                .map_or(false, |total| total <= ACTIVE_CACHE_MAX_BYTES);
+            if existing.capacity() >= elems
+                && fits_combined_budget
+                && !(existing.capacity() > elems.saturating_mul(2)
+                    && existing_bytes > 16 * 1024 * 1024)
+            {
+                existing.resize(elems, 0.0_f32);
+                existing
+            } else {
+                drop(existing);
+                vec![0.0_f32; elems]
+            }
+        }
+        None => vec![0.0_f32; elems],
+    };
+
+    // Group active_indices into maximal contiguous runs and chunk each run by
+    // `backend.block_rows()` so the backend's internal scratch buffer stays bounded.
+    let mut idx = 0usize;
+    while idx < active_indices.len() {
+        let run_start = active_indices[idx];
+        let mut run_len = 1usize;
+        while idx + run_len < active_indices.len()
+            && active_indices[idx + run_len] == run_start + run_len
+        {
+            run_len += 1;
+        }
+        let mut offset = 0usize;
+        while offset < run_len {
+            let take = (run_len - offset).min(max_rows);
+            let dst_start = (idx + offset) * n;
+            let dst_end = (idx + offset + take) * n;
+            backend.fill_block(
+                run_start + offset,
+                run_start + offset + take,
+                &mut buf[dst_start..dst_end],
+                n,
+            )?;
+            offset += take;
+        }
+        idx += run_len;
+    }
+
+    let cache_bytes = buf.capacity().saturating_mul(std::mem::size_of::<f32>());
+    *active_cache = Some(buf);
+    Ok((true, active_indices.len(), cache_bytes))
+}
+
+/// P1.1 CPU Dynamic Active-Set CAVI Variational EM solver.
+///
+/// Guarantees:
+/// 1. Periodic full-genome scans (`active_refresh_interval`) allowing inactive SNPs to re-enter.
+/// 2. Exact preservation of inactive-set contributions in hyperparameter updates and ELBO.
+/// 3. Mandatory full-genome CAVI verification sweep before declaring convergence.
+/// 4. Strict global ELBO monotonicity across both inner active and full sweeps.
+#[allow(clippy::too_many_arguments)]
+pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
+    backend: &mut B,
+    dense_matrix: Option<&[f32]>,
+    y: &[f64],
+    x: &[f64],
+    q: usize,
+    config: &BayesRViConfig,
+) -> Result<BayesRViResult, String> {
+    let n = backend.n_samples();
+    let p = backend.n_markers();
+    if n <= 1 {
+        return Err("BayesR VI requires n > 1".to_string());
+    }
+    if p == 0 {
+        return Err("BayesR VI requires at least 1 marker".to_string());
+    }
+    if y.len() != n {
+        return Err("BayesR VI phenotype length does not match genotype samples".to_string());
+    }
+    if q == 0 || x.len() != n.saturating_mul(q) {
+        return Err("BayesR VI covariate dimensions are incompatible".to_string());
+    }
+    if config.max_iter == 0 {
+        return Err("BayesR VI max_iter must be > 0".to_string());
+    }
+    if let Some(mts) = config.max_total_sweeps {
+        if mts < config.max_iter {
+            return Err("BayesR VI max_total_sweeps must be >= max_iter".to_string());
+        }
+    }
+    if !(config.elbo_abs_tol.is_finite() && config.elbo_abs_tol >= 0.0) {
+        return Err("BayesR VI elbo_abs_tol must be finite and >= 0".to_string());
+    }
+    if !(config.elbo_rel_tol.is_finite() && config.elbo_rel_tol >= 0.0) {
+        return Err("BayesR VI elbo_rel_tol must be finite and >= 0".to_string());
+    }
+    if !(config.beta_tol.is_finite() && config.beta_tol >= 0.0) {
+        return Err("BayesR VI beta_tol must be finite and >= 0".to_string());
+    }
+    if !(config.elbo_mono_abs_tol.is_finite() && config.elbo_mono_abs_tol >= 0.0) {
+        return Err("BayesR VI elbo_mono_abs_tol must be finite and >= 0".to_string());
+    }
+    if !(config.elbo_mono_rel_tol.is_finite() && config.elbo_mono_rel_tol >= 0.0) {
+        return Err("BayesR VI elbo_mono_rel_tol must be finite and >= 0".to_string());
+    }
+    if config.active_refresh_interval == 0 {
+        return Err("BayesR ActiveVI active_refresh_interval must be >= 1".to_string());
+    }
+    if config.active_warmup_full_sweeps == 0 {
+        return Err("BayesR ActiveVI active_warmup_full_sweeps must be >= 1".to_string());
+    }
+    if !(config.active_pip_enter.is_finite() && (0.0..=1.0).contains(&config.active_pip_enter)) {
+        return Err("BayesR ActiveVI active_pip_enter must be finite and in [0, 1]".to_string());
+    }
+    if !(config.active_pip_exit.is_finite() && (0.0..=1.0).contains(&config.active_pip_exit)) {
+        return Err("BayesR ActiveVI active_pip_exit must be finite and in [0, 1]".to_string());
+    }
+    if config.active_pip_exit > config.active_pip_enter {
+        return Err("BayesR ActiveVI active_pip_exit must be <= active_pip_enter".to_string());
+    }
+    if !(config.r2.is_finite() && config.r2 > 0.0 && config.r2 < 1.0) {
+        return Err("BayesR VI r2 must be finite and in (0, 1)".to_string());
+    }
+    if !(config.df0_e.is_finite() && config.df0_e > 0.0) {
+        return Err("BayesR VI df0_e must be finite and > 0".to_string());
+    }
+    if !(config.df0_lambda.is_finite() && config.df0_lambda > 0.0) {
+        return Err("BayesR VI df0_lambda must be finite and > 0".to_string());
+    }
+    if !config
+        .dirichlet_alpha
+        .iter()
+        .all(|a| a.is_finite() && *a >= 1.0)
+    {
+        return Err("BayesR VI dirichlet_alpha values must be finite and >= 1.0".to_string());
+    }
+    validate_bayesr_vi_prior(&config.pi_init, &config.gamma)?;
+
+    if dense_matrix.is_none() && config.scan_order != ScanOrder::Forward {
+        return Err(
+            "Non-forward scan_order is only supported on dense or predecoded genotype matrices"
+                .to_string(),
+        );
+    }
+
+    let fixed_effects = BayesFixedEffectBackend::new(x, n, q)?;
+    let fixed_init = fixed_effects.initial_state(y)?;
+    let prior_calibration = BayesPriorCalibration::from_fixed_init(
+        &fixed_init,
+        config.r2,
+        config.df0_e,
+        config.prior_ss_e,
+    )?;
+
+    let fused_2bit_spec = backend.fused_2bit_spec();
+    let (x2, mean_x, msx) = if let Some(ref spec) = fused_2bit_spec {
+        let (x2, mean_x) = compute_x2_mean_x_2bit(backend, spec, n, p)?;
+        let msx = x2.iter().sum::<f64>() / (n as f64) - mean_x.iter().map(|v| v * v).sum::<f64>();
+        (x2, mean_x, msx)
+    } else {
+        marker_sufficient_stats(backend, n, p)?
+    };
+    if !(msx.is_finite() && msx > 0.0) {
+        return Err("BayesR VI marker mean square must be positive".to_string());
+    }
+
+    let scale_cal = resolve_bayesr_vi_scale(
+        &prior_calibration,
+        msx,
+        config.r2,
+        &config.pi_init,
+        &config.gamma,
+        config.df0_lambda,
+        config.s0_lambda2,
+    )?;
+    let s0_lambda2 = scale_cal.s0_lambda2;
+    let prior_ss_e = prior_calibration.prior_ss_e;
+
+    let pi_total: f64 = config.pi_init.iter().sum();
+    let mut pi_norm = [0.0_f64; BAYESR_VI_COMPONENTS];
+    for k in 0..BAYESR_VI_COMPONENTS {
+        pi_norm[k] = config.pi_init[k] / pi_total;
+    }
+
+    let initial_sigma_e2 = match config.initial_sigma_e2 {
+        Some(v) => {
+            if !(v.is_finite() && v > 0.0) {
+                return Err("BayesR VI initial_sigma_e2 must be finite and > 0".to_string());
+            }
+            v
+        }
+        None => prior_calibration.initial_var_e,
+    };
+    let initial_sigma_lambda2 = match config.initial_sigma_lambda2 {
+        Some(v) => {
+            if !(v.is_finite() && v > 0.0) {
+                return Err("BayesR VI initial_sigma_lambda2 must be finite and > 0".to_string());
+            }
+            v
+        }
+        None => scale_cal.initial_sigma_lambda2,
+    };
+
+    let x2_x = fixed_effects.x2_x();
+    let mut state = BayesRViState::new(
+        p,
+        fixed_init.alpha,
+        fixed_init.residual,
+        pi_norm,
+        config.gamma,
+        initial_sigma_lambda2,
+        initial_sigma_e2,
+    );
+
+    let include_sigma_e2_prior =
+        config.hyperparam_update == HyperparameterUpdate::Map && config.update_sigma_e2;
+    let include_sigma_lambda2_prior =
+        config.hyperparam_update == HyperparameterUpdate::Map && config.update_sigma_lambda2;
+    let include_pi_prior =
+        config.hyperparam_update == HyperparameterUpdate::Map && config.update_pi;
+
+    let mut prev_elbo = evaluate_elbo(
+        &state,
+        &x2,
+        &config.gamma,
+        n,
+        prior_ss_e,
+        config.df0_e,
+        s0_lambda2,
+        config.df0_lambda,
+        &config.dirichlet_alpha,
+        config.hyperparam_update,
+        include_sigma_e2_prior,
+        include_sigma_lambda2_prior,
+        include_pi_prior,
+    )?;
+
+    let scan_indices = if dense_matrix.is_some() {
+        Some(build_scan_order(p, config.scan_order))
+    } else {
+        None
+    };
+
+    // Separate logical active-set membership (`is_active`, initialized to all false
+    // so the first post-warmup selection applies `active_pip_enter`) from the
+    // execution mode (`use_full_sweep_mode`).
+    let mut is_active = vec![false; p];
+    let mut has_active_partition = false;
+    let mut use_full_sweep_mode = true;
+    let mut active_indices: Vec<usize> = Vec::new();
+    let mut inactive_summary = InactiveSetSummary::default();
+    let mut active_cache: Option<Vec<f32>> = None;
+    let mut cached_active_indices: Vec<usize> = Vec::new();
+    let mut beta_changes = vec![0.0_f64; p];
+
+    let mut elbo_trace = Vec::with_capacity(config.max_iter.min(1024));
+    let mut max_elbo_drop = 0.0_f64;
+    let mut converged = false;
+    let mut actual_iterations = 0usize;
+    let mut full_sweeps = 0usize;
+    let mut active_sweeps = 0usize;
+    let mut active_size_sum = 0usize;
+    let mut reentry_count = 0usize;
+    let mut cache_refreshes = 0usize;
+    let mut genotype_rows_read = 0usize;
+    let mut cache_bytes_peak = 0usize;
+    let mut inner_since_refresh = 0usize;
+    let mut need_full_sweep = true;
+
+    let max_total_sweeps = match config.max_total_sweeps {
+        Some(v) => v,
+        None => config
+            .max_iter
+            .saturating_mul(config.active_refresh_interval.saturating_add(1))
+            .max(config.max_iter),
+    };
+
+    while full_sweeps < config.max_iter && actual_iterations < max_total_sweeps {
+        actual_iterations += 1;
+        let iter = actual_iterations;
+        let inv_var_e = 1.0 / state.sigma_e2;
+
+        // 1. Deterministic Gauss-Seidel update for fixed effects alpha.
+        if config.update_fixed_effects {
+            update_alpha_deterministic_gauss_seidel(
+                x,
+                n,
+                q,
+                inv_var_e,
+                INV_VAR_B_FIXED,
+                &x2_x,
+                &mut state.alpha,
+                &mut state.residual,
+            );
+        }
+
+        let mut log_pi = [0.0_f64; BAYESR_VI_COMPONENTS];
+        let mut tau2 = [0.0_f64; BAYESR_VI_COMPONENTS];
+        for k in 0..BAYESR_VI_COMPONENTS {
+            log_pi[k] = state.pi[k].ln();
+            tau2[k] = config.gamma[k] * state.sigma_lambda2;
+        }
+        let sigma_e2 = state.sigma_e2;
+        let mut max_beta_change = 0.0_f64;
+
+        let can_run_active = dense_matrix.is_some() || active_cache.is_some();
+        let do_full_sweep = need_full_sweep
+            || use_full_sweep_mode
+            || full_sweeps < config.active_warmup_full_sweeps
+            || inner_since_refresh >= config.active_refresh_interval
+            || !can_run_active;
+
+        if do_full_sweep {
+            beta_changes.fill(0.0);
+            if let (Some(m_dense), Some(order)) = (dense_matrix, scan_indices.as_ref()) {
+                for &j in order {
+                    let marker = &m_dense[j * n..(j + 1) * n];
+                    let old_beta = state.beta_mean[j];
+                    let dot = dot_f64_f32(&state.residual, marker);
+                    let u = dot + old_beta * x2[j];
+                    let (phi_j, mu_j, s2_j, new_beta, new_m2) =
+                        update_single_marker_variational(&log_pi, &tau2, u, x2[j], sigma_e2)?;
+                    let delta = old_beta - new_beta;
+                    if delta != 0.0 {
+                        axpy_f64_f32(delta, marker, &mut state.residual);
+                        let abs_delta = delta.abs();
+                        beta_changes[j] = abs_delta;
+                        max_beta_change = max_beta_change.max(abs_delta);
+                    }
+                    let base = j * BAYESR_VI_COMPONENTS;
+                    state.phi[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&phi_j);
+                    state.cond_mean[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&mu_j);
+                    state.cond_var[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&s2_j);
+                    state.beta_mean[j] = new_beta;
+                    state.beta_second_moment[j] = new_m2;
+                }
+            } else if let Some(ref spec) = fused_2bit_spec {
+                backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
+                    for offset in 0..(row_end - row_start) {
+                        let j = row_start + offset;
+                        let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
+                        let lut = &spec.luts[j];
+                        let old_beta = state.beta_mean[j];
+                        let dot = dot_2bit_row_f64(row_bytes, &state.residual, lut, spec);
+                        let u = dot + old_beta * x2[j];
+                        let (phi_j, mu_j, s2_j, new_beta, new_m2) =
+                            update_single_marker_variational(&log_pi, &tau2, u, x2[j], sigma_e2)?;
+                        let delta = old_beta - new_beta;
+                        if delta != 0.0 {
+                            axpy_2bit_row_f64(delta, row_bytes, lut, &mut state.residual, spec);
+                            let abs_delta = delta.abs();
+                            beta_changes[j] = abs_delta;
+                            max_beta_change = max_beta_change.max(abs_delta);
+                        }
+                        let base = j * BAYESR_VI_COMPONENTS;
+                        state.phi[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&phi_j);
+                        state.cond_mean[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&mu_j);
+                        state.cond_var[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&s2_j);
+                        state.beta_mean[j] = new_beta;
+                        state.beta_second_moment[j] = new_m2;
+                    }
+                    Ok(())
+                })?;
+            } else {
+                backend.for_each_block(|row_start, row_end, marker_block| {
+                    for offset in 0..(row_end - row_start) {
+                        let j = row_start + offset;
+                        let marker = &marker_block[offset * n..(offset + 1) * n];
+                        let old_beta = state.beta_mean[j];
+                        let dot = dot_f64_f32(&state.residual, marker);
+                        let u = dot + old_beta * x2[j];
+                        let (phi_j, mu_j, s2_j, new_beta, new_m2) =
+                            update_single_marker_variational(&log_pi, &tau2, u, x2[j], sigma_e2)?;
+                        let delta = old_beta - new_beta;
+                        if delta != 0.0 {
+                            axpy_f64_f32(delta, marker, &mut state.residual);
+                            let abs_delta = delta.abs();
+                            beta_changes[j] = abs_delta;
+                            max_beta_change = max_beta_change.max(abs_delta);
+                        }
+                        let base = j * BAYESR_VI_COMPONENTS;
+                        state.phi[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&phi_j);
+                        state.cond_mean[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&mu_j);
+                        state.cond_var[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&s2_j);
+                        state.beta_mean[j] = new_beta;
+                        state.beta_second_moment[j] = new_m2;
+                    }
+                    Ok(())
+                })?;
+            }
+
+            full_sweeps += 1;
+            genotype_rows_read = genotype_rows_read.saturating_add(p);
+            inner_since_refresh = 0;
+            need_full_sweep = false;
+
+            if full_sweeps % RESIDUAL_RECOMPUTE_INTERVAL == 0 {
+                recompute_residual_backend_f64(
+                    y,
+                    x,
+                    q,
+                    backend,
+                    &state.alpha,
+                    &state.beta_mean,
+                    &mut state.residual,
+                )?;
+            }
+
+            // Exact full M-step over all p markers.
+            let mut phi_sum = [0.0_f64; BAYESR_VI_COMPONENTS];
+            let mut scaled_second_moment_sum = 0.0_f64;
+            let mut rss_var_corr = 0.0_f64;
+            for j in 0..p {
+                let base = j * BAYESR_VI_COMPONENTS;
+                phi_sum[0] += state.phi[base];
+                for k in 1..BAYESR_VI_COMPONENTS {
+                    let phik = state.phi[base + k];
+                    phi_sum[k] += phik;
+                    let mu = state.cond_mean[base + k];
+                    let s2 = state.cond_var[base + k];
+                    scaled_second_moment_sum += phik * (mu * mu + s2) / config.gamma[k];
+                }
+                let var_j = (state.beta_second_moment[j] - state.beta_mean[j] * state.beta_mean[j])
+                    .max(0.0);
+                rss_var_corr += x2[j] * var_j;
+            }
+            let active_mass = phi_sum[1] + phi_sum[2] + phi_sum[3];
+
+            if config.update_pi {
+                let mut new_pi = [0.0_f64; BAYESR_VI_COMPONENTS];
+                let mut denom = 0.0_f64;
+                for k in 0..BAYESR_VI_COMPONENTS {
+                    let prior_add = if config.hyperparam_update == HyperparameterUpdate::Map {
+                        config.dirichlet_alpha[k] - 1.0
+                    } else {
+                        0.0
+                    };
+                    let num = (phi_sum[k] + prior_add).max(PI_FLOOR);
+                    new_pi[k] = num;
+                    denom += num;
+                }
+                for k in 0..BAYESR_VI_COMPONENTS {
+                    state.pi[k] = new_pi[k] / denom;
+                }
+            }
+            if config.update_sigma_lambda2 {
+                let new_sigma_lambda2 = match config.hyperparam_update {
+                    HyperparameterUpdate::Map => {
+                        let num = config.df0_lambda * s0_lambda2 + scaled_second_moment_sum;
+                        let den = config.df0_lambda + 2.0 + active_mass;
+                        (num / den).max(VAR_FLOOR)
+                    }
+                    HyperparameterUpdate::Ml => {
+                        if active_mass > 1.0e-12 {
+                            (scaled_second_moment_sum / active_mass).max(VAR_FLOOR)
+                        } else {
+                            state.sigma_lambda2
+                        }
+                    }
+                };
+                if !(new_sigma_lambda2.is_finite() && new_sigma_lambda2 > 0.0) {
+                    return Err(
+                        "BayesR VI sigma_lambda2 became non-finite or non-positive".to_string()
+                    );
+                }
+                state.sigma_lambda2 = new_sigma_lambda2;
+            }
+            if config.update_sigma_e2 {
+                let expected_rss = ddot_f64(&state.residual, &state.residual) + rss_var_corr;
+                let new_sigma_e2 = match config.hyperparam_update {
+                    HyperparameterUpdate::Map => {
+                        (expected_rss + prior_ss_e) / (n as f64 + config.df0_e + 2.0)
+                    }
+                    HyperparameterUpdate::Ml => expected_rss / (n as f64),
+                }
+                .max(VAR_FLOOR);
+                if !(new_sigma_e2.is_finite() && new_sigma_e2 > 0.0) {
+                    return Err("BayesR VI sigma_e2 became non-finite or non-positive".to_string());
+                }
+                state.sigma_e2 = new_sigma_e2;
+            }
+
+            let elbo = evaluate_elbo(
+                &state,
+                &x2,
+                &config.gamma,
+                n,
+                prior_ss_e,
+                config.df0_e,
+                s0_lambda2,
+                config.df0_lambda,
+                &config.dirichlet_alpha,
+                config.hyperparam_update,
+                include_sigma_e2_prior,
+                include_sigma_lambda2_prior,
+                include_pi_prior,
+            )?;
+            elbo_trace.push(elbo);
+
+            let drop = prev_elbo - elbo;
+            if drop > max_elbo_drop {
+                max_elbo_drop = drop;
+            }
+            let mono_tol = config.elbo_mono_abs_tol + config.elbo_mono_rel_tol * prev_elbo.abs();
+            if config.strict_elbo_monotonicity && drop > mono_tol {
+                return Err(format!(
+                    "BayesR ActiveVI ELBO decreased on full sweep at iter {iter}: prev={prev_elbo:.12e}, curr={elbo:.12e}, drop={drop:.6e} > tol={mono_tol:.6e}"
+                ));
+            }
+
+            let conv_tol = config.elbo_abs_tol + config.elbo_rel_tol * prev_elbo.abs();
+            let elbo_delta = (elbo - prev_elbo).abs();
+            prev_elbo = elbo;
+
+            // Global convergence is ONLY declared after a full-genome CAVI sweep.
+            if elbo_delta <= conv_tol && max_beta_change <= config.beta_tol {
+                converged = true;
+                break;
+            }
+
+            // Refresh active set after warmup full sweeps.
+            if full_sweeps >= config.active_warmup_full_sweeps {
+                let (next_is_active, next_active_indices) = select_active_set(
+                    &state,
+                    &beta_changes,
+                    &is_active,
+                    scan_indices.as_deref(),
+                    config,
+                );
+                if has_active_partition {
+                    for j in 0..p {
+                        if !is_active[j] && next_is_active[j] {
+                            reentry_count += 1;
+                        }
+                    }
+                }
+                is_active = next_is_active;
+                active_indices = next_active_indices;
+                has_active_partition = true;
+                let active_max_change = active_indices
+                    .iter()
+                    .map(|&j| beta_changes[j])
+                    .fold(0.0_f64, f64::max);
+                if active_max_change <= config.beta_tol {
+                    // Active markers are already stationary for current hyperparameters;
+                    // switch execution mode to full sweep and release idle row cache
+                    // without overwriting logical `is_active`.
+                    use_full_sweep_mode = true;
+                    need_full_sweep = true;
+                    active_cache = None;
+                    cached_active_indices.clear();
+                } else if active_indices.len() * 4 < p * 3 {
+                    use_full_sweep_mode = false;
+                    inactive_summary =
+                        build_inactive_summary(&state, &x2, &config.gamma, &is_active);
+                    if dense_matrix.is_none() && active_indices != cached_active_indices {
+                        let (ok, rows_read, cache_bytes) = refresh_active_row_cache(
+                            backend,
+                            &active_indices,
+                            n,
+                            &mut active_cache,
+                        )?;
+                        if ok {
+                            cache_refreshes += 1;
+                            genotype_rows_read = genotype_rows_read.saturating_add(rows_read);
+                            cache_bytes_peak = cache_bytes_peak.max(cache_bytes);
+                            cached_active_indices = active_indices.clone();
+                        } else {
+                            cached_active_indices.clear();
+                            use_full_sweep_mode = true;
+                        }
+                    }
+                } else {
+                    // Active set is too large (>= 75% of p) for active-only sweeps;
+                    // fall back to full-sweep execution while preserving logical `is_active`.
+                    use_full_sweep_mode = true;
+                    inactive_summary = InactiveSetSummary::default();
+                    active_cache = None;
+                    cached_active_indices.clear();
+                }
+            }
+        } else {
+            // Inner active-only CAVI sweep: O(|A| * n).
+            active_sweeps += 1;
+            inner_since_refresh += 1;
+            active_size_sum += active_indices.len();
+            if dense_matrix.is_some() {
+                genotype_rows_read = genotype_rows_read.saturating_add(active_indices.len());
+            }
+
+            if let Some(m_dense) = dense_matrix {
+                for &j in &active_indices {
+                    let marker = &m_dense[j * n..(j + 1) * n];
+                    let old_beta = state.beta_mean[j];
+                    let dot = dot_f64_f32(&state.residual, marker);
+                    let u = dot + old_beta * x2[j];
+                    let (phi_j, mu_j, s2_j, new_beta, new_m2) =
+                        update_single_marker_variational(&log_pi, &tau2, u, x2[j], sigma_e2)?;
+                    let delta = old_beta - new_beta;
+                    if delta != 0.0 {
+                        axpy_f64_f32(delta, marker, &mut state.residual);
+                        max_beta_change = max_beta_change.max(delta.abs());
+                    }
+                    let base = j * BAYESR_VI_COMPONENTS;
+                    state.phi[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&phi_j);
+                    state.cond_mean[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&mu_j);
+                    state.cond_var[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&s2_j);
+                    state.beta_mean[j] = new_beta;
+                    state.beta_second_moment[j] = new_m2;
+                }
+            } else if let Some(ref cache) = active_cache {
+                for (slot, &j) in active_indices.iter().enumerate() {
+                    let marker = &cache[slot * n..(slot + 1) * n];
+                    let old_beta = state.beta_mean[j];
+                    let dot = dot_f64_f32(&state.residual, marker);
+                    let u = dot + old_beta * x2[j];
+                    let (phi_j, mu_j, s2_j, new_beta, new_m2) =
+                        update_single_marker_variational(&log_pi, &tau2, u, x2[j], sigma_e2)?;
+                    let delta = old_beta - new_beta;
+                    if delta != 0.0 {
+                        axpy_f64_f32(delta, marker, &mut state.residual);
+                        max_beta_change = max_beta_change.max(delta.abs());
+                    }
+                    let base = j * BAYESR_VI_COMPONENTS;
+                    state.phi[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&phi_j);
+                    state.cond_mean[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&mu_j);
+                    state.cond_var[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&s2_j);
+                    state.beta_mean[j] = new_beta;
+                    state.beta_second_moment[j] = new_m2;
+                }
+            }
+
+            // Exact global M-step combining frozen inactive_summary + active_indices.
+            let mut phi_sum = inactive_summary.phi_sum;
+            let mut scaled_second_moment_sum = inactive_summary.scaled_second_moment_sum;
+            let mut rss_var_corr = inactive_summary.rss_var_corr;
+            for &j in &active_indices {
+                let base = j * BAYESR_VI_COMPONENTS;
+                phi_sum[0] += state.phi[base];
+                for k in 1..BAYESR_VI_COMPONENTS {
+                    let phik = state.phi[base + k];
+                    phi_sum[k] += phik;
+                    let mu = state.cond_mean[base + k];
+                    let s2 = state.cond_var[base + k];
+                    scaled_second_moment_sum += phik * (mu * mu + s2) / config.gamma[k];
+                }
+                let var_j = (state.beta_second_moment[j] - state.beta_mean[j] * state.beta_mean[j])
+                    .max(0.0);
+                rss_var_corr += x2[j] * var_j;
+            }
+            let active_mass = phi_sum[1] + phi_sum[2] + phi_sum[3];
+
+            if config.update_pi {
+                let mut new_pi = [0.0_f64; BAYESR_VI_COMPONENTS];
+                let mut denom = 0.0_f64;
+                for k in 0..BAYESR_VI_COMPONENTS {
+                    let prior_add = if config.hyperparam_update == HyperparameterUpdate::Map {
+                        config.dirichlet_alpha[k] - 1.0
+                    } else {
+                        0.0
+                    };
+                    let num = (phi_sum[k] + prior_add).max(PI_FLOOR);
+                    new_pi[k] = num;
+                    denom += num;
+                }
+                for k in 0..BAYESR_VI_COMPONENTS {
+                    state.pi[k] = new_pi[k] / denom;
+                }
+            }
+            if config.update_sigma_lambda2 {
+                let new_sigma_lambda2 = match config.hyperparam_update {
+                    HyperparameterUpdate::Map => {
+                        let num = config.df0_lambda * s0_lambda2 + scaled_second_moment_sum;
+                        let den = config.df0_lambda + 2.0 + active_mass;
+                        (num / den).max(VAR_FLOOR)
+                    }
+                    HyperparameterUpdate::Ml => {
+                        if active_mass > 1.0e-12 {
+                            (scaled_second_moment_sum / active_mass).max(VAR_FLOOR)
+                        } else {
+                            state.sigma_lambda2
+                        }
+                    }
+                };
+                if !(new_sigma_lambda2.is_finite() && new_sigma_lambda2 > 0.0) {
+                    return Err(
+                        "BayesR VI sigma_lambda2 became non-finite or non-positive".to_string()
+                    );
+                }
+                state.sigma_lambda2 = new_sigma_lambda2;
+            }
+            if config.update_sigma_e2 {
+                let expected_rss = ddot_f64(&state.residual, &state.residual) + rss_var_corr;
+                let new_sigma_e2 = match config.hyperparam_update {
+                    HyperparameterUpdate::Map => {
+                        (expected_rss + prior_ss_e) / (n as f64 + config.df0_e + 2.0)
+                    }
+                    HyperparameterUpdate::Ml => expected_rss / (n as f64),
+                }
+                .max(VAR_FLOOR);
+                if !(new_sigma_e2.is_finite() && new_sigma_e2 > 0.0) {
+                    return Err("BayesR VI sigma_e2 became non-finite or non-positive".to_string());
+                }
+                state.sigma_e2 = new_sigma_e2;
+            }
+
+            let elbo = evaluate_elbo_active(
+                &state,
+                &x2,
+                &active_indices,
+                &inactive_summary,
+                &config.gamma,
+                n,
+                prior_ss_e,
+                config.df0_e,
+                s0_lambda2,
+                config.df0_lambda,
+                &config.dirichlet_alpha,
+                config.hyperparam_update,
+                include_sigma_e2_prior,
+                include_sigma_lambda2_prior,
+                include_pi_prior,
+            )?;
+            elbo_trace.push(elbo);
+
+            let drop = prev_elbo - elbo;
+            if drop > max_elbo_drop {
+                max_elbo_drop = drop;
+            }
+            let mono_tol = config.elbo_mono_abs_tol + config.elbo_mono_rel_tol * prev_elbo.abs();
+            if config.strict_elbo_monotonicity && drop > mono_tol {
+                return Err(format!(
+                    "BayesR ActiveVI ELBO decreased on active sweep at iter {iter}: prev={prev_elbo:.12e}, curr={elbo:.12e}, drop={drop:.6e} > tol={mono_tol:.6e}"
+                ));
+            }
+
+            let conv_tol = config.elbo_abs_tol + config.elbo_rel_tol * prev_elbo.abs();
+            let elbo_delta = (elbo - prev_elbo).abs();
+            prev_elbo = elbo;
+
+            // Inner convergence triggers a mandatory full-genome CAVI verification sweep.
+            if elbo_delta <= conv_tol && max_beta_change <= config.beta_tol {
+                need_full_sweep = true;
+            }
+        }
+    }
+
+    recompute_residual_backend_f64(
+        y,
+        x,
+        q,
+        backend,
+        &state.alpha,
+        &state.beta_mean,
+        &mut state.residual,
+    )?;
+
+    let mut varbeta = Vec::with_capacity(p);
+    let mut pip = Vec::with_capacity(p);
+    let mut var_g_post_corr = 0.0_f64;
+    for j in 0..p {
+        let vj = state.marginal_var(j);
+        varbeta.push(vj);
+        pip.push(state.pip(j));
+        let centered_ss = (x2[j] - (n as f64) * mean_x[j] * mean_x[j]).max(0.0);
+        var_g_post_corr += centered_ss * vj;
+    }
+    let var_g_mean = genetic_variance_from_residual(y, &state.residual, x, &state.alpha, n, q);
+    let var_g = (var_g_mean + var_g_post_corr / ((n - 1) as f64)).max(0.0);
+    let h2_mean = if var_g + state.sigma_e2 > 0.0 {
+        var_g / (var_g + state.sigma_e2)
+    } else {
+        0.0
+    };
+    let mean_active_size = if active_sweeps > 0 {
+        (active_size_sum as f64) / (active_sweeps as f64)
+    } else {
+        p as f64
+    };
+    let stop_reason = if converged {
+        BayesRViStopReason::Converged
+    } else if full_sweeps >= config.max_iter {
+        BayesRViStopReason::MaxFullSweeps
+    } else {
+        BayesRViStopReason::MaxTotalSweeps
+    };
+    let final_active_size = if has_active_partition {
+        active_indices.len()
+    } else {
+        p
+    };
+
+    Ok(BayesRViResult {
+        beta: state.beta_mean,
+        alpha: state.alpha,
+        varbeta,
+        second_moment: state.beta_second_moment,
+        vare: state.sigma_e2,
+        var_g,
+        h2_mean,
+        pip,
+        component_prob: state.phi,
+        cond_mean: state.cond_mean,
+        cond_var: state.cond_var,
+        pi: state.pi,
+        sigma_lambda2: state.sigma_lambda2,
+        elbo: prev_elbo,
+        elbo_trace,
+        max_elbo_drop,
+        converged,
+        stop_reason,
+        max_full_sweeps: config.max_iter,
+        max_total_sweeps,
+        actual_iterations,
+        full_sweeps,
+        active_sweeps,
+        final_active_size,
+        mean_active_size,
+        reentry_count,
+        cache_refreshes,
+        genotype_rows_read,
+        cache_bytes_peak,
+        solver: BayesRSolver::ActiveVi,
+    })
+}
+
 /// Dispatch helper enforcing explicit solver separation between Gibbs, VI (P0),
-/// and ActiveVI (P1).
+/// and ActiveVI (P1.1 CPU dynamic active set).
 pub fn bayesr_vi_dense_dispatch(
     solver: BayesRSolver,
     m: &[f32],
@@ -1160,19 +2318,25 @@ pub fn bayesr_vi_dense_dispatch(
             let mut backend = DenseBayesBackend::new(m, n, p)?;
             bayesr_vi_core_impl(&mut backend, Some(m), y, x, q, config)
         }
+        BayesRSolver::ActiveVi => {
+            let n = y.len();
+            let p = m
+                .len()
+                .checked_div(n)
+                .ok_or_else(|| "BayesR VI M has incompatible dimensions".to_string())?;
+            let mut backend = DenseBayesBackend::new(m, n, p)?;
+            bayesr_vi_active_core_impl(&mut backend, Some(m), y, x, q, config)
+        }
         BayesRSolver::Gibbs => Err(
             "BayesRSolver::Gibbs must be dispatched to the existing bayesr Gibbs entry points"
-                .to_string(),
-        ),
-        BayesRSolver::ActiveVi => Err(
-            "BayesRSolver::ActiveVi (GPU batched + dynamic active set) is planned for P1 and not yet implemented in P0"
                 .to_string(),
         ),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn bayesr_vi_packed_core_impl<'a>(
+pub fn bayesr_vi_packed_core_impl_with_solver<'a>(
+    solver: BayesRSolver,
     source: &'a mut BayesPackedSource<'a>,
     n_samples_total: usize,
     y: &[f64],
@@ -1187,6 +2351,12 @@ pub fn bayesr_vi_packed_core_impl<'a>(
     block_rows: Option<usize>,
     pool: Option<&'a Arc<rayon::ThreadPool>>,
 ) -> Result<BayesRViResult, String> {
+    if solver == BayesRSolver::Gibbs {
+        return Err(
+            "BayesRSolver::Gibbs must be dispatched to the existing bayesr Gibbs entry points"
+                .to_string(),
+        );
+    }
     let p = row_flip.len();
     let mut backend = PackedBayesBackend::new(
         source,
@@ -1202,13 +2372,60 @@ pub fn bayesr_vi_packed_core_impl<'a>(
     )?;
     if let Some(m_dense) = backend.maybe_predecode_dense_f32()? {
         let mut dense_backend = DenseBayesBackend::new(&m_dense, sample_indices.len(), p)?;
-        return bayesr_vi_core_impl(&mut dense_backend, Some(&m_dense), y, x, q, config);
+        return match solver {
+            BayesRSolver::Vi => {
+                bayesr_vi_core_impl(&mut dense_backend, Some(&m_dense), y, x, q, config)
+            }
+            BayesRSolver::ActiveVi => {
+                bayesr_vi_active_core_impl(&mut dense_backend, Some(&m_dense), y, x, q, config)
+            }
+            BayesRSolver::Gibbs => unreachable!(),
+        };
     }
-    bayesr_vi_core_impl(&mut backend, None, y, x, q, config)
+    match solver {
+        BayesRSolver::Vi => bayesr_vi_core_impl(&mut backend, None, y, x, q, config),
+        BayesRSolver::ActiveVi => bayesr_vi_active_core_impl(&mut backend, None, y, x, q, config),
+        BayesRSolver::Gibbs => unreachable!(),
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn bayesr_vi_packed_core_impl<'a>(
+    source: &'a mut BayesPackedSource<'a>,
+    n_samples_total: usize,
+    y: &[f64],
+    row_flip: &'a [bool],
+    row_mean: &'a [f32],
+    row_inv_sd: &'a [f32],
+    packed_row_indices: Option<&'a [usize]>,
+    sample_indices: &'a [usize],
+    x: &[f64],
+    q: usize,
+    config: &BayesRViConfig,
+    block_rows: Option<usize>,
+    pool: Option<&'a Arc<rayon::ThreadPool>>,
+) -> Result<BayesRViResult, String> {
+    bayesr_vi_packed_core_impl_with_solver(
+        BayesRSolver::Vi,
+        source,
+        n_samples_total,
+        y,
+        row_flip,
+        row_mean,
+        row_inv_sd,
+        packed_row_indices,
+        sample_indices,
+        x,
+        q,
+        config,
+        block_rows,
+        pool,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn bayesr_vi_stream_bed_core_impl(
+pub fn bayesr_vi_stream_bed_core_impl_with_solver(
+    solver: BayesRSolver,
     prefix: &str,
     y: &[f64],
     n_samples: usize,
@@ -1224,6 +2441,12 @@ pub fn bayesr_vi_stream_bed_core_impl(
     mmap_window_mb: Option<usize>,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> Result<BayesRViResult, String> {
+    if solver == BayesRSolver::Gibbs {
+        return Err(
+            "BayesRSolver::Gibbs must be dispatched to the existing bayesr Gibbs entry points"
+                .to_string(),
+        );
+    }
     if n_samples == 0 {
         return Err("BayesR VI n_samples must be > 0".to_string());
     }
@@ -1252,7 +2475,8 @@ pub fn bayesr_vi_stream_bed_core_impl(
         parse_index_vec_i64_value_error(row_indices_raw, n_source, "row_indices")
             .map_err(|error| error.to_string())?;
     let _blas_guard = OpenBlasThreadGuard::enter(bayes_packed_blas_threads());
-    bayesr_vi_packed_core_impl(
+    bayesr_vi_packed_core_impl_with_solver(
+        solver,
         &mut source,
         n_samples,
         y,
@@ -1265,6 +2489,42 @@ pub fn bayesr_vi_stream_bed_core_impl(
         q,
         config,
         Some(rows),
+        pool,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bayesr_vi_stream_bed_core_impl(
+    prefix: &str,
+    y: &[f64],
+    n_samples: usize,
+    row_indices_raw: &[i64],
+    row_flip: &[bool],
+    row_mean: &[f32],
+    row_inv_sd: &[f32],
+    sample_indices: &[usize],
+    x: &[f64],
+    q: usize,
+    config: &BayesRViConfig,
+    block_rows: Option<usize>,
+    mmap_window_mb: Option<usize>,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> Result<BayesRViResult, String> {
+    bayesr_vi_stream_bed_core_impl_with_solver(
+        BayesRSolver::Vi,
+        prefix,
+        y,
+        n_samples,
+        row_indices_raw,
+        row_flip,
+        row_mean,
+        row_inv_sd,
+        sample_indices,
+        x,
+        q,
+        config,
+        block_rows,
+        mmap_window_mb,
         pool,
     )
 }
@@ -1376,7 +2636,18 @@ fn bayesr_vi_result_to_pydict<'py>(
     out.set_item("elbo_trace", result.elbo_trace.into_pyarray(py))?;
     out.set_item("max_elbo_drop", result.max_elbo_drop)?;
     out.set_item("converged", result.converged)?;
+    out.set_item("stop_reason", result.stop_reason.as_str())?;
+    out.set_item("max_full_sweeps", result.max_full_sweeps)?;
+    out.set_item("max_total_sweeps", result.max_total_sweeps)?;
     out.set_item("actual_iterations", result.actual_iterations)?;
+    out.set_item("full_sweeps", result.full_sweeps)?;
+    out.set_item("active_sweeps", result.active_sweeps)?;
+    out.set_item("final_active_size", result.final_active_size)?;
+    out.set_item("mean_active_size", result.mean_active_size)?;
+    out.set_item("reentry_count", result.reentry_count)?;
+    out.set_item("cache_refreshes", result.cache_refreshes)?;
+    out.set_item("genotype_rows_read", result.genotype_rows_read)?;
+    out.set_item("cache_bytes_peak", result.cache_bytes_peak)?;
     out.set_item("solver", result.solver.as_str())?;
     out.set_item("inference_type", "variational_em_approximate")?;
     Ok(out)
@@ -1489,7 +2760,8 @@ pub fn bayesr_vi<'py>(
     s0_lambda2 = None,
     hyperparam_update = "map",
     threads = 0,
-    block_rows = None
+    block_rows = None,
+    solver = "vi"
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn bayesr_vi_packed<'py>(
@@ -1516,11 +2788,13 @@ pub fn bayesr_vi_packed<'py>(
     hyperparam_update: &str,
     threads: usize,
     block_rows: Option<usize>,
+    solver: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     if n_samples == 0 {
         return Err(PyValueError::new_err("BayesR VI n_samples must be > 0"));
     }
     validate_pyo3_tolerances(elbo_tol, beta_tol)?;
+    let parsed_solver = BayesRSolver::parse(solver).map_err(PyValueError::new_err)?;
     let parsed_hyper =
         HyperparameterUpdate::parse(hyperparam_update).map_err(PyValueError::new_err)?;
     let packed_arr = packed.as_array();
@@ -1592,7 +2866,8 @@ pub fn bayesr_vi_packed<'py>(
             packed_flat: packed_flat.as_ref(),
             bytes_per_snp: n_samples.div_ceil(4),
         };
-        bayesr_vi_packed_core_impl(
+        bayesr_vi_packed_core_impl_with_solver(
+            parsed_solver,
             &mut source,
             n_samples,
             &y_vec,
@@ -1639,7 +2914,8 @@ pub fn bayesr_vi_packed<'py>(
     hyperparam_update = "map",
     threads = 0,
     block_rows = None,
-    mmap_window_mb = None
+    mmap_window_mb = None,
+    solver = "vi"
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn bayesr_vi_stream_bed<'py>(
@@ -1668,11 +2944,13 @@ pub fn bayesr_vi_stream_bed<'py>(
     threads: usize,
     block_rows: Option<usize>,
     mmap_window_mb: Option<usize>,
+    solver: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     if n_samples == 0 {
         return Err(PyValueError::new_err("BayesR VI n_samples must be > 0"));
     }
     validate_pyo3_tolerances(elbo_tol, beta_tol)?;
+    let parsed_solver = BayesRSolver::parse(solver).map_err(PyValueError::new_err)?;
     let parsed_hyper =
         HyperparameterUpdate::parse(hyperparam_update).map_err(PyValueError::new_err)?;
     let row_indices_raw = row_indices.as_slice()?.to_vec();
@@ -1729,7 +3007,8 @@ pub fn bayesr_vi_stream_bed<'py>(
     let pool_owned = get_cached_pool(threads)?;
     let pool = pool_owned.as_ref();
     let result = py.detach(|| {
-        bayesr_vi_stream_bed_core_impl(
+        bayesr_vi_stream_bed_core_impl_with_solver(
+            parsed_solver,
             &prefix,
             &y_vec,
             n_samples,
@@ -2611,16 +3890,18 @@ mod tests {
         }
         let x = vec![1.0_f64; n];
 
-        // Dispatch checks
-        assert!(bayesr_vi_dense_dispatch(
+        // Dispatch checks: ActiveVi (P1.1) succeeds; Gibbs stays isolated in bayesr.rs
+        let r_active = bayesr_vi_dense_dispatch(
             BayesRSolver::ActiveVi,
             &m,
             &y,
             &x,
             1,
-            &BayesRViConfig::default()
+            &BayesRViConfig::default(),
         )
-        .is_err());
+        .expect("ActiveVi should succeed");
+        assert_eq!(r_active.solver, BayesRSolver::ActiveVi);
+        assert!(r_active.converged);
         assert!(bayesr_vi_dense_dispatch(
             BayesRSolver::Gibbs,
             &m,
@@ -3115,5 +4396,767 @@ mod tests {
                 "elbo_mono_rel_tol={bad} must be rejected"
             );
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 12 (P1.1): ActiveVi matches Full CAVI & exact ELBO decomposition
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_12_active_vi_matches_full_cavi_and_exact_elbo_decomposition() {
+        let n = 200usize;
+        let p = 200usize;
+        let mut rng = StdRng::seed_from_u64(1212);
+        let mut m = vec![0.0_f32; p * n];
+        for v in &mut m {
+            *v = rng.sample::<f64, _>(StandardNormal) as f32;
+        }
+        standardize_rows_in_place(&mut m, n, p);
+        let mut beta_true = vec![0.0_f64; p];
+        beta_true[5] = 0.85;
+        beta_true[42] = -0.70;
+        beta_true[117] = 0.55;
+        beta_true[180] = -0.45;
+        let g = predict_gebv(&m, n, p, &beta_true);
+        let y: Vec<f64> = g
+            .iter()
+            .map(|&gi| 1.0 + gi + 0.6 * rng.sample::<f64, _>(StandardNormal))
+            .collect();
+        let x = vec![1.0_f64; n];
+
+        // Verify invalid active-set config parameters are rejected.
+        let mut bad_cfg = BayesRViConfig::default();
+        bad_cfg.active_refresh_interval = 0;
+        assert!(bayesr_vi_dense_dispatch(BayesRSolver::ActiveVi, &m, &y, &x, 1, &bad_cfg).is_err());
+        let mut bad_cfg = BayesRViConfig::default();
+        bad_cfg.active_pip_exit = 0.2;
+        bad_cfg.active_pip_enter = 0.1;
+        assert!(bayesr_vi_dense_dispatch(BayesRSolver::ActiveVi, &m, &y, &x, 1, &bad_cfg).is_err());
+
+        let cfg = BayesRViConfig {
+            max_iter: 500,
+            ..BayesRViConfig::default()
+        };
+        let full = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg)
+            .expect("Full CAVI should succeed");
+        let active = bayesr_vi_dense_dispatch(BayesRSolver::ActiveVi, &m, &y, &x, 1, &cfg)
+            .expect("ActiveVi should succeed");
+
+        assert!(full.converged && active.converged);
+        assert_eq!(active.solver, BayesRSolver::ActiveVi);
+        assert!(
+            active.active_sweeps > 0,
+            "ActiveVi should run inner active sweeps"
+        );
+        assert!(
+            active.full_sweeps < full.actual_iterations,
+            "ActiveVi full_sweeps ({}) should be fewer than Full CAVI iterations ({})",
+            active.full_sweeps,
+            full.actual_iterations
+        );
+        assert!(active.final_active_size < p);
+        assert!(
+            (active.elbo - full.elbo).abs() < 1e-4,
+            "ActiveVi ELBO ({}) vs Full CAVI ({})",
+            active.elbo,
+            full.elbo
+        );
+        assert!(pearson_corr(&active.beta, &full.beta) > 0.9999);
+        assert!(pearson_corr(&active.pip, &full.pip) > 0.999);
+        assert!((active.vare - full.vare).abs() < 1e-4);
+        assert!((active.h2_mean - full.h2_mean).abs() < 1e-4);
+
+        // Verify evaluate_elbo_active algebraically matches evaluate_elbo to machine precision.
+        let mut backend = DenseBayesBackend::new(&m, n, p).unwrap();
+        let (x2, _, _) = marker_sufficient_stats(&mut backend, n, p).unwrap();
+        let residual: Vec<f64> = y
+            .iter()
+            .zip(predict_gebv(&m, n, p, &active.beta).iter())
+            .map(|(&yi, &gi)| yi - active.alpha[0] - gi)
+            .collect();
+        let state = BayesRViState {
+            phi: active.component_prob.clone(),
+            cond_mean: active.cond_mean.clone(),
+            cond_var: active.cond_var.clone(),
+            beta_mean: active.beta.clone(),
+            beta_second_moment: active.second_moment.clone(),
+            alpha: active.alpha.clone(),
+            residual,
+            pi: active.pi,
+            sigma_lambda2: active.sigma_lambda2,
+            sigma_e2: active.vare,
+        };
+        let mut is_active = vec![false; p];
+        let mut active_idx = Vec::new();
+        for j in 0..p {
+            if j % 5 == 0 || active.pip[j] > 1e-3 {
+                is_active[j] = true;
+                active_idx.push(j);
+            }
+        }
+        let inactive = build_inactive_summary(&state, &x2, &cfg.gamma, &is_active);
+        let elbo_full = evaluate_elbo(
+            &state,
+            &x2,
+            &cfg.gamma,
+            n,
+            2.5,
+            cfg.df0_e,
+            0.1,
+            cfg.df0_lambda,
+            &cfg.dirichlet_alpha,
+            cfg.hyperparam_update,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        let elbo_split = evaluate_elbo_active(
+            &state,
+            &x2,
+            &active_idx,
+            &inactive,
+            &cfg.gamma,
+            n,
+            2.5,
+            cfg.df0_e,
+            0.1,
+            cfg.df0_lambda,
+            &cfg.dirichlet_alpha,
+            cfg.hyperparam_update,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(
+            (elbo_full - elbo_split).abs() < 1e-10,
+            "elbo_full={elbo_full} vs elbo_split={elbo_split}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 13 (P1.1): p >> n, strong LD, and highly polygenic benchmarks
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_13_active_vi_p_gg_n_strong_ld_and_polygenic_benchmarks() {
+        use std::time::Instant;
+
+        fn state_memory_bytes(p: usize, n: usize) -> usize {
+            // phi(4) + cond_mean(4) + cond_var(4) + beta_mean(1) + m2(1) = 14 f64s/SNP = 112 B/SNP
+            p * 14 * std::mem::size_of::<f64>() + n * std::mem::size_of::<f64>()
+        }
+
+        // Regime A: p >> n sparse (n = 150, p = 3000, 10 causal SNPs)
+        {
+            let n = 150usize;
+            let p = 3000usize;
+            let mut rng = StdRng::seed_from_u64(1301);
+            let mut m = vec![0.0_f32; p * n];
+            for v in &mut m {
+                *v = rng.sample::<f64, _>(StandardNormal) as f32;
+            }
+            standardize_rows_in_place(&mut m, n, p);
+            let mut beta_true = vec![0.0_f64; p];
+            for (k, &idx) in [10, 150, 420, 777, 1024, 1500, 1888, 2222, 2600, 2950]
+                .iter()
+                .enumerate()
+            {
+                beta_true[idx] = if k % 2 == 0 { 0.45 } else { -0.40 };
+            }
+            let g = predict_gebv(&m, n, p, &beta_true);
+            let y: Vec<f64> = g
+                .iter()
+                .map(|&gi| 0.5 + gi + 0.7 * rng.sample::<f64, _>(StandardNormal))
+                .collect();
+            let x = vec![1.0_f64; n];
+            let cfg = BayesRViConfig::default();
+
+            let t0 = Instant::now();
+            let full = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg)
+                .expect("p>>n Full CAVI");
+            let full_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            let t1 = Instant::now();
+            let active = bayesr_vi_dense_dispatch(BayesRSolver::ActiveVi, &m, &y, &x, 1, &cfg)
+                .expect("p>>n ActiveVi");
+            let active_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+            let gebv_corr = pearson_corr(
+                &predict_gebv(&m, n, p, &full.beta),
+                &predict_gebv(&m, n, p, &active.beta),
+            );
+            let beta_corr = pearson_corr(&full.beta, &active.beta);
+            let pip_corr = pearson_corr(&full.pip, &active.pip);
+            let elbo_diff = (active.elbo - full.elbo).abs();
+            println!(
+                "[P1.1 p>>n n={n} p={p}] Full={full_ms:.1}ms ({} full) | Active={active_ms:.1}ms ({} full, {} active, mean_|A|={:.1}, final_|A|={}) | speedup={:.2}x | state={:.2}MiB | beta_r={beta_corr:.5} pip_r={pip_corr:.5} gebv_r={gebv_corr:.5} elbo_diff={elbo_diff:.3e} max_drop={:.2e}",
+                full.full_sweeps,
+                active.full_sweeps,
+                active.active_sweeps,
+                active.mean_active_size,
+                active.final_active_size,
+                full_ms / active_ms.max(1e-6),
+                (state_memory_bytes(p, n) as f64) / (1024.0 * 1024.0),
+                active.max_elbo_drop
+            );
+            assert!(full.converged && active.converged);
+            assert!(active.active_sweeps > 0);
+            assert!(active.full_sweeps <= full.full_sweeps);
+            assert!(active.final_active_size < p / 2);
+            assert!(beta_corr > 0.999 && gebv_corr > 0.999);
+            assert!(elbo_diff < 1e-2, "p>>n elbo_diff={elbo_diff}");
+        }
+
+        // Regime B: Strong LD blocks (n = 200, p = 600, 5 blocks of 10 SNPs at r = 0.96)
+        {
+            let n = 200usize;
+            let p = 600usize;
+            let mut rng = StdRng::seed_from_u64(1302);
+            let mut m = vec![0.0_f32; p * n];
+            let rho = 0.96_f64;
+            let noise_sd = (1.0 - rho * rho).sqrt();
+            for blk in 0..5 {
+                let z: Vec<f64> = (0..n).map(|_| rng.sample(StandardNormal)).collect();
+                for offset in 0..10 {
+                    let j = blk * 10 + offset;
+                    for i in 0..n {
+                        m[j * n + i] =
+                            (rho * z[i] + noise_sd * rng.sample::<f64, _>(StandardNormal)) as f32;
+                    }
+                }
+            }
+            for j in 50..p {
+                for i in 0..n {
+                    m[j * n + i] = rng.sample::<f64, _>(StandardNormal) as f32;
+                }
+            }
+            standardize_rows_in_place(&mut m, n, p);
+            let mut beta_true = vec![0.0_f64; p];
+            beta_true[3] = 0.70;
+            beta_true[15] = -0.60;
+            beta_true[27] = 0.55;
+            beta_true[34] = -0.50;
+            beta_true[48] = 0.45;
+            let g = predict_gebv(&m, n, p, &beta_true);
+            let y: Vec<f64> = g
+                .iter()
+                .map(|&gi| gi + 0.7 * rng.sample::<f64, _>(StandardNormal))
+                .collect();
+            let x = vec![1.0_f64; n];
+            let cfg = BayesRViConfig::default();
+
+            let t0 = Instant::now();
+            let full = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg)
+                .expect("strong-LD Full CAVI");
+            let full_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            let t1 = Instant::now();
+            let active = bayesr_vi_dense_dispatch(BayesRSolver::ActiveVi, &m, &y, &x, 1, &cfg)
+                .expect("strong-LD ActiveVi");
+            let active_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+            let gebv_corr = pearson_corr(
+                &predict_gebv(&m, n, p, &full.beta),
+                &predict_gebv(&m, n, p, &active.beta),
+            );
+            let elbo_diff = (active.elbo - full.elbo).abs();
+            println!(
+                "[P1.1 Strong-LD n={n} p={p}] Full={full_ms:.1}ms ({} full) | Active={active_ms:.1}ms ({} full, {} active, mean_|A|={:.1}, final_|A|={}) | speedup={:.2}x | gebv_r={gebv_corr:.5} elbo_diff={elbo_diff:.3e} max_drop={:.2e}",
+                full.full_sweeps,
+                active.full_sweeps,
+                active.active_sweeps,
+                active.mean_active_size,
+                active.final_active_size,
+                full_ms / active_ms.max(1e-6),
+                active.max_elbo_drop
+            );
+            assert!(full.converged && active.converged);
+            assert!(gebv_corr > 0.998, "strong-LD gebv_corr={gebv_corr}");
+            for blk in 0..5 {
+                let reg_inc: f64 = 1.0
+                    - active.pip[blk * 10..(blk + 1) * 10]
+                        .iter()
+                        .map(|&pv| (1.0 - pv).max(0.0))
+                        .product::<f64>();
+                assert!(reg_inc > 0.95, "LD block {blk} reg_inc={reg_inc}");
+            }
+        }
+
+        // Regime C: Highly polygenic (n = 200, p = 600, 200 small-effect causal SNPs)
+        {
+            let n = 200usize;
+            let p = 600usize;
+            let mut rng = StdRng::seed_from_u64(1303);
+            let mut m = vec![0.0_f32; p * n];
+            for v in &mut m {
+                *v = rng.sample::<f64, _>(StandardNormal) as f32;
+            }
+            standardize_rows_in_place(&mut m, n, p);
+            let mut beta_true = vec![0.0_f64; p];
+            for j in 0..200 {
+                beta_true[j] = 0.08 * rng.sample::<f64, _>(StandardNormal);
+            }
+            let g = predict_gebv(&m, n, p, &beta_true);
+            let vg = g.iter().map(|v| v * v).sum::<f64>() / (n as f64);
+            let y: Vec<f64> = g
+                .iter()
+                .map(|&gi| gi + (vg * 0.5).sqrt() * rng.sample::<f64, _>(StandardNormal))
+                .collect();
+            let x = vec![1.0_f64; n];
+            let cfg = BayesRViConfig {
+                max_iter: 2000,
+                ..BayesRViConfig::default()
+            };
+
+            let t0 = Instant::now();
+            let full = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg)
+                .expect("polygenic Full CAVI");
+            let full_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            let t1 = Instant::now();
+            let active = bayesr_vi_dense_dispatch(BayesRSolver::ActiveVi, &m, &y, &x, 1, &cfg)
+                .expect("polygenic ActiveVi");
+            let active_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+            let gebv_corr = pearson_corr(
+                &predict_gebv(&m, n, p, &full.beta),
+                &predict_gebv(&m, n, p, &active.beta),
+            );
+            let beta_corr = pearson_corr(&full.beta, &active.beta);
+            let elbo_diff = (active.elbo - full.elbo).abs();
+            println!(
+                "[P1.1 Polygenic n={n} p={p}] Full={full_ms:.1}ms ({} full) | Active={active_ms:.1}ms ({} full, {} active, mean_|A|={:.1}, final_|A|={}) | speedup={:.2}x | beta_r={beta_corr:.5} gebv_r={gebv_corr:.5} elbo_diff={elbo_diff:.3e} max_drop={:.2e}",
+                full.full_sweeps,
+                active.full_sweeps,
+                active.active_sweeps,
+                active.mean_active_size,
+                active.final_active_size,
+                full_ms / active_ms.max(1e-6),
+                active.max_elbo_drop
+            );
+            assert!(full.converged && active.converged);
+            assert!(beta_corr > 0.999 && gebv_corr > 0.999);
+            assert!(elbo_diff < 1e-2, "polygenic elbo_diff={elbo_diff}");
+        }
+
+        // Regime D: p >> n strong-LD with settled hyperparameters (isolates E-step active-set speedup)
+        {
+            let n = 150usize;
+            let p = 3000usize;
+            let mut rng = StdRng::seed_from_u64(1304);
+            let mut m = vec![0.0_f32; p * n];
+            let rho = 0.96_f64;
+            let noise_sd = (1.0 - rho * rho).sqrt();
+            for blk in 0..5 {
+                let z: Vec<f64> = (0..n).map(|_| rng.sample(StandardNormal)).collect();
+                for offset in 0..10 {
+                    let j = blk * 10 + offset;
+                    for i in 0..n {
+                        m[j * n + i] =
+                            (rho * z[i] + noise_sd * rng.sample::<f64, _>(StandardNormal)) as f32;
+                    }
+                }
+            }
+            for j in 50..p {
+                for i in 0..n {
+                    m[j * n + i] = rng.sample::<f64, _>(StandardNormal) as f32;
+                }
+            }
+            standardize_rows_in_place(&mut m, n, p);
+            let mut beta_true = vec![0.0_f64; p];
+            beta_true[2] = 0.70;
+            beta_true[14] = -0.60;
+            beta_true[26] = 0.55;
+            beta_true[33] = -0.50;
+            beta_true[47] = 0.45;
+            let g = predict_gebv(&m, n, p, &beta_true);
+            let y: Vec<f64> = g
+                .iter()
+                .map(|&gi| gi + 0.6 * rng.sample::<f64, _>(StandardNormal))
+                .collect();
+            let x = vec![1.0_f64; n];
+            let cfg = BayesRViConfig {
+                update_pi: false,
+                update_sigma_lambda2: false,
+                pi_init: [0.99, 0.005, 0.003, 0.002],
+                ..BayesRViConfig::default()
+            };
+
+            let t0 = Instant::now();
+            let full = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg)
+                .expect("fixed-hyper p>>n Full CAVI");
+            let full_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            let t1 = Instant::now();
+            let active = bayesr_vi_dense_dispatch(BayesRSolver::ActiveVi, &m, &y, &x, 1, &cfg)
+                .expect("fixed-hyper p>>n ActiveVi");
+            let active_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+            let gebv_corr = pearson_corr(
+                &predict_gebv(&m, n, p, &full.beta),
+                &predict_gebv(&m, n, p, &active.beta),
+            );
+            let elbo_diff = (active.elbo - full.elbo).abs();
+            println!(
+                "[P1.1 FixedHyper-LD p>>n n={n} p={p}] Full={full_ms:.1}ms ({} full) | Active={active_ms:.1}ms ({} full, {} active, mean_|A|={:.1}, final_|A|={}) | speedup={:.2}x | gebv_r={gebv_corr:.5} elbo_diff={elbo_diff:.3e} max_drop={:.2e}",
+                full.full_sweeps,
+                active.full_sweeps,
+                active.active_sweeps,
+                active.mean_active_size,
+                active.final_active_size,
+                full_ms / active_ms.max(1e-6),
+                active.max_elbo_drop
+            );
+            assert!(full.converged && active.converged);
+            assert!(active.full_sweeps < full.full_sweeps);
+            assert!(gebv_corr > 0.999);
+            assert!(elbo_diff < 1e-4, "fixed-hyper elbo_diff={elbo_diff}");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 14 (P1.1): Re-entry via periodic full scan + Packed 2-bit ActiveVi parity
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_14_active_vi_reentry_and_packed_parity() {
+        // 14a: Suppressor/masking pair (SNP 0 and SNP 50 correlated at rho = 0.85 with
+        // opposite effects beta_0 = -0.95, beta_50 = +1.20). In forward scan order,
+        // SNP 0 is visited first while beta_50 = 0, so its marginal covariance is
+        // nearly cancelled (-0.95 + 1.20 * 0.85 = +0.07) -> genuinely INACTIVE after
+        // warmup=1, then RE-ENTERS on a subsequent full refresh once SNP 50 settles.
+        let n = 200usize;
+        let p = 80usize;
+        let mut rng = StdRng::seed_from_u64(1401);
+        let mut m = vec![0.0_f32; p * n];
+        for v in &mut m {
+            *v = rng.sample::<f64, _>(StandardNormal) as f32;
+        }
+        let rho = 0.85_f64;
+        let ortho = (1.0 - rho * rho).sqrt();
+        for i in 0..n {
+            let g0 = m[i] as f64;
+            let z = rng.sample::<f64, _>(StandardNormal);
+            m[50 * n + i] = (rho * g0 + ortho * z) as f32;
+        }
+        standardize_rows_in_place(&mut m, n, p);
+        let dot00: f64 = (0..n).map(|i| (m[i] as f64).powi(2)).sum();
+        let dot050: f64 = (0..n).map(|i| (m[i] as f64) * (m[50 * n + i] as f64)).sum();
+        let sample_rho = dot050 / dot00;
+        let mut beta_true = vec![0.0_f64; p];
+        beta_true[50] = 1.20;
+        beta_true[0] = -sample_rho * beta_true[50];
+        let g = predict_gebv(&m, n, p, &beta_true);
+        // Orthogonalize residual noise against SNP 0 so its marginal score on sweep 1
+        // is strictly cancelled while beta_50 == 0.
+        let mut eps: Vec<f64> = (0..n)
+            .map(|_| 0.4 * rng.sample::<f64, _>(StandardNormal))
+            .collect();
+        let proj = (0..n).map(|i| (m[i] as f64) * eps[i]).sum::<f64>() / dot00;
+        for i in 0..n {
+            eps[i] -= proj * (m[i] as f64);
+        }
+        let y: Vec<f64> = g.iter().zip(eps.iter()).map(|(&gi, &ei)| gi + ei).collect();
+        let x = vec![1.0_f64; n];
+
+        let cfg = BayesRViConfig {
+            max_iter: 400,
+            active_pip_enter: 0.25,
+            active_pip_exit: 0.05,
+            active_warmup_full_sweeps: 1,
+            active_refresh_interval: 5,
+            active_min_size: 1,
+            ..BayesRViConfig::default()
+        };
+
+        // Explicitly verify SNP 0 is genuinely inactive right after warmup=1.
+        let cfg_warmup1 = BayesRViConfig {
+            max_iter: 1,
+            ..cfg.clone()
+        };
+        let warmup1 = bayesr_vi_dense_dispatch(BayesRSolver::ActiveVi, &m, &y, &x, 1, &cfg_warmup1)
+            .expect("warmup=1 ActiveVi");
+        let delta_enter_tol = (cfg.beta_tol * 1.0e3).max(1.0e-3);
+        let was_inactive_after_warmup =
+            warmup1.pip[0] < cfg.active_pip_enter && warmup1.beta[0].abs() <= delta_enter_tol;
+        assert!(
+            was_inactive_after_warmup,
+            "SNP 0 must be genuinely inactive after warmup=1: pip[0]={}, |beta[0]|={}",
+            warmup1.pip[0],
+            warmup1.beta[0].abs()
+        );
+        assert_eq!(warmup1.stop_reason, BayesRViStopReason::MaxFullSweeps);
+
+        // Verify MaxTotalSweeps stop_reason when total sweep budget is exhausted before max_iter.
+        let cfg_total_cap = BayesRViConfig {
+            max_iter: 5,
+            max_total_sweeps: Some(5),
+            active_refresh_interval: 10,
+            ..cfg.clone()
+        };
+        let capped =
+            bayesr_vi_dense_dispatch(BayesRSolver::ActiveVi, &m, &y, &x, 1, &cfg_total_cap)
+                .expect("total-cap ActiveVi");
+        assert!(!capped.converged);
+        assert_eq!(capped.stop_reason, BayesRViStopReason::MaxTotalSweeps);
+        assert_eq!(capped.actual_iterations, 5);
+        assert!(capped.full_sweeps < capped.max_full_sweeps);
+
+        // Full run: SNP 0 must re-enter via periodic full refresh and match Full CAVI.
+        let full = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg)
+            .expect("reentry Full CAVI");
+        let active = bayesr_vi_dense_dispatch(BayesRSolver::ActiveVi, &m, &y, &x, 1, &cfg)
+            .expect("reentry ActiveVi");
+        assert!(full.converged && active.converged);
+        assert_eq!(active.stop_reason, BayesRViStopReason::Converged);
+        assert!(
+            active.full_sweeps >= 2,
+            "must run periodic/final full refresh"
+        );
+        let reentered_after_full_refresh = active.reentry_count > 0 && active.pip[0] > 0.95;
+        assert!(
+            reentered_after_full_refresh,
+            "SNP 0 must re-enter after full refresh: reentry_count={}, pip[0]={}",
+            active.reentry_count, active.pip[0]
+        );
+        assert!(active.pip[50] > 0.95, "pip[50]={}", active.pip[50]);
+        assert!((active.elbo - full.elbo).abs() < 1e-4);
+        assert!(pearson_corr(&active.beta, &full.beta) > 0.9999);
+
+        // 14b: Packed 2-bit ActiveVi (with streaming block_rows < p) matches dense ActiveVi
+        // and only reads/decodes active rows during cache refresh.
+        let n_pack = 100usize;
+        let p_pack = 64usize;
+        let bps = n_pack.div_ceil(4);
+        let mut packed = vec![0u8; p_pack * bps];
+        let mut m_dense = vec![0.0_f32; p_pack * n_pack];
+        let row_flip = vec![false; p_pack];
+        let mut row_mean = vec![0.0_f32; p_pack];
+        let mut row_inv_sd = vec![0.0_f32; p_pack];
+        for j in 0..p_pack {
+            let mut raw = vec![0.0_f64; n_pack];
+            for i in 0..n_pack {
+                let a1 = (rng.random::<f64>() < 0.3) as u8;
+                let a2 = (rng.random::<f64>() < 0.3) as u8;
+                let code = match a1 + a2 {
+                    0 => 0,
+                    1 => 2,
+                    _ => 3,
+                };
+                packed[j * bps + (i >> 2)] |= code << ((i & 3) << 1);
+                raw[i] = (a1 + a2) as f64;
+            }
+            let mean = raw.iter().sum::<f64>() / (n_pack as f64);
+            let var = raw.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (n_pack as f64);
+            row_mean[j] = mean as f32;
+            row_inv_sd[j] = if var > 1e-12 {
+                (1.0 / var.sqrt()) as f32
+            } else {
+                0.0
+            };
+            let lut = crate::bayes::bayes_2bit_value_lut(false, row_mean[j], row_inv_sd[j]);
+            for i in 0..n_pack {
+                let code = ((packed[j * bps + (i >> 2)] >> ((i & 3) << 1)) & 3) as usize;
+                m_dense[j * n_pack + i] = lut[code];
+            }
+        }
+        let y_pack: Vec<f64> = (0..n_pack)
+            .map(|i| {
+                0.8 * (m_dense[3 * n_pack + i] as f64) - 0.6 * (m_dense[25 * n_pack + i] as f64)
+                    + 0.5 * rng.sample::<f64, _>(StandardNormal)
+            })
+            .collect();
+        let x_pack = vec![1.0_f64; n_pack];
+        let sample_idx: Vec<usize> = (0..n_pack).collect();
+        let cfg_pack = BayesRViConfig {
+            active_min_size: 8,
+            ..BayesRViConfig::default()
+        };
+        let dense_act = bayesr_vi_dense_dispatch(
+            BayesRSolver::ActiveVi,
+            &m_dense,
+            &y_pack,
+            &x_pack,
+            1,
+            &cfg_pack,
+        )
+        .expect("dense ActiveVi");
+        let mut src = BayesPackedSource::Resident {
+            packed_flat: &packed,
+            bytes_per_snp: bps,
+        };
+        let mut packed_backend = PackedBayesBackend::new(
+            &mut src,
+            n_pack,
+            p_pack,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            None,
+            &sample_idx,
+            Some(8),
+            None,
+        )
+        .expect("packed backend");
+        let packed_act =
+            bayesr_vi_active_core_impl(&mut packed_backend, None, &y_pack, &x_pack, 1, &cfg_pack)
+                .expect("packed ActiveVi");
+        assert!(dense_act.converged && packed_act.converged);
+        assert!(packed_act.active_sweeps > 0);
+        assert!(
+            packed_act.cache_refreshes > 0,
+            "packed ActiveVi should refresh active row cache"
+        );
+        assert!(
+            packed_act.cache_bytes_peak > 0
+                && packed_act.cache_bytes_peak <= ACTIVE_CACHE_MAX_BYTES,
+            "cache_bytes_peak={} exceeds cap {}",
+            packed_act.cache_bytes_peak,
+            ACTIVE_CACHE_MAX_BYTES
+        );
+        assert!(
+            packed_act.genotype_rows_read > packed_act.full_sweeps * p_pack
+                && packed_act.genotype_rows_read < packed_act.actual_iterations * p_pack,
+            "packed ActiveVi genotype_rows_read ({}) must include final full sweep ({}) and stay below all-full ({})",
+            packed_act.genotype_rows_read,
+            packed_act.full_sweeps * p_pack,
+            packed_act.actual_iterations * p_pack
+        );
+        let expected_dense_rows = dense_act.full_sweeps * p_pack
+            + (dense_act.active_sweeps as f64 * dense_act.mean_active_size).round() as usize;
+        assert_eq!(
+            dense_act.genotype_rows_read, expected_dense_rows,
+            "dense ActiveVi genotype_rows_read must include final converged full sweep"
+        );
+        let max_beta_diff = dense_act
+            .beta
+            .iter()
+            .zip(packed_act.beta.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_beta_diff < 1e-10,
+            "packed ActiveVi vs dense ActiveVi beta mismatch: {max_beta_diff}"
+        );
+        assert!((dense_act.elbo - packed_act.elbo).abs() < 1e-9);
+
+        // 14c: Verify refresh_active_row_cache chunks long contiguous runs by backend.block_rows().
+        struct ChunkCheckedBackend {
+            n: usize,
+            p: usize,
+            block_rows: usize,
+            max_call_rows: usize,
+            total_rows_filled: usize,
+        }
+        impl BayesMarkerBackend for ChunkCheckedBackend {
+            fn n_samples(&self) -> usize {
+                self.n
+            }
+            fn n_markers(&self) -> usize {
+                self.p
+            }
+            fn block_rows(&self) -> usize {
+                self.block_rows
+            }
+            fn fill_block(
+                &mut self,
+                row_start: usize,
+                row_end: usize,
+                out_block: &mut [f32],
+                n: usize,
+            ) -> Result<(), String> {
+                let rows = row_end - row_start;
+                self.max_call_rows = self.max_call_rows.max(rows);
+                self.total_rows_filled += rows;
+                for offset in 0..rows {
+                    let j = row_start + offset;
+                    out_block[offset * n..(offset + 1) * n].fill(j as f32);
+                }
+                Ok(())
+            }
+        }
+        let mut mock_backend = ChunkCheckedBackend {
+            n: 16,
+            p: 256,
+            block_rows: 8,
+            max_call_rows: 0,
+            total_rows_filled: 0,
+        };
+        let contiguous_active: Vec<usize> = (10..138).collect();
+        let mut cache_buf: Option<Vec<f32>> = None;
+        let (ok, rows_read, cache_bytes) =
+            refresh_active_row_cache(&mut mock_backend, &contiguous_active, 16, &mut cache_buf)
+                .expect("chunked cache refresh should succeed");
+        assert!(ok);
+        assert_eq!(rows_read, 128);
+        assert_eq!(mock_backend.total_rows_filled, 128);
+        assert!(
+            mock_backend.max_call_rows <= 8,
+            "fill_block call exceeded block_rows=8: got {}",
+            mock_backend.max_call_rows
+        );
+        assert!(cache_bytes <= ACTIVE_CACHE_MAX_BYTES);
+        let buf = cache_buf.expect("cache should be populated");
+        for (slot, &j) in contiguous_active.iter().enumerate() {
+            assert_eq!(buf[slot * 16], j as f32);
+        }
+
+        // 14d: Real PackedBayesBackend multi-refresh capacity ceiling test
+        // (n = 8,192, p = 10,000, block_rows = 1,024; refreshes 768 -> 7,168 -> 7,169).
+        // Verifies exact scratch sizing (no Vec::resize doubling) and strict
+        // active_cache.capacity() + scratch.capacity() <= ACTIVE_CACHE_MAX_BYTES.
+        let n_cap = 8_192usize;
+        let p_cap = 10_000usize;
+        let bps_cap = n_cap.div_ceil(4);
+        let packed_cap = vec![0u8; p_cap * bps_cap];
+        let flip_cap = vec![false; p_cap];
+        let mean_cap = vec![0.0_f32; p_cap];
+        let inv_sd_cap = vec![1.0_f32; p_cap];
+        let sample_cap: Vec<usize> = (0..n_cap).collect();
+        let mut src_cap = BayesPackedSource::Resident {
+            packed_flat: &packed_cap,
+            bytes_per_snp: bps_cap,
+        };
+        let mut real_backend = PackedBayesBackend::new(
+            &mut src_cap,
+            n_cap,
+            p_cap,
+            &flip_cap,
+            &mean_cap,
+            &inv_sd_cap,
+            None,
+            &sample_cap,
+            Some(1_024),
+            None,
+        )
+        .expect("real PackedBayesBackend for capacity test");
+        let mut real_cache: Option<Vec<f32>> = None;
+
+        // Refresh 1: 768 active rows -> 24 MiB cache + 24 MiB scratch = 48 MiB.
+        let act_768: Vec<usize> = (0..768).collect();
+        let (ok1, rows1, bytes1) =
+            refresh_active_row_cache(&mut real_backend, &act_768, n_cap, &mut real_cache)
+                .expect("refresh 768");
+        assert!(ok1 && rows1 == 768);
+        assert_eq!(bytes1, 24 * 1024 * 1024);
+        assert_eq!(real_backend.scratch_capacity_bytes(), 24 * 1024 * 1024);
+        assert!(bytes1 + real_backend.scratch_capacity_bytes() <= ACTIVE_CACHE_MAX_BYTES);
+
+        // Refresh 2: 7,168 active rows -> 224 MiB cache + 32 MiB exact scratch = 256 MiB.
+        let act_7168: Vec<usize> = (0..7_168).collect();
+        let (ok2, rows2, bytes2) =
+            refresh_active_row_cache(&mut real_backend, &act_7168, n_cap, &mut real_cache)
+                .expect("refresh 7168");
+        assert!(ok2 && rows2 == 7_168);
+        assert_eq!(bytes2, 224 * 1024 * 1024);
+        assert_eq!(real_backend.scratch_capacity_bytes(), 32 * 1024 * 1024);
+        assert!(bytes2 + real_backend.scratch_capacity_bytes() <= ACTIVE_CACHE_MAX_BYTES);
+
+        // Refresh 3: 7,169 active rows -> exceeds 256 MiB combined budget, must be rejected.
+        let act_7169: Vec<usize> = (0..7_169).collect();
+        let (ok3, rows3, bytes3) =
+            refresh_active_row_cache(&mut real_backend, &act_7169, n_cap, &mut real_cache)
+                .expect("refresh 7169");
+        assert!(!ok3 && rows3 == 0 && bytes3 == 0 && real_cache.is_none());
+        assert_eq!(real_backend.scratch_capacity_bytes(), 32 * 1024 * 1024);
     }
 }

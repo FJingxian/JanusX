@@ -2738,8 +2738,7 @@ impl Bayes2BitDirectSpec {
 }
 
 #[cfg(test)]
-pub(crate) static BAYES_FUSED_2BIT_ENV_TEST_LOCK: std::sync::Mutex<()> =
-    std::sync::Mutex::new(());
+pub(crate) static BAYES_FUSED_2BIT_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[inline]
 pub(crate) fn bayes_use_avx2() -> bool {
@@ -3149,6 +3148,9 @@ pub(crate) trait BayesMarkerBackend {
     fn n_samples(&self) -> usize;
     fn n_markers(&self) -> usize;
     fn block_rows(&self) -> usize;
+    fn scratch_capacity_bytes(&self) -> usize {
+        0
+    }
     fn fill_block(
         &mut self,
         row_start: usize,
@@ -3596,6 +3598,12 @@ impl BayesMarkerBackend for PackedBayesBackend<'_, '_> {
         self.block_rows
     }
 
+    fn scratch_capacity_bytes(&self) -> usize {
+        self.scratch_f32
+            .capacity()
+            .saturating_mul(std::mem::size_of::<f32>())
+    }
+
     fn fill_block(
         &mut self,
         row_start: usize,
@@ -3655,15 +3663,16 @@ impl BayesMarkerBackend for PackedBayesBackend<'_, '_> {
             }
             non_train
         };
-        let train_mask = if !self.full_sample_fast && non_train_indices.len().saturating_mul(8) >= padded_n {
-            let mut mask = vec![0.0_f32; padded_n];
-            for &s in self.sample_indices {
-                mask[s] = 1.0_f32;
-            }
-            mask
-        } else {
-            Vec::new()
-        };
+        let train_mask =
+            if !self.full_sample_fast && non_train_indices.len().saturating_mul(8) >= padded_n {
+                let mut mask = vec![0.0_f32; padded_n];
+                for &s in self.sample_indices {
+                    mask[s] = 1.0_f32;
+                }
+                mask
+            } else {
+                Vec::new()
+            };
         let mut luts = Vec::with_capacity(self.p);
         for j in 0..self.p {
             luts.push(bayes_2bit_value_lut(
@@ -3699,7 +3708,12 @@ impl BayesMarkerBackend for PackedBayesBackend<'_, '_> {
         if let Some(ref cached) = self.cached_packed_2bit {
             for row_start in (0..p).step_by(block_rows) {
                 let row_end = (row_start + block_rows).min(p);
-                f(row_start, row_end, &cached[row_start * bps..row_end * bps], bps)?;
+                f(
+                    row_start,
+                    row_end,
+                    &cached[row_start * bps..row_end * bps],
+                    bps,
+                )?;
             }
             return Ok(());
         }
@@ -3715,9 +3729,8 @@ impl BayesMarkerBackend for PackedBayesBackend<'_, '_> {
                     debug_assert_eq!(src_bps, bps);
                     if let Some(indices) = self.packed_row_indices {
                         let src_rows = &indices[row_start..row_end];
-                        let contiguous = src_rows
-                            .windows(2)
-                            .all(|w| w[1] == w[0].saturating_add(1));
+                        let contiguous =
+                            src_rows.windows(2).all(|w| w[1] == w[0].saturating_add(1));
                         if contiguous && !src_rows.is_empty() {
                             let s0 = src_rows[0];
                             let s1 = s0 + cur_rows;
@@ -3727,7 +3740,12 @@ impl BayesMarkerBackend for PackedBayesBackend<'_, '_> {
                                     "Bayes resident packed row index out of bounds".to_string()
                                 );
                             }
-                            f(row_start, row_end, &packed_flat[s0 * src_bps..byte_end], src_bps)?;
+                            f(
+                                row_start,
+                                row_end,
+                                &packed_flat[s0 * src_bps..byte_end],
+                                src_bps,
+                            )?;
                         } else {
                             let need = cur_rows.saturating_mul(src_bps);
                             if self.scratch_u8.len() < need {
@@ -3752,7 +3770,12 @@ impl BayesMarkerBackend for PackedBayesBackend<'_, '_> {
                         if byte_end > packed_flat.len() {
                             return Err("Bayes resident packed slice out of bounds".to_string());
                         }
-                        f(row_start, row_end, &packed_flat[byte_start..byte_end], src_bps)?;
+                        f(
+                            row_start,
+                            row_end,
+                            &packed_flat[byte_start..byte_end],
+                            src_bps,
+                        )?;
                     }
                 }
                 BayesPackedSource::Windowed(matrix) => {
@@ -3815,11 +3838,18 @@ pub(crate) fn decode_source_block_standardized_into(
     scratch_f32: &mut Vec<f32>,
 ) -> Result<(), String> {
     let block_rows = row_end - row_start;
-    debug_assert_eq!(out_block.len(), block_rows * n);
-    if scratch_f32.len() < block_rows * n {
-        scratch_f32.resize(block_rows * n, 0.0_f32);
+    let needed = block_rows * n;
+    debug_assert_eq!(out_block.len(), needed);
+    if scratch_f32.capacity() < needed {
+        // Release the previous scratch buffer before allocating an exact-sized
+        // replacement so Vec::resize doubling never inflates capacity or keeps
+        // old and new scratch buffers alive simultaneously.
+        *scratch_f32 = Vec::new();
+        *scratch_f32 = vec![0.0_f32; needed];
+    } else if scratch_f32.len() < needed {
+        scratch_f32.resize(needed, 0.0_f32);
     }
-    let tmp = &mut scratch_f32[..block_rows * n];
+    let tmp = &mut scratch_f32[..needed];
     match source {
         BayesPackedSource::Resident {
             packed_flat,
@@ -4148,7 +4178,10 @@ fn bayesb_core_impl(
         None => {
             let mut seed_bytes = [0u8; 32]; // 生成 32 字节随机种子（适配 StdRng）
             if let Err(err) = OsRng.try_fill_bytes(&mut seed_bytes) {
-                crate::bed2bit_gpu::emit_native_notice("warning", &format!("False to generate random seed: {err}, try to use fixed seed"));
+                crate::bed2bit_gpu::emit_native_notice(
+                    "warning",
+                    &format!("False to generate random seed: {err}, try to use fixed seed"),
+                );
                 seed_bytes = [42u8; 32];
             }
             StdRng::from_seed(seed_bytes) // 用随机种子初始化 StdRng（无 Result，直接返回）
@@ -4453,7 +4486,10 @@ fn bayesc_core_impl(
         None => {
             let mut seed_bytes = [0u8; 32]; // 生成 32 字节随机种子（适配 StdRng）
             if let Err(err) = OsRng.try_fill_bytes(&mut seed_bytes) {
-                crate::bed2bit_gpu::emit_native_notice("warning", &format!("False to generate random seed: {err}, try to use fixed seed"));
+                crate::bed2bit_gpu::emit_native_notice(
+                    "warning",
+                    &format!("False to generate random seed: {err}, try to use fixed seed"),
+                );
                 seed_bytes = [42u8; 32];
             }
             StdRng::from_seed(seed_bytes) // 用随机种子初始化 StdRng（无 Result，直接返回）
@@ -4737,7 +4773,10 @@ fn bayesa_core_impl(
         None => {
             let mut seed_bytes = [0u8; 32]; // 生成 32 字节随机种子（适配 StdRng）
             if let Err(err) = OsRng.try_fill_bytes(&mut seed_bytes) {
-                crate::bed2bit_gpu::emit_native_notice("warning", &format!("False to generate random seed: {err}, try to use fixed seed"));
+                crate::bed2bit_gpu::emit_native_notice(
+                    "warning",
+                    &format!("False to generate random seed: {err}, try to use fixed seed"),
+                );
                 seed_bytes = [42u8; 32];
             }
             StdRng::from_seed(seed_bytes) // 用随机种子初始化 StdRng（无 Result，直接返回）
@@ -5423,63 +5462,64 @@ fn bayesa_lockstep_core_impl<B: BayesMarkerBackend>(
                 }
             }
             backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
-                let run_group = |g_start: usize, states_g: &mut [BayesAChainState], r_soa: &mut [f32]| {
-                    let g_chains = states_g.len();
-                    for offset in 0..(row_end - row_start) {
-                        let j = row_start + offset;
-                        let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
-                        let lut = &spec.luts[j];
-                        let mut c_start = 0usize;
-                        while c_start < g_chains {
-                            let c_end = (c_start + 8).min(g_chains);
-                            let c_len = c_end - c_start;
-                            let mut dot_out = [0.0_f64; 8];
-                            row_2bit_tile_dot_soa_dispatch(
-                                row_bytes,
-                                &r_soa[c_start * padded_n..c_end * padded_n],
-                                padded_n,
-                                c_len,
-                                lut,
-                                &mut dot_out[..c_len],
-                                use_avx2,
-                            );
-                            let mut scales = [0.0_f32; 8];
-                            let mut nz_count = 0usize;
-                            let mut last_nz = 0usize;
-                            for local_c in 0..c_len {
-                                let idx_g = c_start + local_c;
-                                let ci = g_start + idx_g;
-                                let state = &mut states_g[idx_g];
-                                let inv_var_e = inv_var_es[ci];
-                                let c = x2[j] * inv_var_e + 1.0 / state.var_b[j];
-                                let z_beta: f64 = state.rng.sample(StandardNormal);
-                                let old_beta = state.beta[j];
-                                let u = dot_out[local_c] + old_beta * x2[j];
-                                let new_beta = u * inv_var_e / c + (1.0 / c).sqrt() * z_beta;
-                                let delta = (old_beta - new_beta) as f32;
-                                scales[local_c] = delta;
-                                if delta != 0.0_f32 {
-                                    nz_count += 1;
-                                    last_nz = local_c;
+                let run_group =
+                    |g_start: usize, states_g: &mut [BayesAChainState], r_soa: &mut [f32]| {
+                        let g_chains = states_g.len();
+                        for offset in 0..(row_end - row_start) {
+                            let j = row_start + offset;
+                            let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
+                            let lut = &spec.luts[j];
+                            let mut c_start = 0usize;
+                            while c_start < g_chains {
+                                let c_end = (c_start + 8).min(g_chains);
+                                let c_len = c_end - c_start;
+                                let mut dot_out = [0.0_f64; 8];
+                                row_2bit_tile_dot_soa_dispatch(
+                                    row_bytes,
+                                    &r_soa[c_start * padded_n..c_end * padded_n],
+                                    padded_n,
+                                    c_len,
+                                    lut,
+                                    &mut dot_out[..c_len],
+                                    use_avx2,
+                                );
+                                let mut scales = [0.0_f32; 8];
+                                let mut nz_count = 0usize;
+                                let mut last_nz = 0usize;
+                                for local_c in 0..c_len {
+                                    let idx_g = c_start + local_c;
+                                    let ci = g_start + idx_g;
+                                    let state = &mut states_g[idx_g];
+                                    let inv_var_e = inv_var_es[ci];
+                                    let c = x2[j] * inv_var_e + 1.0 / state.var_b[j];
+                                    let z_beta: f64 = state.rng.sample(StandardNormal);
+                                    let old_beta = state.beta[j];
+                                    let u = dot_out[local_c] + old_beta * x2[j];
+                                    let new_beta = u * inv_var_e / c + (1.0 / c).sqrt() * z_beta;
+                                    let delta = (old_beta - new_beta) as f32;
+                                    scales[local_c] = delta;
+                                    if delta != 0.0_f32 {
+                                        nz_count += 1;
+                                        last_nz = local_c;
+                                    }
+                                    state.beta[j] = new_beta;
                                 }
-                                state.beta[j] = new_beta;
+                                bayes_2bit_axpy_multi_col(
+                                    row_bytes,
+                                    lut,
+                                    &mut r_soa[c_start * padded_n..c_end * padded_n],
+                                    padded_n,
+                                    c_len,
+                                    &scales,
+                                    nz_count,
+                                    last_nz,
+                                    spec,
+                                    use_avx2,
+                                );
+                                c_start = c_end;
                             }
-                            bayes_2bit_axpy_multi_col(
-                                row_bytes,
-                                lut,
-                                &mut r_soa[c_start * padded_n..c_end * padded_n],
-                                padded_n,
-                                c_len,
-                                &scales,
-                                nz_count,
-                                last_nz,
-                                spec,
-                                use_avx2,
-                            );
-                            c_start = c_end;
                         }
-                    }
-                };
+                    };
                 if let Some(pool) = chain_pool.filter(|_| group_ranges.len() > 1) {
                     let mut state_groups = split_chain_groups_mut(&mut states, &group_ranges);
                     pool.install(|| {
@@ -5895,7 +5935,8 @@ fn bayesb_lockstep_core_impl<B: BayesMarkerBackend>(
             backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
                 let run_group = |g_start: usize,
                                  states_g: &mut [BayesBChainState],
-                                 r_soa: &mut [f32]| -> Result<(), String> {
+                                 r_soa: &mut [f32]|
+                 -> Result<(), String> {
                     let g_chains = states_g.len();
                     for offset in 0..(row_end - row_start) {
                         let j = row_start + offset;
@@ -5926,7 +5967,7 @@ fn bayesb_lockstep_core_impl<B: BayesMarkerBackend>(
                                 let c = x2[j] * inv_var_e + 1.0 / state.var_b[j];
                                 if !(c.is_finite() && c > 0.0) {
                                     return Err(
-                                        "non-positive BayesB posterior precision".to_string(),
+                                        "non-positive BayesB posterior precision".to_string()
                                     );
                                 }
                                 let old_beta = state.beta[j];
@@ -6432,7 +6473,8 @@ fn bayesc_lockstep_core_impl<B: BayesMarkerBackend>(
             backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
                 let run_group = |g_start: usize,
                                  states_g: &mut [BayesCChainState],
-                                 r_soa: &mut [f32]| -> Result<(), String> {
+                                 r_soa: &mut [f32]|
+                 -> Result<(), String> {
                     let g_chains = states_g.len();
                     for offset in 0..(row_end - row_start) {
                         let j = row_start + offset;
@@ -6463,14 +6505,13 @@ fn bayesc_lockstep_core_impl<B: BayesMarkerBackend>(
                                 let c = x2[j] * inv_var_e + inv_var_bs[ci];
                                 if !(c.is_finite() && c > 0.0) {
                                     return Err(
-                                        "non-positive BayesC posterior precision".to_string(),
+                                        "non-positive BayesC posterior precision".to_string()
                                     );
                                 }
                                 let old_beta = state.beta[j];
                                 let u = dot_out[local_c] + old_beta * x2[j];
                                 let rhs = u * inv_var_e;
-                                let log_bf10 =
-                                    0.5 * rhs * rhs / c - 0.5 * (state.var_b * c).ln();
+                                let log_bf10 = 0.5 * rhs * rhs / c - 0.5 * (state.var_b * c).ln();
                                 let log_odds = log_odds_priors[ci] + log_bf10;
                                 let p_in = if log_odds >= 0.0 {
                                     1.0 / (1.0 + (-log_odds).exp())
@@ -7046,7 +7087,10 @@ fn bayesa_packed_core_impl(
         None => {
             let mut seed_bytes = [0u8; 32];
             if let Err(err) = OsRng.try_fill_bytes(&mut seed_bytes) {
-                crate::bed2bit_gpu::emit_native_notice("warning", &format!("False to generate random seed: {err}, try to use fixed seed"));
+                crate::bed2bit_gpu::emit_native_notice(
+                    "warning",
+                    &format!("False to generate random seed: {err}, try to use fixed seed"),
+                );
                 seed_bytes = [42u8; 32];
             }
             StdRng::from_seed(seed_bytes)
@@ -7422,7 +7466,10 @@ fn bayesb_packed_core_impl(
         None => {
             let mut seed_bytes = [0u8; 32];
             if let Err(err) = OsRng.try_fill_bytes(&mut seed_bytes) {
-                crate::bed2bit_gpu::emit_native_notice("warning", &format!("False to generate random seed: {err}, try to use fixed seed"));
+                crate::bed2bit_gpu::emit_native_notice(
+                    "warning",
+                    &format!("False to generate random seed: {err}, try to use fixed seed"),
+                );
                 seed_bytes = [42u8; 32];
             }
             StdRng::from_seed(seed_bytes)
@@ -7868,7 +7915,10 @@ fn bayesc_packed_core_impl(
         None => {
             let mut seed_bytes = [0u8; 32];
             if let Err(err) = OsRng.try_fill_bytes(&mut seed_bytes) {
-                crate::bed2bit_gpu::emit_native_notice("warning", &format!("False to generate random seed: {err}, try to use fixed seed"));
+                crate::bed2bit_gpu::emit_native_notice(
+                    "warning",
+                    &format!("False to generate random seed: {err}, try to use fixed seed"),
+                );
                 seed_bytes = [42u8; 32];
             }
             StdRng::from_seed(seed_bytes)
@@ -11578,7 +11628,10 @@ mod backend_tests {
                 super::bayes_use_avx2(),
                 resolved,
             );
-            assert!((d_scalar - d_sharded).abs() < 1e-5, "dot mismatch: {d_scalar} vs {d_sharded}");
+            assert!(
+                (d_scalar - d_sharded).abs() < 1e-5,
+                "dot mismatch: {d_scalar} vs {d_sharded}"
+            );
             super::bayes_2bit_axpy_single(
                 &row_bytes,
                 -0.37_f32,
@@ -11713,16 +11766,10 @@ mod backend_tests {
 
         let mut y_full = vec![0.0_f64; n_total];
         for i in 0..n_total {
-            let lut0 = super::bayes_2bit_value_lut(
-                all_row_flip[0],
-                all_row_mean[0],
-                all_row_inv_sd[0],
-            );
-            let lut5 = super::bayes_2bit_value_lut(
-                all_row_flip[5],
-                all_row_mean[5],
-                all_row_inv_sd[5],
-            );
+            let lut0 =
+                super::bayes_2bit_value_lut(all_row_flip[0], all_row_mean[0], all_row_inv_sd[0]);
+            let lut5 =
+                super::bayes_2bit_value_lut(all_row_flip[5], all_row_mean[5], all_row_inv_sd[5]);
             let c0 = ((packed[0 * bps + (i >> 2)] >> ((i & 3) << 1)) & 3) as usize;
             let c5 = ((packed[5 * bps + (i >> 2)] >> ((i & 3) << 1)) & 3) as usize;
             let noise = (((next_u64() >> 40) as f64) / ((1u64 << 24) as f64) - 0.5) * 0.4;
@@ -12116,15 +12163,25 @@ mod backend_tests {
 
         for n_bytes in [5usize, 6usize] {
             let s_len = n_bytes * 4;
-            let row_tile: Vec<u8> = (0..n_bytes)
-                .map(|b| ((b * 37 + 13) & 0xff) as u8)
-                .collect();
+            let row_tile: Vec<u8> = (0..n_bytes).map(|b| ((b * 37 + 13) & 0xff) as u8).collect();
             let mask: Vec<f32> = (0..s_len)
-                .map(|s| if s % 5 == 1 || s >= s_len - 2 { 0.0_f32 } else { 1.0_f32 })
+                .map(|s| {
+                    if s % 5 == 1 || s >= s_len - 2 {
+                        0.0_f32
+                    } else {
+                        1.0_f32
+                    }
+                })
                 .collect();
             for k_act in [1usize, 3, 4, 9] {
                 let scales: Vec<f32> = (0..k_act)
-                    .map(|c| if c == 2 { 0.0_f32 } else { (c as f32 + 1.0) * 0.27 - 0.8 })
+                    .map(|c| {
+                        if c == 2 {
+                            0.0_f32
+                        } else {
+                            (c as f32 + 1.0) * 0.27 - 0.8
+                        }
+                    })
                     .collect();
                 let mut base = vec![0.0_f32; k_act * s_len];
                 for c in 0..k_act {
@@ -12145,7 +12202,14 @@ mod backend_tests {
                 }
                 let mut u_masked = base;
                 row_2bit_tile_axpy_soa_masked_dispatch(
-                    &row_tile, &scales, &lut, &mask, &mut u_masked, s_len, k_act, use_avx2,
+                    &row_tile,
+                    &scales,
+                    &lut,
+                    &mask,
+                    &mut u_masked,
+                    s_len,
+                    k_act,
+                    use_avx2,
                 );
                 for c in 0..k_act {
                     for s in 0..s_len {
@@ -12193,7 +12257,9 @@ mod backend_tests {
         for (is_full, sample_idx) in [(true, &full_idx), (false, &cv_idx)] {
             let n_sub = sample_idx.len();
             let q = 2usize;
-            let y: Vec<f64> = (0..n_sub).map(|i| (i as f64 * 0.23).sin() * 2.0 + 1.5).collect();
+            let y: Vec<f64> = (0..n_sub)
+                .map(|i| (i as f64 * 0.23).sin() * 2.0 + 1.5)
+                .collect();
             let mut x = vec![0.0_f64; n_sub * q];
             for i in 0..n_sub {
                 x[i * q] = 1.0;

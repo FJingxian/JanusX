@@ -15908,6 +15908,11 @@ class _PostGWASWorkerStage:
 class _PostGWASWorkerCollector:
     """Lightweight TaskReporter-compatible collector for parallel PostGWAS worker processes."""
 
+    @property
+    def progress_mode(self) -> str:
+        """Only the parent process renders progress for parallel tasks."""
+        return "off"
+
     def __init__(self) -> None:
         self.metrics: dict[str, object] = {}
         self.artifacts: list[tuple[str, str]] = []

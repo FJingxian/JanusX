@@ -1513,7 +1513,7 @@ def build_test_cases(profile: str) -> list[CaseSpec]:
             difficulty="standard",
             description="Reference-panel genotype imputation (`jx imp -vcf -ref`)",
             build_args=lambda out, root, fx, t: [
-                "imp", "-vcf", str(fx["imp_target_vcf"]),
+                "imp", "-cpute", "-vcf", str(fx["imp_target_vcf"]),
                 "-ref", str(fx["imp_ref_vcf"]),
                 "-map", str(fx["gmap"]),
                 "-fmt", "vcf", "-o", str(out / "imp_clean"), "-t", str(t),
@@ -1529,7 +1529,7 @@ def build_test_cases(profile: str) -> list[CaseSpec]:
             difficulty="hard",
             description="Dirty target VCF with ALT=., duplicate POS & chr1/1 mismatch (`jx imp`)",
             build_args=lambda out, root, fx, t: [
-                "imp", "-vcf", str(fx["imp_dirty_target_vcf"]),
+                "imp", "-cpute", "-vcf", str(fx["imp_dirty_target_vcf"]),
                 "-ref", str(fx["imp_ref_vcf"]),
                 "-map", str(fx["gmap"]),
                 "-fmt", "vcf", "-o", str(out / "imp_dirty"), "-t", str(t),

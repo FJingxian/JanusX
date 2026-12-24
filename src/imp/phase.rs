@@ -2925,11 +2925,24 @@ fn phase_sample_pair_event(
     ))
 }
 
-fn gpu_phase_chunk_size(n_samples: usize) -> usize {
+fn gpu_phase_chunk_size(n_samples: usize, n_markers: usize) -> usize {
+    static OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
+    if let Some(chunk) = *OVERRIDE.get_or_init(|| {
+        std::env::var("JX_IMP_PHASE_GPU_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+    }) {
+        return chunk.min(n_samples.max(1));
+    }
     if n_samples <= 128 {
         n_samples.max(1)
     } else if n_samples <= 384 {
         n_samples.div_ceil(2)
+    } else if n_markers <= 512 {
+        n_samples.div_ceil(2).min(1024)
+    } else if n_markers <= 2048 {
+        n_samples.div_ceil(2).min(512)
     } else {
         192
     }
@@ -2958,7 +2971,7 @@ fn phase_samples_round_gpu(
     pool: &rayon::ThreadPool,
 ) -> Result<Vec<(Vec<SampleUpdate>, usize)>, String> {
     let n_samples = finished.len();
-    let chunk_size = gpu_phase_chunk_size(n_samples);
+    let chunk_size = gpu_phase_chunk_size(n_samples, input.rows.len());
     let minimum_lifetime_steps = ((1.0f32 / mosaic_segment_cm as f32).ceil() as usize).max(200);
     let profile = phase_profiling_enabled();
     let mut all_updates: Vec<SampleUpdate> = Vec::with_capacity(n_samples);

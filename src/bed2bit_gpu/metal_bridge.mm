@@ -49,6 +49,97 @@ bool ztz_stage_timing_enabled() {
     return enabled;
 }
 
+// 0 = off, 1 = summary at exit, 2 = verbose per-launch + summary at exit.
+int imp_phase_baum_profile_mode() {
+    static const int mode = []() {
+        const char* raw = std::getenv("JANUSX_IMP_METAL_PB_PROFILE");
+        if (raw && raw[0] != '\0') {
+            if (std::strcmp(raw, "verbose") == 0 || std::strcmp(raw, "2") == 0) return 2;
+            if (raw[0] == '0' || raw[0] == 'f' || raw[0] == 'F' || raw[0] == 'n' || raw[0] == 'N') return 0;
+            return 1;
+        }
+        const char* phase_prof = std::getenv("JANUSX_IMP_PHASE_PROFILE");
+        if (phase_prof && phase_prof[0] != '\0' && phase_prof[0] != '0') {
+            return 1;
+        }
+        return 0;
+    }();
+    return mode;
+}
+
+struct MetalImpPbProfileAgg {
+    std::mutex mu;
+    uint64_t launches = 0;
+    uint64_t samples = 0;
+    uint64_t single_samples = 0;
+    uint64_t three_samples = 0;
+    uint64_t panel_bytes = 0;
+    uint64_t beta_bytes = 0;
+    uint64_t out_bytes = 0;
+    double stage_s = 0.0;
+    double encode_s = 0.0;
+    double wait_s = 0.0;
+    double gpu_exec_s = 0.0;
+    double copy_out_s = 0.0;
+
+    void record(
+        uint32_t n_samples,
+        uint32_t n_single,
+        uint32_t n_three,
+        size_t p_bytes,
+        size_t b_bytes,
+        size_t o_bytes,
+        double st_s,
+        double enc_s,
+        double w_s,
+        double gpu_s,
+        double co_s
+    ) {
+        std::lock_guard<std::mutex> g(mu);
+        launches += 1;
+        samples += n_samples;
+        single_samples += n_single;
+        three_samples += n_three;
+        panel_bytes += p_bytes;
+        beta_bytes += b_bytes;
+        out_bytes += o_bytes;
+        stage_s += st_s;
+        encode_s += enc_s;
+        wait_s += w_s;
+        gpu_exec_s += gpu_s;
+        copy_out_s += co_s;
+    }
+
+    ~MetalImpPbProfileAgg() {
+        if (launches == 0) return;
+        const double dispatch_overhead_s = std::max(0.0, wait_s - gpu_exec_s);
+        const double total_s = stage_s + encode_s + wait_s + copy_out_s;
+        std::fprintf(
+            stderr,
+            "JANUSX_IMP_METAL_PB_PROFILE launches=%llu samples=%llu single=%llu three=%llu stage_s=%.6f encode_s=%.6f wait_s=%.6f gpu_exec_s=%.6f dispatch_overhead_s=%.6f copy_out_s=%.6f total_s=%.6f panel_mb=%.2f beta_mb=%.2f out_mb=%.2f\n",
+            static_cast<unsigned long long>(launches),
+            static_cast<unsigned long long>(samples),
+            static_cast<unsigned long long>(single_samples),
+            static_cast<unsigned long long>(three_samples),
+            stage_s,
+            encode_s,
+            wait_s,
+            gpu_exec_s,
+            dispatch_overhead_s,
+            copy_out_s,
+            total_s,
+            static_cast<double>(panel_bytes) / (1024.0 * 1024.0),
+            static_cast<double>(beta_bytes) / (1024.0 * 1024.0),
+            static_cast<double>(out_bytes) / (1024.0 * 1024.0)
+        );
+    }
+};
+
+MetalImpPbProfileAgg& metal_imp_pb_profile_agg() {
+    static MetalImpPbProfileAgg agg;
+    return agg;
+}
+
 bool garfield_stage_profile_enabled() {
     static const bool enabled = []() {
         const char* raw = std::getenv("JX_GARFIELD_STAGE_PROFILE");
@@ -9704,6 +9795,11 @@ int jx_metal_bed2bit_imp_phase_baum_batch(
         return -3;
     }
 
+    const int prof_mode = imp_phase_baum_profile_mode();
+    const auto t_stage_start = (prof_mode > 0)
+        ? std::chrono::steady_clock::now()
+        : std::chrono::steady_clock::time_point{};
+
     std::vector<ImpPhaseBaumSampleDesc> staged_samples(sample_count);
     std::vector<uint32_t> single_indices;
     std::vector<uint32_t> three_indices;
@@ -9757,7 +9853,7 @@ int jx_metal_bed2bit_imp_phase_baum_batch(
             !ensure_shared_buffer(ctx->device, ctx->buf_imp_pb_panel_chunks, ctx->cap_imp_pb_panel_chunks, panel_bytes, err_buf, err_cap) ||
             !ensure_shared_buffer(ctx->device, ctx->buf_imp_pb_target_chunks, ctx->cap_imp_pb_target_chunks, target_bytes, err_buf, err_cap) ||
             !ensure_shared_buffer(ctx->device, ctx->buf_imp_pb_indices, ctx->cap_imp_pb_indices, indices_bytes, err_buf, err_cap) ||
-            !ensure_shared_buffer(ctx->device, ctx->buf_imp_pb_beta, ctx->cap_imp_pb_beta, beta_bytes, err_buf, err_cap) ||
+            !ensure_private_buffer(ctx->device, ctx->buf_imp_pb_beta, ctx->cap_imp_pb_beta, beta_bytes, err_buf, err_cap) ||
             !ensure_shared_buffer(ctx->device, ctx->buf_imp_pb_out, ctx->cap_imp_pb_out, out_bytes, err_buf, err_cap)) {
             return -4;
         }
@@ -9767,6 +9863,10 @@ int jx_metal_bed2bit_imp_phase_baum_batch(
         std::memcpy([ctx->buf_imp_pb_panel_chunks contents], panel_chunks, panel_bytes);
         std::memcpy([ctx->buf_imp_pb_target_chunks contents], target_chunks, target_bytes);
         std::memcpy([ctx->buf_imp_pb_indices contents], all_indices.data(), indices_bytes);
+
+        const auto t_encode_start = (prof_mode > 0)
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
 
         struct MetalImpPhaseBaumParamsHost {
             uint32_t count;
@@ -9807,6 +9907,9 @@ int jx_metal_bed2bit_imp_phase_baum_batch(
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
         [enc endEncoding];
+        const auto t_wait_start = (prof_mode > 0)
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
         [cb commit];
         [cb waitUntilCompleted];
         if ([cb status] != MTLCommandBufferStatusCompleted) {
@@ -9815,8 +9918,48 @@ int jx_metal_bed2bit_imp_phase_baum_batch(
             write_err(err_buf, err_cap, msg ? msg : "Metal command buffer failed");
             return -6;
         }
+        const auto t_copy_out_start = (prof_mode > 0)
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
         if (out_events_len > 0u) {
             std::memcpy(out_events, [ctx->buf_imp_pb_out contents], out_events_len * sizeof(ImpPhaseBaumEventOut));
+        }
+        if (prof_mode > 0) {
+            const auto t_end = std::chrono::steady_clock::now();
+            const double st_s = std::chrono::duration<double>(t_encode_start - t_stage_start).count();
+            const double enc_s = std::chrono::duration<double>(t_wait_start - t_encode_start).count();
+            const double w_s = std::chrono::duration<double>(t_copy_out_start - t_wait_start).count();
+            const double co_s = std::chrono::duration<double>(t_end - t_copy_out_start).count();
+            const double gs = [cb GPUStartTime];
+            const double ge = [cb GPUEndTime];
+            const double gpu_s = (ge > gs) ? (ge - gs) : 0.0;
+            metal_imp_pb_profile_agg().record(
+                sample_count,
+                static_cast<uint32_t>(single_indices.size()),
+                static_cast<uint32_t>(three_indices.size()),
+                panel_bytes,
+                beta_bytes,
+                out_bytes,
+                st_s,
+                enc_s,
+                w_s,
+                gpu_s,
+                co_s
+            );
+            if (prof_mode >= 2) {
+                std::fprintf(
+                    stderr,
+                    "JANUSX_IMP_METAL_PB_LAUNCH samples=%u single=%zu three=%zu stage_ms=%.3f encode_ms=%.3f wait_ms=%.3f gpu_exec_ms=%.3f copy_out_ms=%.3f\n",
+                    sample_count,
+                    single_indices.size(),
+                    three_indices.size(),
+                    st_s * 1e3,
+                    enc_s * 1e3,
+                    w_s * 1e3,
+                    gpu_s * 1e3,
+                    co_s * 1e3
+                );
+            }
         }
         return 0;
     }

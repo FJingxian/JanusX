@@ -5142,6 +5142,529 @@ __global__ void imp_phase_baum_three_track_f32_kernel(
     }
 }
 
+struct ImpImputeClusterDesc {
+    uint32_t first_union_marker;
+    uint32_t last_union_marker;
+    float switch_prob;
+    float match_prob;
+    float mismatch_prob;
+    uint32_t member_offset;
+    uint32_t member_count;
+    uint32_t _pad0;
+};
+
+struct ImpImputeDonorSeg {
+    uint32_t end_marker;
+    uint32_t donor_haplotype;
+};
+
+struct ImpImputeHapDesc {
+    uint64_t seg_state_offset;
+    uint64_t query_code_offset;
+    uint64_t out_post_offset;
+    uint32_t state_count;
+    uint32_t _pad0;
+};
+
+__device__ __forceinline__ float imp_cuda_imp_reduce_sum_f32(float v, float* red_buf) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, offset);
+    }
+    if (lane == 0u) {
+        red_buf[warp] = v;
+    }
+    __syncthreads();
+    float total = 0.0f;
+    for (uint32_t w = 0u; w < 8u; ++w) {
+        total += red_buf[w];
+    }
+    __syncthreads();
+    return total;
+}
+
+__device__ __forceinline__ float2 imp_cuda_imp_reduce_sum_f32x2(float2 v, float2* red_buf) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v.x += __shfl_down_sync(0xFFFFFFFFu, v.x, offset);
+        v.y += __shfl_down_sync(0xFFFFFFFFu, v.y, offset);
+    }
+    if (lane == 0u) {
+        red_buf[warp] = v;
+    }
+    __syncthreads();
+    float2 total = make_float2(0.0f, 0.0f);
+    for (uint32_t w = 0u; w < 8u; ++w) {
+        total.x += red_buf[w].x;
+        total.y += red_buf[w].y;
+    }
+    __syncthreads();
+    return total;
+}
+
+__device__ __forceinline__ ImpImputeDonorSeg imp_cuda_imp_lookup_seg(
+    const ImpImputeDonorSeg* __restrict__ donor_segs,
+    uint32_t sb,
+    uint32_t se,
+    uint32_t marker
+) {
+    uint32_t lo = sb;
+    uint32_t hi = se;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (donor_segs[mid].end_marker <= marker) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo >= se) lo = se - 1u;
+    return donor_segs[lo];
+}
+
+__device__ __forceinline__ bool imp_cuda_imp_eval_mismatch(
+    const ImpImputeClusterDesc& cl,
+    uint32_t c,
+    uint32_t q_bits,
+    uint32_t q_known,
+    const uint32_t* __restrict__ cluster_codes,
+    const uint32_t* __restrict__ cluster_members,
+    const uint64_t* __restrict__ ref_bits,
+    const ImpImputeDonorSeg* __restrict__ donor_segs,
+    uint32_t n_ref_haps,
+    uint32_t ref_words,
+    uint32_t& cur,
+    uint32_t seg_end_idx
+) {
+    if (q_known == 0u) {
+        return false;
+    }
+    while (cur + 1u < seg_end_idx && donor_segs[cur].end_marker <= cl.first_union_marker) {
+        cur += 1u;
+    }
+    const ImpImputeDonorSeg seg = donor_segs[cur];
+    if (seg.end_marker > cl.last_union_marker) {
+        const uint32_t d_code = cluster_codes[static_cast<uint64_t>(c) * static_cast<uint64_t>(n_ref_haps) + static_cast<uint64_t>(seg.donor_haplotype)];
+        const uint32_t d_bits = d_code & 0xFFFFu;
+        const uint32_t d_known = d_code >> 16;
+        return ((d_bits ^ q_bits) & d_known & q_known) != 0u;
+    }
+    uint32_t t_cur = cur;
+    for (uint32_t mi = 0u; mi < cl.member_count; ++mi) {
+        if (((q_known >> mi) & 1u) == 0u) continue;
+        const uint32_t um = cluster_members[cl.member_offset + mi];
+        while (t_cur + 1u < seg_end_idx && donor_segs[t_cur].end_marker <= um) {
+            t_cur += 1u;
+        }
+        const uint32_t donor = donor_segs[t_cur].donor_haplotype;
+        const uint32_t d_allele = static_cast<uint32_t>((ref_bits[static_cast<uint64_t>(um) * static_cast<uint64_t>(ref_words) + static_cast<uint64_t>(donor >> 6)] >> (donor & 63u)) & 1ull);
+        const uint32_t q_allele = (q_bits >> mi) & 1u;
+        if (d_allele != q_allele) {
+            return true;
+        }
+    }
+    return false;
+}
+
+__device__ __forceinline__ void imp_cuda_imp_project_range(
+    uint32_t tid,
+    uint32_t range_start,
+    uint32_t range_end,
+    bool use_interp,
+    uint32_t n_act,
+    const ImpImputeHapDesc& desc,
+    const uint16_t* sh_act_state,
+    const float* sh_act_wl,
+    const float* sh_act_wr,
+    uint32_t* sh_act_donor,
+    uint32_t* sh_min_seg_end,
+    const uint32_t* __restrict__ seg_state_offsets,
+    const ImpImputeDonorSeg* __restrict__ donor_segs,
+    const uint64_t* __restrict__ ref_bits,
+    const uint32_t* __restrict__ union_to_out,
+    const float* __restrict__ union_alpha,
+    float* __restrict__ out_posteriors,
+    uint32_t ref_words
+) {
+    if (range_start >= range_end || n_act == 0u) {
+        return;
+    }
+    if (tid == 0u) {
+        *sh_min_seg_end = 0xFFFFFFFFu;
+    }
+    __syncthreads();
+    uint32_t local_min = 0xFFFFFFFFu;
+    for (uint32_t a = tid; a < n_act; a += 256u) {
+        const uint32_t s = static_cast<uint32_t>(sh_act_state[a]);
+        const uint32_t sb = seg_state_offsets[desc.seg_state_offset + static_cast<uint64_t>(s)];
+        const uint32_t se = seg_state_offsets[desc.seg_state_offset + static_cast<uint64_t>(s) + 1ull];
+        const ImpImputeDonorSeg seg = imp_cuda_imp_lookup_seg(donor_segs, sb, se, range_start);
+        sh_act_donor[a] = seg.donor_haplotype;
+        if (seg.end_marker < local_min) {
+            local_min = seg.end_marker;
+        }
+    }
+    atomicMin(sh_min_seg_end, local_min);
+    __syncthreads();
+    const uint32_t fast_end = *sh_min_seg_end;
+
+    for (uint32_t m = range_start + tid; m < range_end; m += 256u) {
+        const uint32_t out_idx = union_to_out[m];
+        if (out_idx == 0xFFFFFFFFu) {
+            continue;
+        }
+        const uint64_t row_base = static_cast<uint64_t>(m) * static_cast<uint64_t>(ref_words);
+        const float alpha = use_interp ? union_alpha[m] : 0.0f;
+        const float one_m_alpha = 1.0f - alpha;
+        float tot_w = 0.0f;
+        float alt_w = 0.0f;
+        if (m < fast_end) {
+            for (uint32_t a = 0u; a < n_act; ++a) {
+                const float w = use_interp ? (one_m_alpha * sh_act_wl[a] + alpha * sh_act_wr[a]) : sh_act_wl[a];
+                tot_w += w;
+                const uint32_t d = sh_act_donor[a];
+                if ((ref_bits[row_base + static_cast<uint64_t>(d >> 6)] >> (d & 63u)) & 1ull) {
+                    alt_w += w;
+                }
+            }
+        } else {
+            for (uint32_t a = 0u; a < n_act; ++a) {
+                const float w = use_interp ? (one_m_alpha * sh_act_wl[a] + alpha * sh_act_wr[a]) : sh_act_wl[a];
+                tot_w += w;
+                const uint32_t s = static_cast<uint32_t>(sh_act_state[a]);
+                const uint32_t sb = seg_state_offsets[desc.seg_state_offset + static_cast<uint64_t>(s)];
+                const uint32_t se = seg_state_offsets[desc.seg_state_offset + static_cast<uint64_t>(s) + 1ull];
+                const uint32_t d = imp_cuda_imp_lookup_seg(donor_segs, sb, se, m).donor_haplotype;
+                if ((ref_bits[row_base + static_cast<uint64_t>(d >> 6)] >> (d & 63u)) & 1ull) {
+                    alt_w += w;
+                }
+            }
+        }
+        float p = (tot_w > 1.17549435e-38f) ? fminf(fmaxf(alt_w / tot_w, 0.0f), 1.0f) : 0.0f;
+        out_posteriors[desc.out_post_offset + static_cast<uint64_t>(out_idx)] = p;
+    }
+    __syncthreads();
+}
+
+// Phase B3: Fused Cluster-Code + Checkpointed Forward-Backward + Beagle Active-State Pruning +
+// 1-Bit Linear Interpolation Projection kernel (256 threads/block, S <= 2048, CKPT_STRIDE = 16).
+__global__ void imp_impute_fused_f32_kernel(
+    const ImpImputeHapDesc* __restrict__ haps,
+    const ImpImputeClusterDesc* __restrict__ clusters,
+    const uint32_t* __restrict__ cluster_codes,
+    const uint32_t* __restrict__ cluster_members,
+    const uint64_t* __restrict__ ref_bits,
+    const uint32_t* __restrict__ union_to_out,
+    const float* __restrict__ union_alpha,
+    const uint32_t* __restrict__ seg_state_offsets,
+    const ImpImputeDonorSeg* __restrict__ donor_segs,
+    const uint32_t* __restrict__ query_codes,
+    float* __restrict__ ckpt_fwd,
+    float* __restrict__ tile_fwd,
+    float* __restrict__ out_posteriors,
+    uint32_t n_clusters,
+    uint32_t n_union_markers,
+    uint32_t n_ref_haps,
+    uint32_t ref_words,
+    uint32_t n_ckpts,
+    uint32_t max_states
+) {
+    const uint32_t hap_idx = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const ImpImputeHapDesc desc = haps[hap_idx];
+    const uint32_t S = desc.state_count;
+    if (S == 0u || S > 2048u || n_clusters == 0u) return;
+
+    __shared__ float red_buf1[8];
+    __shared__ float2 red_buf2[8];
+    __shared__ float sh_act_wl[2048];
+    __shared__ float sh_act_wr[2048];
+    __shared__ uint32_t sh_act_donor[2048];
+    __shared__ uint16_t sh_act_state[2048];
+    __shared__ uint32_t sh_n_act;
+    __shared__ uint32_t sh_min_seg_end;
+
+    const float inv_S = 1.0f / static_cast<float>(S);
+    const float state_threshold = fminf(0.005f, 0.9999f * inv_S);
+    const uint64_t ckpt_base = static_cast<uint64_t>(hap_idx) * static_cast<uint64_t>(n_ckpts) * static_cast<uint64_t>(max_states);
+    const uint64_t tile_base = static_cast<uint64_t>(hap_idx) * 16ull * static_cast<uint64_t>(max_states);
+
+    float fwd[8];
+    uint32_t seg_cur[8];
+    uint32_t seg_end_arr[8];
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        const uint32_t s = tid + k * 256u;
+        if (s < S) {
+            fwd[k] = inv_S;
+            seg_cur[k] = seg_state_offsets[desc.seg_state_offset + static_cast<uint64_t>(s)];
+            seg_end_arr[k] = seg_state_offsets[desc.seg_state_offset + static_cast<uint64_t>(s) + 1ull];
+        } else {
+            fwd[k] = 0.0f;
+            seg_cur[k] = 0u;
+            seg_end_arr[k] = 0u;
+        }
+    }
+
+    // Pass 1: Forward sweep saving checkpoints every 16 clusters.
+    float prev_sum = 1.0f;
+    for (uint32_t c = 0u; c < n_clusters; ++c) {
+        if ((c & 15u) == 0u) {
+            const uint64_t cb = ckpt_base + static_cast<uint64_t>(c >> 4) * static_cast<uint64_t>(max_states);
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                const uint32_t s = tid + k * 256u;
+                if (s >= S) break;
+                ckpt_fwd[cb + static_cast<uint64_t>(s)] = fwd[k];
+            }
+        }
+        const ImpImputeClusterDesc cl = clusters[c];
+        const uint32_t q_code = query_codes[desc.query_code_offset + static_cast<uint64_t>(c)];
+        const uint32_t q_bits = q_code & 0xFFFFu;
+        const uint32_t q_known = q_code >> 16;
+        const float sw = (c == 0u || S <= 1u) ? 0.0f : cl.switch_prob;
+        const float sc = 1.0f - sw;
+        const float shift = sw * prev_sum * inv_S;
+        float fsum_local = 0.0f;
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const uint32_t s = tid + k * 256u;
+            if (s >= S) break;
+            float em = 1.0f;
+            if (q_known != 0u) {
+                const bool mm = imp_cuda_imp_eval_mismatch(
+                    cl, c, q_bits, q_known, cluster_codes, cluster_members, ref_bits,
+                    donor_segs, n_ref_haps, ref_words, seg_cur[k], seg_end_arr[k]);
+                em = mm ? cl.mismatch_prob : cl.match_prob;
+            }
+            const float v = em * (sc * fwd[k] + shift);
+            fwd[k] = v;
+            fsum_local += v;
+        }
+        const float fsum = imp_cuda_imp_reduce_sum_f32(fsum_local, red_buf1);
+        if (fsum > 1.17549435e-38f) {
+            const float inv_f = 1.0f / fsum;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                if (tid + k * 256u >= S) break;
+                fwd[k] *= inv_f;
+            }
+            prev_sum = 1.0f;
+        } else {
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                if (tid + k * 256u >= S) break;
+                fwd[k] = inv_S;
+            }
+            prev_sum = 1.0f;
+        }
+    }
+
+    // Pass 2: Checkpointed Backward sweep + fused active-state pruning + 1-bit linear projection.
+    float bwd[8];
+    float right_post[8];
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        const uint32_t s = tid + k * 256u;
+        bwd[k] = (s < S) ? 1.0f : 0.0f;
+        right_post[k] = 0.0f;
+    }
+    bool has_right = false;
+    uint32_t right_first_union_marker = n_union_markers;
+
+    for (int32_t b = static_cast<int32_t>(n_ckpts) - 1; b >= 0; --b) {
+        const uint32_t c_start = static_cast<uint32_t>(b) << 4;
+        const uint32_t block_len = min(16u, n_clusters - c_start);
+        const uint64_t cb = ckpt_base + static_cast<uint64_t>(b) * static_cast<uint64_t>(max_states);
+        const uint32_t first_block_marker = clusters[c_start].first_union_marker;
+
+        // Re-initialize forward state and segment cursors at checkpoint `b`.
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const uint32_t s = tid + k * 256u;
+            if (s >= S) break;
+            fwd[k] = ckpt_fwd[cb + static_cast<uint64_t>(s)];
+            const uint32_t sb = seg_state_offsets[desc.seg_state_offset + static_cast<uint64_t>(s)];
+            const uint32_t se = seg_end_arr[k];
+            uint32_t lo = sb, hi = se;
+            while (lo < hi) {
+                uint32_t mid = lo + ((hi - lo) >> 1);
+                if (donor_segs[mid].end_marker <= first_block_marker) lo = mid + 1u;
+                else hi = mid;
+            }
+            seg_cur[k] = (lo < se) ? lo : (se - 1u);
+        }
+
+        // Recompute <= 16 forward steps into L2-resident tile_fwd and per-thread local_mm[16].
+        uint8_t local_mm[16];
+        float psum_tile = 1.0f;
+        for (uint32_t lc = 0u; lc < block_len; ++lc) {
+            const uint32_t c = c_start + lc;
+            const ImpImputeClusterDesc cl = clusters[c];
+            const uint32_t q_code = query_codes[desc.query_code_offset + static_cast<uint64_t>(c)];
+            const uint32_t q_bits = q_code & 0xFFFFu;
+            const uint32_t q_known = q_code >> 16;
+            const float sw = (c == 0u || S <= 1u) ? 0.0f : cl.switch_prob;
+            const float sc = 1.0f - sw;
+            const float shift = sw * psum_tile * inv_S;
+            uint8_t mm_mask = 0u;
+            float fsum_local = 0.0f;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                const uint32_t s = tid + k * 256u;
+                if (s >= S) break;
+                float em = 1.0f;
+                if (q_known != 0u) {
+                    const bool mm = imp_cuda_imp_eval_mismatch(
+                        cl, c, q_bits, q_known, cluster_codes, cluster_members, ref_bits,
+                        donor_segs, n_ref_haps, ref_words, seg_cur[k], seg_end_arr[k]);
+                    if (mm) mm_mask |= static_cast<uint8_t>(1u << k);
+                    em = mm ? cl.mismatch_prob : cl.match_prob;
+                }
+                const float v = em * (sc * fwd[k] + shift);
+                fwd[k] = v;
+                fsum_local += v;
+            }
+            local_mm[lc] = mm_mask;
+            const float fsum = imp_cuda_imp_reduce_sum_f32(fsum_local, red_buf1);
+            const uint64_t tb = tile_base + static_cast<uint64_t>(lc) * static_cast<uint64_t>(max_states);
+            if (fsum > 1.17549435e-38f) {
+                const float inv_f = 1.0f / fsum;
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    const uint32_t s = tid + k * 256u;
+                    if (s >= S) break;
+                    fwd[k] *= inv_f;
+                    tile_fwd[tb + static_cast<uint64_t>(s)] = fwd[k];
+                }
+            } else {
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    const uint32_t s = tid + k * 256u;
+                    if (s >= S) break;
+                    fwd[k] = inv_S;
+                    tile_fwd[tb + static_cast<uint64_t>(s)] = inv_S;
+                }
+            }
+            psum_tile = 1.0f;
+        }
+
+        // Sweep backward across the <= 16 clusters in this block.
+        for (int32_t lc = static_cast<int32_t>(block_len) - 1; lc >= 0; --lc) {
+            const uint32_t c = c_start + static_cast<uint32_t>(lc);
+            const ImpImputeClusterDesc cl = clusters[c];
+            const uint32_t q_code = query_codes[desc.query_code_offset + static_cast<uint64_t>(c)];
+            const uint32_t q_known = q_code >> 16;
+            const uint64_t tb = tile_base + static_cast<uint64_t>(lc) * static_cast<uint64_t>(max_states);
+            const uint8_t mm_mask = local_mm[lc];
+
+            float post_local[8];
+            float psum_local = 0.0f;
+            float ebsum_local = 0.0f;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                const uint32_t s = tid + k * 256u;
+                if (s >= S) {
+                    post_local[k] = 0.0f;
+                    break;
+                }
+                const float f_val = tile_fwd[tb + static_cast<uint64_t>(s)];
+                const float b_val = bwd[k];
+                const float mass = f_val * b_val;
+                post_local[k] = mass;
+                psum_local += mass;
+                if (c > 0u) {
+                    const float em = (q_known == 0u) ? 1.0f : (((mm_mask >> k) & 1u) ? cl.mismatch_prob : cl.match_prob);
+                    ebsum_local += em * b_val;
+                }
+            }
+            const float2 sums = imp_cuda_imp_reduce_sum_f32x2(make_float2(psum_local, ebsum_local), red_buf2);
+            const float inv_post = (sums.x > 1.17549435e-38f) ? (1.0f / sums.x) : 1.0f;
+
+            if (tid == 0u) {
+                sh_n_act = 0u;
+            }
+            __syncthreads();
+
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                const uint32_t s = tid + k * 256u;
+                if (s >= S) break;
+                const float p = post_local[k] * inv_post;
+                post_local[k] = p;
+                const float rp = has_right ? right_post[k] : 0.0f;
+                if (p > state_threshold || (has_right && rp > state_threshold)) {
+                    const uint32_t idx = atomicAdd(&sh_n_act, 1u);
+                    if (idx < 2048u) {
+                        sh_act_state[idx] = static_cast<uint16_t>(s);
+                        sh_act_wl[idx] = p;
+                        sh_act_wr[idx] = rp;
+                    }
+                }
+            }
+            __syncthreads();
+            const uint32_t n_act = min(sh_n_act, 2048u);
+
+            // Project rightmost endpoint (c == n_clusters - 1).
+            if (!has_right && cl.last_union_marker + 1u < n_union_markers) {
+                imp_cuda_imp_project_range(
+                    tid, cl.last_union_marker + 1u, n_union_markers, false, n_act, desc,
+                    sh_act_state, sh_act_wl, sh_act_wr, sh_act_donor, &sh_min_seg_end,
+                    seg_state_offsets, donor_segs, ref_bits, union_to_out, union_alpha,
+                    out_posteriors, ref_words);
+            }
+            // Project inter-cluster gap (last_union_marker + 1 .. right_first_union_marker).
+            if (has_right && cl.last_union_marker + 1u < right_first_union_marker) {
+                imp_cuda_imp_project_range(
+                    tid, cl.last_union_marker + 1u, right_first_union_marker, true, n_act, desc,
+                    sh_act_state, sh_act_wl, sh_act_wr, sh_act_donor, &sh_min_seg_end,
+                    seg_state_offsets, donor_segs, ref_bits, union_to_out, union_alpha,
+                    out_posteriors, ref_words);
+            }
+            // Project internal markers inside [first_union_marker ..= last_union_marker].
+            imp_cuda_imp_project_range(
+                tid, cl.first_union_marker, cl.last_union_marker + 1u, false, n_act, desc,
+                sh_act_state, sh_act_wl, sh_act_wr, sh_act_donor, &sh_min_seg_end,
+                seg_state_offsets, donor_segs, ref_bits, union_to_out, union_alpha,
+                out_posteriors, ref_words);
+            // Project leftmost endpoint (c == 0).
+            if (c == 0u && cl.first_union_marker > 0u) {
+                imp_cuda_imp_project_range(
+                    tid, 0u, cl.first_union_marker, false, n_act, desc,
+                    sh_act_state, sh_act_wl, sh_act_wr, sh_act_donor, &sh_min_seg_end,
+                    seg_state_offsets, donor_segs, ref_bits, union_to_out, union_alpha,
+                    out_posteriors, ref_words);
+            }
+
+            // Save right_post and advance backward vector to c - 1.
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                if (tid + k * 256u >= S) break;
+                right_post[k] = post_local[k];
+            }
+            has_right = true;
+            right_first_union_marker = cl.first_union_marker;
+
+            if (c > 0u) {
+                const float sw = (S <= 1u) ? 0.0f : cl.switch_prob;
+                const float sc = 1.0f - sw;
+                const float uniform = sw * sums.y * inv_S;
+                float bsum_local = 0.0f;
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    const uint32_t s = tid + k * 256u;
+                    if (s >= S) break;
+                    const float em = (q_known == 0u) ? 1.0f : (((mm_mask >> k) & 1u) ? cl.mismatch_prob : cl.match_prob);
+                    const float bv = sc * em * bwd[k] + uniform;
+                    bwd[k] = bv;
+                    bsum_local += bv;
+                }
+                const float bsum = imp_cuda_imp_reduce_sum_f32(bsum_local, red_buf1);
+                if (bsum > 1.17549435e-38f) {
+                    const float inv_b = 1.0f / bsum;
+                    for (uint32_t k = 0u; k < 8u; ++k) {
+                        if (tid + k * 256u >= S) break;
+                        bwd[k] *= inv_b;
+                    }
+                } else {
+                    for (uint32_t k = 0u; k < 8u; ++k) {
+                        if (tid + k * 256u >= S) break;
+                        bwd[k] = inv_S;
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct JxCudaBed2BitCtx {
     int device_id = 0;
     cudaStream_t stream = nullptr;
@@ -5213,6 +5736,40 @@ struct JxCudaBed2BitCtx {
     size_t cap_pin_imp_pb_h2d = 0;
     void* pin_imp_pb_out = nullptr;
     size_t cap_pin_imp_pb_out = 0;
+
+    // Window-resident and batch buffers for Phase B3 fused GPU imputation.
+    bool imp_imp_window_valid = false;
+    uint32_t imp_imp_n_clusters = 0;
+    uint32_t imp_imp_n_union_markers = 0;
+    uint32_t imp_imp_n_ref_haps = 0;
+    uint32_t imp_imp_ref_words = 0;
+    uint32_t imp_imp_n_out_markers = 0;
+    void* buf_imp_imp_clusters = nullptr;
+    size_t cap_imp_imp_clusters = 0;
+    void* buf_imp_imp_cluster_codes = nullptr;
+    size_t cap_imp_imp_cluster_codes = 0;
+    void* buf_imp_imp_cluster_members = nullptr;
+    size_t cap_imp_imp_cluster_members = 0;
+    void* buf_imp_imp_ref_bits = nullptr;
+    size_t cap_imp_imp_ref_bits = 0;
+    void* buf_imp_imp_union_to_out = nullptr;
+    size_t cap_imp_imp_union_to_out = 0;
+    void* buf_imp_imp_union_alpha = nullptr;
+    size_t cap_imp_imp_union_alpha = 0;
+    void* buf_imp_imp_haps = nullptr;
+    size_t cap_imp_imp_haps = 0;
+    void* buf_imp_imp_seg_offsets = nullptr;
+    size_t cap_imp_imp_seg_offsets = 0;
+    void* buf_imp_imp_donor_segs = nullptr;
+    size_t cap_imp_imp_donor_segs = 0;
+    void* buf_imp_imp_query_codes = nullptr;
+    size_t cap_imp_imp_query_codes = 0;
+    void* buf_imp_imp_ckpt_fwd = nullptr;
+    size_t cap_imp_imp_ckpt_fwd = 0;
+    void* buf_imp_imp_tile_fwd = nullptr;
+    size_t cap_imp_imp_tile_fwd = 0;
+    void* buf_imp_imp_out = nullptr;
+    size_t cap_imp_imp_out = 0;
 
     // One-shot Reduce -> Refine device cache metadata for max6 bitset blocks.
     bool max6_cache_valid = false;
@@ -6032,6 +6589,19 @@ void jx_cuda_bed2bit_destroy(JxCudaBed2BitCtx* ctx) {
     if (ctx->buf_imp_pb_out) cudaFree(ctx->buf_imp_pb_out);
     if (ctx->pin_imp_pb_h2d) cudaFreeHost(ctx->pin_imp_pb_h2d);
     if (ctx->pin_imp_pb_out) cudaFreeHost(ctx->pin_imp_pb_out);
+    if (ctx->buf_imp_imp_clusters) cudaFree(ctx->buf_imp_imp_clusters);
+    if (ctx->buf_imp_imp_cluster_codes) cudaFree(ctx->buf_imp_imp_cluster_codes);
+    if (ctx->buf_imp_imp_cluster_members) cudaFree(ctx->buf_imp_imp_cluster_members);
+    if (ctx->buf_imp_imp_ref_bits) cudaFree(ctx->buf_imp_imp_ref_bits);
+    if (ctx->buf_imp_imp_union_to_out) cudaFree(ctx->buf_imp_imp_union_to_out);
+    if (ctx->buf_imp_imp_union_alpha) cudaFree(ctx->buf_imp_imp_union_alpha);
+    if (ctx->buf_imp_imp_haps) cudaFree(ctx->buf_imp_imp_haps);
+    if (ctx->buf_imp_imp_seg_offsets) cudaFree(ctx->buf_imp_imp_seg_offsets);
+    if (ctx->buf_imp_imp_donor_segs) cudaFree(ctx->buf_imp_imp_donor_segs);
+    if (ctx->buf_imp_imp_query_codes) cudaFree(ctx->buf_imp_imp_query_codes);
+    if (ctx->buf_imp_imp_ckpt_fwd) cudaFree(ctx->buf_imp_imp_ckpt_fwd);
+    if (ctx->buf_imp_imp_tile_fwd) cudaFree(ctx->buf_imp_imp_tile_fwd);
+    if (ctx->buf_imp_imp_out) cudaFree(ctx->buf_imp_imp_out);
     if (ctx->cublas) {
         const CublasApi& cublas = load_cublas_api();
         if (cublas.destroy) cublas.destroy(ctx->cublas);
@@ -12016,6 +12586,251 @@ int jx_cuda_bed2bit_imp_phase_baum_batch(
     }
     if (out_events_len > 0u) {
         std::memcpy(out_events, ctx->pin_imp_pb_out, out_events_len * sizeof(ImpPhaseBaumEventOut));
+    }
+    return 0;
+}
+
+int jx_cuda_bed2bit_imp_impute_upload_window(
+    JxCudaBed2BitCtx* ctx,
+    const ImpImputeClusterDesc* clusters,
+    uint32_t n_clusters,
+    const uint32_t* cluster_codes,
+    size_t cluster_codes_len,
+    const uint32_t* cluster_members,
+    size_t cluster_members_len,
+    const uint64_t* ref_bits,
+    size_t ref_bits_len,
+    const uint32_t* union_to_out,
+    size_t n_union_markers,
+    const float* union_alpha,
+    uint32_t n_ref_haps,
+    uint32_t n_out_markers,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx) {
+        write_err(err_buf, err_cap, "Null CUDA context for imp_impute_upload_window");
+        return -1;
+    }
+    if (!clusters || n_clusters == 0u || !cluster_codes || !ref_bits ||
+        !union_to_out || !union_alpha || n_union_markers == 0u ||
+        n_ref_haps == 0u || n_out_markers == 0u ||
+        (cluster_members_len > 0u && !cluster_members)) {
+        write_err(err_buf, err_cap, "Invalid arguments to cuda imp_impute_upload_window");
+        return -2;
+    }
+    const uint32_t ref_words = (n_ref_haps + 63u) / 64u;
+    const uint64_t expected_codes = static_cast<uint64_t>(n_clusters) * static_cast<uint64_t>(n_ref_haps);
+    const uint64_t expected_ref_bits = static_cast<uint64_t>(n_union_markers) * static_cast<uint64_t>(ref_words);
+    if (cluster_codes_len < expected_codes || ref_bits_len < expected_ref_bits) {
+        write_err(err_buf, err_cap, "cuda imp_impute_upload_window buffer lengths too small");
+        return -2;
+    }
+    for (uint32_t c = 0u; c < n_clusters; ++c) {
+        const ImpImputeClusterDesc& cl = clusters[c];
+        if (cl.first_union_marker > cl.last_union_marker ||
+            cl.last_union_marker >= n_union_markers ||
+            cl.member_count == 0u || cl.member_count > 16u ||
+            cl.member_offset > cluster_members_len ||
+            cl.member_count > cluster_members_len - cl.member_offset) {
+            write_err(err_buf, err_cap, "cuda imp_impute_upload_window cluster bounds invalid");
+            return -2;
+        }
+    }
+    for (size_t i = 0u; i < cluster_members_len; ++i) {
+        if (cluster_members[i] >= n_union_markers) {
+            write_err(err_buf, err_cap, "cuda imp_impute_upload_window cluster_members out of range");
+            return -2;
+        }
+    }
+    for (size_t m = 0u; m < n_union_markers; ++m) {
+        if (union_to_out[m] != UINT32_MAX && union_to_out[m] >= n_out_markers) {
+            write_err(err_buf, err_cap, "cuda imp_impute_upload_window union_to_out out of range");
+            return -2;
+        }
+    }
+
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) {
+        return -3;
+    }
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) {
+        return -7;
+    }
+
+    const size_t clusters_bytes = static_cast<size_t>(n_clusters) * sizeof(ImpImputeClusterDesc);
+    const size_t codes_bytes = cluster_codes_len * sizeof(uint32_t);
+    const size_t members_bytes = std::max<size_t>(cluster_members_len * sizeof(uint32_t), sizeof(uint32_t));
+    const size_t ref_bytes = ref_bits_len * sizeof(uint64_t);
+    const size_t u2o_bytes = n_union_markers * sizeof(uint32_t);
+    const size_t alpha_bytes = n_union_markers * sizeof(float);
+
+    if (!ensure_device_buffer(ctx->buf_imp_imp_clusters, ctx->cap_imp_imp_clusters, clusters_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_imp_cluster_codes, ctx->cap_imp_imp_cluster_codes, codes_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_imp_cluster_members, ctx->cap_imp_imp_cluster_members, members_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_imp_ref_bits, ctx->cap_imp_imp_ref_bits, ref_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_imp_union_to_out, ctx->cap_imp_imp_union_to_out, u2o_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_imp_union_alpha, ctx->cap_imp_imp_union_alpha, alpha_bytes, err_buf, err_cap)) {
+        ctx->imp_imp_window_valid = false;
+        return -4;
+    }
+
+    if (!check_cuda(cudaMemcpyAsync(ctx->buf_imp_imp_clusters, clusters, clusters_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_imp clusters", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_imp_cluster_codes, cluster_codes, codes_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_imp cluster_codes", err_buf, err_cap) ||
+        (cluster_members_len > 0u && !check_cuda(cudaMemcpyAsync(ctx->buf_imp_imp_cluster_members, cluster_members, cluster_members_len * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream), "H2D imp_imp cluster_members", err_buf, err_cap)) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_imp_ref_bits, ref_bits, ref_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_imp ref_bits", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_imp_union_to_out, union_to_out, u2o_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_imp union_to_out", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_imp_union_alpha, union_alpha, alpha_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_imp union_alpha", err_buf, err_cap)) {
+        ctx->imp_imp_window_valid = false;
+        ctx->stream_dirty = true;
+        return -5;
+    }
+    if (!check_cuda(cudaStreamSynchronize(ctx->stream), "sync imp_impute_upload_window", err_buf, err_cap)) {
+        ctx->imp_imp_window_valid = false;
+        ctx->stream_dirty = true;
+        return -6;
+    }
+
+    ctx->imp_imp_n_clusters = n_clusters;
+    ctx->imp_imp_n_union_markers = static_cast<uint32_t>(n_union_markers);
+    ctx->imp_imp_n_ref_haps = n_ref_haps;
+    ctx->imp_imp_ref_words = ref_words;
+    ctx->imp_imp_n_out_markers = n_out_markers;
+    ctx->imp_imp_window_valid = true;
+    return 0;
+}
+
+int jx_cuda_bed2bit_imp_impute_batch(
+    JxCudaBed2BitCtx* ctx,
+    const ImpImputeHapDesc* haps,
+    uint32_t hap_count,
+    const uint32_t* seg_state_offsets,
+    size_t seg_state_offsets_len,
+    const ImpImputeDonorSeg* donor_segs,
+    size_t donor_segs_len,
+    const uint32_t* query_codes,
+    size_t query_codes_len,
+    float* out_posteriors,
+    size_t out_posteriors_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx) {
+        write_err(err_buf, err_cap, "Null CUDA context for imp_impute_batch");
+        return -1;
+    }
+    if (hap_count == 0u) {
+        return 0;
+    }
+    if (!haps || !seg_state_offsets || seg_state_offsets_len == 0u ||
+        !donor_segs || donor_segs_len == 0u ||
+        !query_codes || query_codes_len == 0u ||
+        !out_posteriors || out_posteriors_len == 0u) {
+        write_err(err_buf, err_cap, "Invalid arguments to cuda imp_impute_batch");
+        return -2;
+    }
+
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) {
+        return -3;
+    }
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!ctx->imp_imp_window_valid) {
+        write_err(err_buf, err_cap, "cuda imp_impute_batch called without uploaded window");
+        return -2;
+    }
+    if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) {
+        return -7;
+    }
+
+    const uint32_t n_clusters = ctx->imp_imp_n_clusters;
+    const uint32_t n_out_markers = ctx->imp_imp_n_out_markers;
+    uint32_t max_states = 0u;
+    for (uint32_t h = 0u; h < hap_count; ++h) {
+        const ImpImputeHapDesc& d = haps[h];
+        if (d.state_count == 0u || d.state_count > 2048u) {
+            write_err(err_buf, err_cap, "cuda imp_impute_batch haplotype state_count invalid");
+            return -2;
+        }
+        const uint64_t seg_off_need = static_cast<uint64_t>(d.state_count) + 1ull;
+        if (d.seg_state_offset > seg_state_offsets_len || seg_off_need > seg_state_offsets_len - d.seg_state_offset ||
+            d.query_code_offset > query_codes_len || n_clusters > query_codes_len - d.query_code_offset ||
+            d.out_post_offset > out_posteriors_len || n_out_markers > out_posteriors_len - d.out_post_offset) {
+            write_err(err_buf, err_cap, "cuda imp_impute_batch haplotype bounds exceeded");
+            return -2;
+        }
+        for (uint32_t s = 0u; s < d.state_count; ++s) {
+            const uint32_t sb = seg_state_offsets[d.seg_state_offset + s];
+            const uint32_t se = seg_state_offsets[d.seg_state_offset + s + 1u];
+            if (sb >= se || se > donor_segs_len) {
+                write_err(err_buf, err_cap, "cuda imp_impute_batch donor_segs state range invalid");
+                return -2;
+            }
+        }
+        if (d.state_count > max_states) {
+            max_states = d.state_count;
+        }
+    }
+
+    const uint32_t ckpt_stride = 16u;
+    const uint32_t n_ckpts = (n_clusters + ckpt_stride - 1u) / ckpt_stride;
+    const size_t haps_bytes = static_cast<size_t>(hap_count) * sizeof(ImpImputeHapDesc);
+    const size_t seg_off_bytes = seg_state_offsets_len * sizeof(uint32_t);
+    const size_t segs_bytes = donor_segs_len * sizeof(ImpImputeDonorSeg);
+    const size_t qcodes_bytes = query_codes_len * sizeof(uint32_t);
+    const size_t ckpt_bytes = static_cast<size_t>(hap_count) * static_cast<size_t>(n_ckpts) * static_cast<size_t>(max_states) * sizeof(float);
+    const size_t tile_bytes = static_cast<size_t>(hap_count) * static_cast<size_t>(ckpt_stride) * static_cast<size_t>(max_states) * sizeof(float);
+    const size_t out_bytes = out_posteriors_len * sizeof(float);
+
+    if (!ensure_device_buffer(ctx->buf_imp_imp_haps, ctx->cap_imp_imp_haps, haps_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_imp_seg_offsets, ctx->cap_imp_imp_seg_offsets, seg_off_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_imp_donor_segs, ctx->cap_imp_imp_donor_segs, segs_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_imp_query_codes, ctx->cap_imp_imp_query_codes, qcodes_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_imp_ckpt_fwd, ctx->cap_imp_imp_ckpt_fwd, std::max<size_t>(ckpt_bytes, 16u), err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_imp_tile_fwd, ctx->cap_imp_imp_tile_fwd, std::max<size_t>(tile_bytes, 16u), err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_imp_out, ctx->cap_imp_imp_out, out_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+
+    if (!check_cuda(cudaMemcpyAsync(ctx->buf_imp_imp_haps, haps, haps_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_imp haps", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_imp_seg_offsets, seg_state_offsets, seg_off_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_imp seg_offsets", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_imp_donor_segs, donor_segs, segs_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_imp donor_segs", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_imp_query_codes, query_codes, qcodes_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_imp query_codes", err_buf, err_cap)) {
+        ctx->stream_dirty = true;
+        return -5;
+    }
+
+    imp_impute_fused_f32_kernel<<<hap_count, 256u, 0, ctx->stream>>>(
+        static_cast<const ImpImputeHapDesc*>(ctx->buf_imp_imp_haps),
+        static_cast<const ImpImputeClusterDesc*>(ctx->buf_imp_imp_clusters),
+        static_cast<const uint32_t*>(ctx->buf_imp_imp_cluster_codes),
+        static_cast<const uint32_t*>(ctx->buf_imp_imp_cluster_members),
+        static_cast<const uint64_t*>(ctx->buf_imp_imp_ref_bits),
+        static_cast<const uint32_t*>(ctx->buf_imp_imp_union_to_out),
+        static_cast<const float*>(ctx->buf_imp_imp_union_alpha),
+        static_cast<const uint32_t*>(ctx->buf_imp_imp_seg_offsets),
+        static_cast<const ImpImputeDonorSeg*>(ctx->buf_imp_imp_donor_segs),
+        static_cast<const uint32_t*>(ctx->buf_imp_imp_query_codes),
+        static_cast<float*>(ctx->buf_imp_imp_ckpt_fwd),
+        static_cast<float*>(ctx->buf_imp_imp_tile_fwd),
+        static_cast<float*>(ctx->buf_imp_imp_out),
+        n_clusters,
+        ctx->imp_imp_n_union_markers,
+        ctx->imp_imp_n_ref_haps,
+        ctx->imp_imp_ref_words,
+        n_ckpts,
+        max_states
+    );
+    if (!check_cuda(cudaGetLastError(), "launch imp_impute_fused_f32_kernel", err_buf, err_cap)) {
+        ctx->stream_dirty = true;
+        return -6;
+    }
+    if (!check_cuda(cudaMemcpyAsync(out_posteriors, ctx->buf_imp_imp_out, out_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H imp_imp out", err_buf, err_cap)) {
+        ctx->stream_dirty = true;
+        return -7;
+    }
+    if (!check_cuda(cudaStreamSynchronize(ctx->stream), "sync imp_impute_batch", err_buf, err_cap)) {
+        ctx->stream_dirty = true;
+        return -8;
     }
     return 0;
 }

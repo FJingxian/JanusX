@@ -916,6 +916,40 @@ pub(crate) struct ImpPhaseBaumEventOut {
     pub(crate) _pad0: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ImpImputeClusterDesc {
+    pub(crate) first_union_marker: u32,
+    pub(crate) last_union_marker: u32,
+    pub(crate) switch_prob: f32,
+    pub(crate) match_prob: f32,
+    pub(crate) mismatch_prob: f32,
+    pub(crate) member_offset: u32,
+    pub(crate) member_count: u32,
+    pub(crate) _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ImpImputeDonorSeg {
+    pub(crate) end_marker: u32,
+    pub(crate) donor_haplotype: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ImpImputeHapDesc {
+    pub(crate) seg_state_offset: u64,
+    pub(crate) query_code_offset: u64,
+    pub(crate) out_post_offset: u64,
+    pub(crate) state_count: u32,
+    pub(crate) _pad0: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ImpImputeClusterDesc>() == 32);
+const _: () = assert!(std::mem::size_of::<ImpImputeDonorSeg>() == 8);
+const _: () = assert!(std::mem::size_of::<ImpImputeHapDesc>() == 32);
+
 #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
 mod gpu_ffi {
     use super::Max6BlockSummary;
@@ -1889,6 +1923,41 @@ mod gpu_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        #[cfg(jx_metal_bed2bit)]
+        pub(super) fn jx_metal_bed2bit_imp_impute_upload_window(
+            ctx: *mut c_void,
+            clusters: *const super::ImpImputeClusterDesc,
+            n_clusters: u32,
+            cluster_codes: *const u32,
+            cluster_codes_len: usize,
+            cluster_members: *const u32,
+            cluster_members_len: usize,
+            ref_bits: *const u64,
+            ref_bits_len: usize,
+            union_to_out: *const u32,
+            n_union_markers: usize,
+            union_alpha: *const f32,
+            n_ref_haps: u32,
+            n_out_markers: u32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        #[cfg(jx_metal_bed2bit)]
+        pub(super) fn jx_metal_bed2bit_imp_impute_batch(
+            ctx: *mut c_void,
+            haps: *const super::ImpImputeHapDesc,
+            hap_count: u32,
+            seg_state_offsets: *const u32,
+            seg_state_offsets_len: usize,
+            donor_segs: *const super::ImpImputeDonorSeg,
+            donor_segs_len: usize,
+            query_codes: *const u32,
+            query_codes_len: usize,
+            out_posteriors: *mut f32,
+            out_posteriors_len: usize,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
 
         #[cfg(jx_cuda_bed2bit)]
         pub(super) fn jx_cuda_bed2bit_device_count() -> u32;
@@ -1970,6 +2039,41 @@ mod gpu_ffi {
             target_chunks_len: usize,
             out_events: *mut super::ImpPhaseBaumEventOut,
             out_events_len: usize,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        #[cfg(jx_cuda_bed2bit)]
+        pub(super) fn jx_cuda_bed2bit_imp_impute_upload_window(
+            ctx: *mut c_void,
+            clusters: *const super::ImpImputeClusterDesc,
+            n_clusters: u32,
+            cluster_codes: *const u32,
+            cluster_codes_len: usize,
+            cluster_members: *const u32,
+            cluster_members_len: usize,
+            ref_bits: *const u64,
+            ref_bits_len: usize,
+            union_to_out: *const u32,
+            n_union_markers: usize,
+            union_alpha: *const f32,
+            n_ref_haps: u32,
+            n_out_markers: u32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        #[cfg(jx_cuda_bed2bit)]
+        pub(super) fn jx_cuda_bed2bit_imp_impute_batch(
+            ctx: *mut c_void,
+            haps: *const super::ImpImputeHapDesc,
+            hap_count: u32,
+            seg_state_offsets: *const u32,
+            seg_state_offsets_len: usize,
+            donor_segs: *const super::ImpImputeDonorSeg,
+            donor_segs_len: usize,
+            query_codes: *const u32,
+            query_codes_len: usize,
+            out_posteriors: *mut f32,
+            out_posteriors_len: usize,
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
@@ -4404,6 +4508,214 @@ impl Bed2BitGpuContext {
         #[cfg(not(any(jx_cuda_bed2bit, jx_metal_bed2bit)))]
         {
             let _ = (samples, clusters, panel_chunks, target_chunks, out_events_len);
+            None
+        }
+    }
+
+    /// Uploads window-resident imputation cluster tables and 1-bit reference panel to Metal or CUDA.
+    /// Returns `None` if the active GPU backend does not support fused imputation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn imp_impute_upload_window(
+        &self,
+        clusters: &[ImpImputeClusterDesc],
+        cluster_codes: &[u32],
+        cluster_members: &[u32],
+        ref_bits: &[u64],
+        union_to_out: &[u32],
+        union_alpha: &[f32],
+        n_ref_haps: usize,
+        n_out_markers: usize,
+    ) -> Option<Result<(), String>> {
+        #[cfg(any(jx_cuda_bed2bit, jx_metal_bed2bit))]
+        {
+            let tag = self.backend_tag();
+            if tag != "cuda" && tag != "metal" {
+                return None;
+            }
+            if clusters.is_empty() || union_to_out.len() != union_alpha.len() {
+                return Some(Err(
+                    "imp_impute_upload_window: empty clusters or mismatched union tables"
+                        .to_string(),
+                ));
+            }
+            let n_clusters_u32 = match u32::try_from(clusters.len()) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Some(Err(
+                        "imp_impute_upload_window: n_clusters overflows u32".to_string(),
+                    ))
+                }
+            };
+            let n_ref_haps_u32 = match u32::try_from(n_ref_haps) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Some(Err(
+                        "imp_impute_upload_window: n_ref_haps overflows u32".to_string(),
+                    ))
+                }
+            };
+            let n_out_markers_u32 = match u32::try_from(n_out_markers) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Some(Err(
+                        "imp_impute_upload_window: n_out_markers overflows u32".to_string(),
+                    ))
+                }
+            };
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let members_ptr = if cluster_members.is_empty() {
+                std::ptr::null()
+            } else {
+                cluster_members.as_ptr()
+            };
+            let rc = match tag {
+                #[cfg(jx_cuda_bed2bit)]
+                "cuda" => unsafe {
+                    gpu_ffi::jx_cuda_bed2bit_imp_impute_upload_window(
+                        self.raw,
+                        clusters.as_ptr(),
+                        n_clusters_u32,
+                        cluster_codes.as_ptr(),
+                        cluster_codes.len(),
+                        members_ptr,
+                        cluster_members.len(),
+                        ref_bits.as_ptr(),
+                        ref_bits.len(),
+                        union_to_out.as_ptr(),
+                        union_to_out.len(),
+                        union_alpha.as_ptr(),
+                        n_ref_haps_u32,
+                        n_out_markers_u32,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                },
+                #[cfg(jx_metal_bed2bit)]
+                "metal" => unsafe {
+                    gpu_ffi::jx_metal_bed2bit_imp_impute_upload_window(
+                        self.raw,
+                        clusters.as_ptr(),
+                        n_clusters_u32,
+                        cluster_codes.as_ptr(),
+                        cluster_codes.len(),
+                        members_ptr,
+                        cluster_members.len(),
+                        ref_bits.as_ptr(),
+                        ref_bits.len(),
+                        union_to_out.as_ptr(),
+                        union_to_out.len(),
+                        union_alpha.as_ptr(),
+                        n_ref_haps_u32,
+                        n_out_markers_u32,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                },
+                _ => return None,
+            };
+            if rc != 0 {
+                return Some(Err(gpu_ffi::c_err_to_string(&err_buf)));
+            }
+            return Some(Ok(()));
+        }
+        #[cfg(not(any(jx_cuda_bed2bit, jx_metal_bed2bit)))]
+        {
+            let _ = (
+                clusters,
+                cluster_codes,
+                cluster_members,
+                ref_bits,
+                union_to_out,
+                union_alpha,
+                n_ref_haps,
+                n_out_markers,
+            );
+            None
+        }
+    }
+
+    /// Executes fused checkpointed Forward-Backward HMM + 1-bit linear interpolation projection
+    /// for a batch of target haplotypes against the currently uploaded imputation window.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn imp_impute_batch_f32(
+        &self,
+        haps: &[ImpImputeHapDesc],
+        seg_state_offsets: &[u32],
+        donor_segs: &[ImpImputeDonorSeg],
+        query_codes: &[u32],
+        out_posteriors: &mut [f32],
+    ) -> Option<Result<(), String>> {
+        #[cfg(any(jx_cuda_bed2bit, jx_metal_bed2bit))]
+        {
+            let tag = self.backend_tag();
+            if tag != "cuda" && tag != "metal" {
+                return None;
+            }
+            if haps.is_empty() {
+                return Some(Ok(()));
+            }
+            let hap_count_u32 = match u32::try_from(haps.len()) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Some(Err(
+                        "imp_impute_batch_f32: hap_count overflows u32".to_string(),
+                    ))
+                }
+            };
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = match tag {
+                #[cfg(jx_cuda_bed2bit)]
+                "cuda" => unsafe {
+                    gpu_ffi::jx_cuda_bed2bit_imp_impute_batch(
+                        self.raw,
+                        haps.as_ptr(),
+                        hap_count_u32,
+                        seg_state_offsets.as_ptr(),
+                        seg_state_offsets.len(),
+                        donor_segs.as_ptr(),
+                        donor_segs.len(),
+                        query_codes.as_ptr(),
+                        query_codes.len(),
+                        out_posteriors.as_mut_ptr(),
+                        out_posteriors.len(),
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                },
+                #[cfg(jx_metal_bed2bit)]
+                "metal" => unsafe {
+                    gpu_ffi::jx_metal_bed2bit_imp_impute_batch(
+                        self.raw,
+                        haps.as_ptr(),
+                        hap_count_u32,
+                        seg_state_offsets.as_ptr(),
+                        seg_state_offsets.len(),
+                        donor_segs.as_ptr(),
+                        donor_segs.len(),
+                        query_codes.as_ptr(),
+                        query_codes.len(),
+                        out_posteriors.as_mut_ptr(),
+                        out_posteriors.len(),
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                },
+                _ => return None,
+            };
+            if rc != 0 {
+                return Some(Err(gpu_ffi::c_err_to_string(&err_buf)));
+            }
+            return Some(Ok(()));
+        }
+        #[cfg(not(any(jx_cuda_bed2bit, jx_metal_bed2bit)))]
+        {
+            let _ = (
+                haps,
+                seg_state_offsets,
+                donor_segs,
+                query_codes,
+                out_posteriors,
+            );
             None
         }
     }

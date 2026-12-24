@@ -1783,6 +1783,651 @@ impl ReferenceInput {
     }
 }
 
+const GPU_IMPUTE_MAX_STATES: usize = 2048;
+const GPU_IMPUTE_MAX_CLUSTER_MARKERS: usize = 16;
+const GPU_IMPUTE_CKPT_STRIDE: usize = 16;
+
+pub(crate) fn imp_impute_gpu_enabled() -> bool {
+    if let Ok(val) = std::env::var("JX_IMP_IMPUTE_GPU") {
+        let trimmed = val.trim();
+        if trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("on")
+            || trimmed.eq_ignore_ascii_case("yes")
+        {
+            return true;
+        }
+        if trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("no")
+        {
+            return false;
+        }
+    }
+    super::hmm::imp_gpu_enabled()
+}
+
+struct GpuImputeWindowState {
+    ctx: std::sync::Arc<crate::bed2bit_gpu::Bed2BitGpuContext>,
+    n_clusters: usize,
+    gpu_budget_bytes: usize,
+}
+
+enum PreparedGpuHap {
+    Gpu {
+        seg_state_offsets: Vec<u32>,
+        donor_segs: Vec<crate::bed2bit_gpu::ImpImputeDonorSeg>,
+        query_codes: Vec<u32>,
+        state_count: usize,
+        stats: HaplotypePosteriorStats,
+    },
+    CpuFallback,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_upload_impute_window_gpu(
+    packed_reference: &composite::PackedBiallelicReference,
+    cluster_plan: &HmmClusterPlan,
+    cluster_codes: &super::cluster_codes::ClusterSequenceIndex,
+    target_row_indices: &[Option<usize>],
+    posterior_marker_by_output: &[Option<usize>],
+    posterior_layout_markers: usize,
+    union_cm_positions: &[f64],
+    imputation_hmm_config: &HMMConfig,
+    profile_impute: bool,
+    pool: &ThreadPool,
+) -> Option<GpuImputeWindowState> {
+    if !imp_impute_gpu_enabled() {
+        return None;
+    }
+    if std::env::var_os("JANUSX_IMP_CLUSTER_TRACE_DIR").is_some()
+        || std::env::var_os("JANUSX_IMP_CLUSTER_TRACE_HAP").is_some()
+    {
+        return None;
+    }
+    let ctx = crate::bed2bit_gpu::Bed2BitGpuContext::global().ok()?;
+    if !matches!(ctx.backend_tag(), "cuda" | "metal") {
+        return None;
+    }
+    let n_clusters = cluster_plan.member_union_indices.len();
+    let n_union_markers = packed_reference.n_markers();
+    let n_ref_haps = packed_reference.n_haplotypes();
+    if n_clusters == 0
+        || n_union_markers == 0
+        || n_ref_haps == 0
+        || posterior_layout_markers == 0
+        || target_row_indices.len() != n_union_markers
+        || posterior_marker_by_output.len() != n_union_markers
+        || union_cm_positions.len() != n_union_markers
+    {
+        return None;
+    }
+    let ref_words = n_ref_haps.div_ceil(64);
+    let total_codes = n_clusters.checked_mul(n_ref_haps)?;
+    let total_ref_bits = n_union_markers.checked_mul(ref_words)?;
+
+    // Require every cluster to fit in 1..=16 markers with U8/U16 pre-encoded codes
+    // and every union marker to be complete (no missing reference alleles).
+    for c in 0..n_clusters {
+        let members = &cluster_plan.member_union_indices[c];
+        if members.is_empty() || members.len() > GPU_IMPUTE_MAX_CLUSTER_MARKERS {
+            return None;
+        }
+        match cluster_codes.cluster(c) {
+            Some(super::cluster_codes::ClusterSequenceCodes::U8(_))
+            | Some(super::cluster_codes::ClusterSequenceCodes::U16(_)) => {}
+            _ => return None,
+        }
+    }
+    for m in 0..n_union_markers {
+        if packed_reference.complete_marker_words(m).is_none() {
+            return None;
+        }
+    }
+
+    let upload_started = profile_impute.then(Instant::now);
+    let mut clusters_desc = Vec::with_capacity(n_clusters);
+    let mut cluster_members = Vec::new();
+    for c in 0..n_clusters {
+        let members = &cluster_plan.member_union_indices[c];
+        let first_union_marker = u32::try_from(members[0]).ok()?;
+        let last_union_marker = u32::try_from(*members.last()?).ok()?;
+        let member_offset = u32::try_from(cluster_members.len()).ok()?;
+        let member_count = u32::try_from(members.len()).ok()?;
+        for &m in members {
+            cluster_members.push(u32::try_from(m).ok()?);
+        }
+        let switch_prob = if c == 0 || imputation_hmm_config.recombination_intensity <= 0.0 {
+            0.0f32
+        } else {
+            let distance_cm = cluster_plan.cm_positions[c] - cluster_plan.cm_positions[c - 1];
+            if distance_cm <= 0.0 {
+                0.0f32
+            } else {
+                let distance_cm_f32 = distance_cm as f32;
+                let exponent = -f64::from(imputation_hmm_config.recombination_intensity)
+                    * f64::from(distance_cm_f32);
+                (-exponent.exp_m1()).clamp(0.0, 1.0) as f32
+            }
+        };
+        let err = (imputation_hmm_config.err * members.len() as f64).min(0.5);
+        let match_prob = (1.0 - err) as f32;
+        let mismatch_prob = err.max(1.0e-12) as f32;
+        clusters_desc.push(crate::bed2bit_gpu::ImpImputeClusterDesc {
+            first_union_marker,
+            last_union_marker,
+            switch_prob,
+            match_prob,
+            mismatch_prob,
+            member_offset,
+            member_count,
+            _pad0: 0,
+        });
+    }
+
+    let mut union_to_out = Vec::with_capacity(n_union_markers);
+    for m in 0..n_union_markers {
+        let mapped = if target_row_indices[m].is_some() {
+            u32::MAX
+        } else {
+            match posterior_marker_by_output[m] {
+                Some(idx) => u32::try_from(idx).ok()?,
+                None => u32::MAX,
+            }
+        };
+        union_to_out.push(mapped);
+    }
+
+    let mut union_alpha = vec![0.0f32; n_union_markers];
+    for c in 0..n_clusters.saturating_sub(1) {
+        let cluster_end = cluster_plan.member_union_indices[c]
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let right_first = cluster_plan.member_union_indices[c + 1][0];
+        if cluster_end < right_first {
+            let left_end_cm = cluster_plan.cluster_end_cm_positions[c];
+            let span_cm = union_cm_positions[right_first] - left_end_cm;
+            if span_cm > f64::EPSILON {
+                for m in cluster_end..right_first {
+                    union_alpha[m] = ((union_cm_positions[m] - left_end_cm) / span_cm)
+                        .clamp(0.0, 1.0) as f32;
+                }
+            }
+        }
+    }
+
+    let mut cluster_codes_packed = vec![0u32; total_codes];
+    let mut ref_bits = vec![0u64; total_ref_bits];
+    pool.install(|| {
+        cluster_codes_packed
+            .par_chunks_mut(n_ref_haps)
+            .enumerate()
+            .for_each(|(c, dst)| match cluster_codes.cluster(c) {
+                Some(super::cluster_codes::ClusterSequenceCodes::U8(src)) => {
+                    for (out, &(bits, known)) in dst.iter_mut().zip(src.iter()) {
+                        *out = u32::from(bits) | (u32::from(known) << 16);
+                    }
+                }
+                Some(super::cluster_codes::ClusterSequenceCodes::U16(src)) => {
+                    for (out, &(bits, known)) in dst.iter_mut().zip(src.iter()) {
+                        *out = u32::from(bits) | (u32::from(known) << 16);
+                    }
+                }
+                _ => {}
+            });
+        ref_bits
+            .par_chunks_mut(ref_words)
+            .enumerate()
+            .for_each(|(m, dst)| {
+                if let Some(words) = packed_reference.complete_marker_words(m) {
+                    dst.copy_from_slice(words);
+                }
+            });
+    });
+
+    match ctx.imp_impute_upload_window(
+        &clusters_desc,
+        &cluster_codes_packed,
+        &cluster_members,
+        &ref_bits,
+        &union_to_out,
+        &union_alpha,
+        n_ref_haps,
+        posterior_layout_markers,
+    ) {
+        Some(Ok(())) => {
+            let budget = usize::try_from(
+                (ctx.gpu_budget_bytes() / 3).clamp(32 * 1024 * 1024, 512 * 1024 * 1024),
+            )
+            .unwrap_or(256 * 1024 * 1024);
+            if let Some(started) = upload_started {
+                crate::bed2bit_gpu::emit_native_notice(
+                    "info",
+                    &format!(
+                        "JANUSX_IMP_IMPUTE_GPU_UPLOAD backend={} clusters={} union_markers={} out_markers={} ref_haps={} upload_s={:.6}",
+                        ctx.backend_tag(),
+                        n_clusters,
+                        n_union_markers,
+                        posterior_layout_markers,
+                        n_ref_haps,
+                        started.elapsed().as_secs_f64(),
+                    ),
+                );
+            }
+            Some(GpuImputeWindowState {
+                ctx,
+                n_clusters,
+                gpu_budget_bytes: budget,
+            })
+        }
+        Some(Err(err)) => {
+            if profile_impute {
+                crate::bed2bit_gpu::emit_native_notice(
+                    "warn",
+                    &format!("JANUSX_IMP_IMPUTE_GPU_UPLOAD_FALLBACK err={err}"),
+                );
+            }
+            None
+        }
+        None => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_gpu_impute_hap(
+    phased_target: &PhasedWindow,
+    target_row_indices: &[Option<usize>],
+    hmm_union_indices: &[usize],
+    packed_reference: &composite::PackedBiallelicReference,
+    ibs_index: &ImpIbsReferenceIndex,
+    reference_major_alleles: &[Option<u16>],
+    max_states: usize,
+    cluster_plan: &HmmClusterPlan,
+    sample: usize,
+    haplotype: usize,
+    seed: u64,
+    posterior_layout_markers: usize,
+    query_buf: &mut Vec<Option<u16>>,
+) -> Result<PreparedGpuHap, String> {
+    target_query_alleles_from_phased_target_into(
+        phased_target,
+        target_row_indices,
+        hmm_union_indices,
+        reference_major_alleles,
+        sample,
+        haplotype,
+        query_buf,
+    )?;
+    let ibs_candidates = ibs_index.candidate_sets(packed_reference, query_buf, seed);
+    let full_mosaic = super::ibs_mosaic::IbsTargetMosaic::new(
+        packed_reference,
+        &ibs_index.marker_step_ranges,
+        &ibs_candidates,
+        max_states,
+        sample * 2 + haplotype,
+        seed,
+    )?;
+    let state_count = full_mosaic.n_states();
+    if state_count == 0 || state_count > GPU_IMPUTE_MAX_STATES {
+        return Ok(PreparedGpuHap::CpuFallback);
+    }
+    let n_clusters = cluster_plan.member_union_indices.len();
+    let mut query_codes = Vec::with_capacity(n_clusters);
+    for members in &cluster_plan.member_union_indices {
+        let mut bits = 0u32;
+        let mut known = 0u32;
+        for (offset, &marker) in members.iter().enumerate() {
+            match query_buf[marker] {
+                Some(allele) if allele <= 1 => {
+                    bits |= u32::from(allele) << offset;
+                    known |= 1u32 << offset;
+                }
+                _ => {
+                    // Missing or non-biallelic query allele changes per-cluster error scaling;
+                    // defer this haplotype to the exact CPU fallback path.
+                    return Ok(PreparedGpuHap::CpuFallback);
+                }
+            }
+        }
+        query_codes.push(bits | (known << 16));
+    }
+    let total_segs: usize = full_mosaic.tracks.iter().map(Vec::len).sum();
+    let mut seg_state_offsets = Vec::with_capacity(state_count + 1);
+    let mut donor_segs = Vec::with_capacity(total_segs);
+    for track in &full_mosaic.tracks {
+        let Ok(off) = u32::try_from(donor_segs.len()) else {
+            return Ok(PreparedGpuHap::CpuFallback);
+        };
+        seg_state_offsets.push(off);
+        for seg in track {
+            let (Ok(end_m), Ok(donor)) = (
+                u32::try_from(seg.end_marker),
+                u32::try_from(seg.donor_haplotype),
+            ) else {
+                return Ok(PreparedGpuHap::CpuFallback);
+            };
+            donor_segs.push(crate::bed2bit_gpu::ImpImputeDonorSeg {
+                end_marker: end_m,
+                donor_haplotype: donor,
+            });
+        }
+    }
+    let Ok(final_off) = u32::try_from(donor_segs.len()) else {
+        return Ok(PreparedGpuHap::CpuFallback);
+    };
+    seg_state_offsets.push(final_off);
+
+    let cluster_state_updates = u64::try_from(n_clusters)
+        .ok()
+        .and_then(|clusters| clusters.checked_mul(state_count as u64))
+        .ok_or_else(|| "imputation state-update count overflow".to_owned())?;
+    Ok(PreparedGpuHap::Gpu {
+        seg_state_offsets,
+        donor_segs,
+        query_codes,
+        state_count,
+        stats: HaplotypePosteriorStats {
+            cluster_state_updates,
+            posterior_markers: posterior_layout_markers as u64,
+        },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gpu_impute_batch(
+    gpu_win: &GpuImputeWindowState,
+    target: &PhaseWindow,
+    phased_target: &PhasedWindow,
+    target_row_indices: &[Option<usize>],
+    hmm_union_indices: &[usize],
+    packed_reference: &composite::PackedBiallelicReference,
+    sequence_index: &super::projection::ReferenceSequenceIndex,
+    cluster_codes: &super::cluster_codes::ClusterSequenceIndex,
+    ibs_index: &ImpIbsReferenceIndex,
+    reference_major_alleles: &[Option<u16>],
+    max_states: usize,
+    cluster_plan: &HmmClusterPlan,
+    merged_projection_cm_positions: &[f64],
+    imputation_hmm_config: &HMMConfig,
+    batch_start: usize,
+    batch_haplotypes: usize,
+    posterior_layout_markers: usize,
+    dense_posterior_layout: bool,
+    posterior_marker_indices: &[usize],
+    metadata_len: usize,
+    seed: u64,
+    profile_impute: bool,
+    pool: &ThreadPool,
+    batch_posteriors: &mut [f32],
+) -> Result<(Vec<HaplotypePosteriorStats>, Duration, Duration, usize, usize), String> {
+    let prep_started = profile_impute.then(Instant::now);
+    let prepared = pool.install(|| {
+        (0..batch_haplotypes)
+            .into_par_iter()
+            .map_init(
+                || Vec::with_capacity(packed_reference.n_markers()),
+                |query_buf, batch_haplotype| {
+                    let task = batch_start * 2 + batch_haplotype;
+                    prepare_gpu_impute_hap(
+                        phased_target,
+                        target_row_indices,
+                        hmm_union_indices,
+                        packed_reference,
+                        ibs_index,
+                        reference_major_alleles,
+                        max_states,
+                        cluster_plan,
+                        task / 2,
+                        task % 2,
+                        seed,
+                        posterior_layout_markers,
+                        query_buf,
+                    )
+                },
+            )
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    let prep_elapsed = prep_started.map_or(Duration::ZERO, |s| s.elapsed());
+
+    let mut stats_out = vec![HaplotypePosteriorStats::default(); batch_haplotypes];
+    let mut needs_cpu = vec![false; batch_haplotypes];
+    let mut gpu_indices = Vec::with_capacity(batch_haplotypes);
+    let mut max_batch_states = 1usize;
+    for (idx, item) in prepared.iter().enumerate() {
+        match item {
+            PreparedGpuHap::Gpu {
+                state_count, stats, ..
+            } => {
+                gpu_indices.push(idx);
+                stats_out[idx] = *stats;
+                if *state_count > max_batch_states {
+                    max_batch_states = *state_count;
+                }
+            }
+            PreparedGpuHap::CpuFallback => {
+                needs_cpu[idx] = true;
+            }
+        }
+    }
+
+    let launch_started = profile_impute.then(Instant::now);
+    let mut gpu_completed = 0usize;
+    if !gpu_indices.is_empty() {
+        let n_ckpts = gpu_win.n_clusters.div_ceil(GPU_IMPUTE_CKPT_STRIDE);
+        let per_hap_bytes = (n_ckpts
+            .saturating_add(GPU_IMPUTE_CKPT_STRIDE)
+            .saturating_mul(max_batch_states)
+            .saturating_add(posterior_layout_markers))
+        .saturating_mul(std::mem::size_of::<f32>())
+        .max(1);
+        let max_sub_haps = (gpu_win.gpu_budget_bytes / per_hap_bytes).clamp(1, gpu_indices.len());
+        let all_gpu = gpu_indices.len() == batch_haplotypes;
+
+        let mut haps_desc = Vec::with_capacity(max_sub_haps);
+        let mut flat_seg_offsets = Vec::new();
+        let mut flat_donor_segs = Vec::new();
+        let mut flat_query_codes = Vec::new();
+        let mut scratch_out = Vec::new();
+
+        for sub in gpu_indices.chunks(max_sub_haps) {
+            haps_desc.clear();
+            flat_seg_offsets.clear();
+            flat_donor_segs.clear();
+            flat_query_codes.clear();
+            let mut pack_ok = true;
+            for (local_i, &hap_idx) in sub.iter().enumerate() {
+                let PreparedGpuHap::Gpu {
+                    seg_state_offsets,
+                    donor_segs,
+                    query_codes,
+                    state_count,
+                    ..
+                } = &prepared[hap_idx]
+                else {
+                    unreachable!();
+                };
+                let seg_base = flat_donor_segs.len();
+                let Some(seg_base_u32) = u32::try_from(seg_base).ok() else {
+                    pack_ok = false;
+                    break;
+                };
+                let seg_state_offset = flat_seg_offsets.len() as u64;
+                for &local_off in seg_state_offsets {
+                    let Some(global_off) = seg_base_u32.checked_add(local_off) else {
+                        pack_ok = false;
+                        break;
+                    };
+                    flat_seg_offsets.push(global_off);
+                }
+                if !pack_ok {
+                    break;
+                }
+                flat_donor_segs.extend_from_slice(donor_segs);
+                let query_code_offset = flat_query_codes.len() as u64;
+                flat_query_codes.extend_from_slice(query_codes);
+                let out_post_offset = (local_i * posterior_layout_markers) as u64;
+                haps_desc.push(crate::bed2bit_gpu::ImpImputeHapDesc {
+                    seg_state_offset,
+                    query_code_offset,
+                    out_post_offset,
+                    state_count: *state_count as u32,
+                    _pad0: 0,
+                });
+            }
+            if !pack_ok {
+                for &hap_idx in sub {
+                    needs_cpu[hap_idx] = true;
+                }
+                continue;
+            }
+
+            let launch_res = if all_gpu {
+                let first_idx = sub[0];
+                let start_off = first_idx * posterior_layout_markers;
+                let end_off = (first_idx + sub.len()) * posterior_layout_markers;
+                gpu_win.ctx.imp_impute_batch_f32(
+                    &haps_desc,
+                    &flat_seg_offsets,
+                    &flat_donor_segs,
+                    &flat_query_codes,
+                    &mut batch_posteriors[start_off..end_off],
+                )
+            } else {
+                scratch_out.resize(sub.len() * posterior_layout_markers, 0.0f32);
+                let res = gpu_win.ctx.imp_impute_batch_f32(
+                    &haps_desc,
+                    &flat_seg_offsets,
+                    &flat_donor_segs,
+                    &flat_query_codes,
+                    &mut scratch_out,
+                );
+                if matches!(res, Some(Ok(()))) {
+                    for (local_i, &hap_idx) in sub.iter().enumerate() {
+                        let src = &scratch_out[local_i * posterior_layout_markers
+                            ..(local_i + 1) * posterior_layout_markers];
+                        let dst = &mut batch_posteriors[hap_idx * posterior_layout_markers
+                            ..(hap_idx + 1) * posterior_layout_markers];
+                        dst.copy_from_slice(src);
+                    }
+                }
+                res
+            };
+
+            match launch_res {
+                Some(Ok(())) => {
+                    gpu_completed += sub.len();
+                }
+                Some(Err(err)) => {
+                    if profile_impute {
+                        crate::bed2bit_gpu::emit_native_notice(
+                            "warn",
+                            &format!("JANUSX_IMP_IMPUTE_GPU_BATCH_FALLBACK err={err}"),
+                        );
+                    }
+                    for &hap_idx in sub {
+                        needs_cpu[hap_idx] = true;
+                    }
+                }
+                None => {
+                    for &hap_idx in sub {
+                        needs_cpu[hap_idx] = true;
+                    }
+                }
+            }
+        }
+    }
+    let launch_elapsed = launch_started.map_or(Duration::ZERO, |s| s.elapsed());
+
+    let cpu_fallback_count = needs_cpu.iter().filter(|&&f| f).count();
+    if cpu_fallback_count > 0 {
+        let fallback_stats = pool.install(|| {
+            batch_posteriors
+                .par_chunks_mut(posterior_layout_markers)
+                .enumerate()
+                .filter(|(idx, _)| needs_cpu[*idx])
+                .map_init(
+                    || {
+                        (
+                            HaplotypeScratch::new(packed_reference.n_markers()),
+                            Vec::with_capacity(packed_reference.n_markers()),
+                        )
+                    },
+                    |(scratch, full_posterior), (batch_haplotype, posterior)| {
+                        let task = batch_start * 2 + batch_haplotype;
+                        let mut statistics = if dense_posterior_layout {
+                            sample_haplotype_posterior(
+                                target,
+                                phased_target,
+                                target_row_indices,
+                                hmm_union_indices,
+                                packed_reference,
+                                sequence_index,
+                                cluster_codes,
+                                ibs_index,
+                                reference_major_alleles,
+                                max_states,
+                                cluster_plan,
+                                merged_projection_cm_positions,
+                                imputation_hmm_config,
+                                task / 2,
+                                task % 2,
+                                seed,
+                                scratch,
+                                posterior,
+                            )?
+                        } else {
+                            full_posterior.resize(metadata_len, 0.0);
+                            full_posterior.fill(0.0);
+                            let statistics = sample_haplotype_posterior(
+                                target,
+                                phased_target,
+                                target_row_indices,
+                                hmm_union_indices,
+                                packed_reference,
+                                sequence_index,
+                                cluster_codes,
+                                ibs_index,
+                                reference_major_alleles,
+                                max_states,
+                                cluster_plan,
+                                merged_projection_cm_positions,
+                                imputation_hmm_config,
+                                task / 2,
+                                task % 2,
+                                seed,
+                                scratch,
+                                full_posterior,
+                            )?;
+                            for (destination, &source) in
+                                posterior.iter_mut().zip(posterior_marker_indices)
+                            {
+                                *destination = full_posterior[source];
+                            }
+                            statistics
+                        };
+                        statistics.posterior_markers = posterior.len() as u64;
+                        Ok::<_, String>((batch_haplotype, statistics))
+                    },
+                )
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        for (hap_idx, st) in fallback_stats {
+            stats_out[hap_idx] = st;
+        }
+    }
+
+    Ok((
+        stats_out,
+        prep_elapsed,
+        launch_elapsed,
+        gpu_completed,
+        cpu_fallback_count,
+    ))
+}
+
 fn impute_window_with_output(
     target: &PhaseWindow,
     phased_target: &PhasedWindow,
@@ -2282,6 +2927,18 @@ fn impute_window_with_output(
         64 * 1024 * 1024,
         pool,
     );
+    let gpu_impute_window = try_upload_impute_window_gpu(
+        &packed_reference,
+        &cluster_plan,
+        &cluster_codes,
+        &target_row_indices,
+        &posterior_marker_by_output,
+        posterior_layout_markers,
+        &merged_projection_cm_positions,
+        &imputation_hmm_config,
+        profile_impute,
+        pool,
+    );
     // State transitions and emissions are evaluated once per Beagle marker
     // cluster. Each target haplotype gets its own bounded IBS mosaic panel;
     // the full union remains available for output interpolation.
@@ -2395,6 +3052,10 @@ fn impute_window_with_output(
     let mut batch_start = 0usize;
     let mut posterior_elapsed = Duration::ZERO;
     let mut assembly_elapsed = Duration::ZERO;
+    let mut gpu_prep_elapsed = Duration::ZERO;
+    let mut gpu_launch_elapsed = Duration::ZERO;
+    let mut gpu_haps_total = 0usize;
+    let mut gpu_fallback_haps_total = 0usize;
     let mut hap_posterior_stats = [HaplotypePosteriorStats::default(); 2];
     while batch_start < target_samples {
         let batch_end = batch_start.saturating_add(batch_size).min(target_samples);
@@ -2406,76 +3067,110 @@ fn impute_window_with_output(
             .ok_or_else(|| "imputation posterior batch size overflow".to_owned())?;
         let mut batch_posteriors = vec![0.0f32; posterior_count];
         let posterior_started = profile_impute.then(Instant::now);
-        let batch_stats = pool.install(|| {
-            batch_posteriors
-                .par_chunks_mut(posterior_layout_markers)
-                .enumerate()
-                .map_init(
-                    || {
-                        (
-                            HaplotypeScratch::new(packed_reference.n_markers()),
-                            Vec::with_capacity(packed_reference.n_markers()),
-                        )
-                    },
-                    |(scratch, full_posterior), (batch_haplotype, posterior)| {
-                        let task = batch_start * 2 + batch_haplotype;
-                        let mut statistics = if dense_posterior_layout {
-                            sample_haplotype_posterior(
-                                target,
-                                phased_target,
-                                &target_row_indices,
-                                &hmm_union_indices,
-                                &packed_reference,
-                                &sequence_index,
-                                &cluster_codes,
-                                &ibs_index,
-                                &reference_major_alleles,
-                                config.states,
-                                &cluster_plan,
-                                &merged_projection_cm_positions,
-                                &imputation_hmm_config,
-                                task / 2,
-                                task % 2,
-                                seed,
-                                scratch,
-                                posterior,
-                            )?
-                        } else {
-                            full_posterior.resize(metadata.len(), 0.0);
-                            full_posterior.fill(0.0);
-                            let statistics = sample_haplotype_posterior(
-                                target,
-                                phased_target,
-                                &target_row_indices,
-                                &hmm_union_indices,
-                                &packed_reference,
-                                &sequence_index,
-                                &cluster_codes,
-                                &ibs_index,
-                                &reference_major_alleles,
-                                config.states,
-                                &cluster_plan,
-                                &merged_projection_cm_positions,
-                                &imputation_hmm_config,
-                                task / 2,
-                                task % 2,
-                                seed,
-                                scratch,
-                                full_posterior,
-                            )?;
-                            for (destination, &source) in
-                                posterior.iter_mut().zip(&posterior_marker_indices)
-                            {
-                                *destination = full_posterior[source];
-                            }
-                            statistics
-                        };
-                        statistics.posterior_markers = posterior.len() as u64;
-                        Ok::<_, String>(statistics)
-                    },
-                )
-                .collect::<Result<Vec<_>, _>>()
-        })?;
+        let batch_stats = if let Some(gpu_win) = gpu_impute_window.as_ref() {
+            let (stats, prep_t, launch_t, gpu_n, fb_n) = run_gpu_impute_batch(
+                gpu_win,
+                target,
+                phased_target,
+                &target_row_indices,
+                &hmm_union_indices,
+                &packed_reference,
+                &sequence_index,
+                &cluster_codes,
+                &ibs_index,
+                &reference_major_alleles,
+                config.states,
+                &cluster_plan,
+                &merged_projection_cm_positions,
+                &imputation_hmm_config,
+                batch_start,
+                batch_haplotypes,
+                posterior_layout_markers,
+                dense_posterior_layout,
+                &posterior_marker_indices,
+                metadata.len(),
+                seed,
+                profile_impute,
+                pool,
+                &mut batch_posteriors,
+            )?;
+            gpu_prep_elapsed += prep_t;
+            gpu_launch_elapsed += launch_t;
+            gpu_haps_total += gpu_n;
+            gpu_fallback_haps_total += fb_n;
+            stats
+        } else {
+            pool.install(|| {
+                batch_posteriors
+                    .par_chunks_mut(posterior_layout_markers)
+                    .enumerate()
+                    .map_init(
+                        || {
+                            (
+                                HaplotypeScratch::new(packed_reference.n_markers()),
+                                Vec::with_capacity(packed_reference.n_markers()),
+                            )
+                        },
+                        |(scratch, full_posterior), (batch_haplotype, posterior)| {
+                            let task = batch_start * 2 + batch_haplotype;
+                            let mut statistics = if dense_posterior_layout {
+                                sample_haplotype_posterior(
+                                    target,
+                                    phased_target,
+                                    &target_row_indices,
+                                    &hmm_union_indices,
+                                    &packed_reference,
+                                    &sequence_index,
+                                    &cluster_codes,
+                                    &ibs_index,
+                                    &reference_major_alleles,
+                                    config.states,
+                                    &cluster_plan,
+                                    &merged_projection_cm_positions,
+                                    &imputation_hmm_config,
+                                    task / 2,
+                                    task % 2,
+                                    seed,
+                                    scratch,
+                                    posterior,
+                                )?
+                            } else {
+                                full_posterior.resize(metadata.len(), 0.0);
+                                full_posterior.fill(0.0);
+                                let statistics = sample_haplotype_posterior(
+                                    target,
+                                    phased_target,
+                                    &target_row_indices,
+                                    &hmm_union_indices,
+                                    &packed_reference,
+                                    &sequence_index,
+                                    &cluster_codes,
+                                    &ibs_index,
+                                    &reference_major_alleles,
+                                    config.states,
+                                    &cluster_plan,
+                                    &merged_projection_cm_positions,
+                                    &imputation_hmm_config,
+                                    task / 2,
+                                    task % 2,
+                                    seed,
+                                    scratch,
+                                    full_posterior,
+                                )?;
+                                for (destination, &source) in
+                                    posterior.iter_mut().zip(&posterior_marker_indices)
+                                {
+                                    *destination = full_posterior[source];
+                                }
+                                statistics
+                            };
+                            statistics.posterior_markers = posterior.len() as u64;
+                            Ok::<_, String>(statistics)
+                        },
+                    )
+                    .collect::<Result<Vec<_>, _>>()
+            })?
+        };
         for (batch_haplotype, stats) in batch_stats.into_iter().enumerate() {
             let haplotype = (batch_start * 2 + batch_haplotype) % 2;
             hap_posterior_stats[haplotype].cluster_state_updates = hap_posterior_stats[haplotype]
@@ -2519,6 +3214,21 @@ fn impute_window_with_output(
         batch_start = batch_end;
     }
 
+    if profile_impute && gpu_impute_window.is_some() {
+        crate::bed2bit_gpu::emit_native_notice(
+            "info",
+            &format!(
+                "JANUSX_IMP_IMPUTE_GPU_PROFILE window={}:{} gpu_haps={} cpu_fallback_haps={} prep_s={:.6} launch_s={:.6} posterior_s={:.6}",
+                target.chrom,
+                target.index,
+                gpu_haps_total,
+                gpu_fallback_haps_total,
+                gpu_prep_elapsed.as_secs_f64(),
+                gpu_launch_elapsed.as_secs_f64(),
+                posterior_elapsed.as_secs_f64(),
+            ),
+        );
+    }
     let finalize_started = profile_impute.then(Instant::now);
     emit_imputation_state_accounting(
         profile_impute,
@@ -6619,6 +7329,409 @@ mod allele_harmonization_tests {
         assert_eq!(
             imputed.rows[2].calls.get(0).unwrap().alleles,
             [Some(1), Some(1)]
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::imp::types::VcfOutputFields;
+
+    #[test]
+    fn gpu_impute_fused_batch_matches_cpu() {
+        let strict = std::env::var("JX_IMP_GPU_STRICT_TEST")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let ctx = match crate::bed2bit_gpu::Bed2BitGpuContext::global() {
+            Ok(c) if matches!(c.backend_tag(), "cuda" | "metal") => c,
+            _ => {
+                if strict {
+                    panic!("JX_IMP_GPU_STRICT_TEST=1 requires a Metal or CUDA GPU context");
+                }
+                return;
+            }
+        };
+
+        // Construct a synthetic 48-marker union window (36 gap markers + 12 target markers)
+        // with 64 reference haplotypes, multi-marker clusters (1..=3 markers), left/right
+        // endpoint gaps, inter-cluster gaps, and mid-window donor switches.
+        let n_union = 48usize;
+        let n_ref_samples = 32usize;
+        let n_tgt_samples = 6usize;
+        let target_union_positions: [usize; 12] = [3, 4, 5, 11, 12, 18, 24, 25, 26, 33, 40, 41];
+        let mut is_target = vec![false; n_union];
+        for &u in &target_union_positions {
+            is_target[u] = true;
+        }
+
+        let mut union_cm = Vec::with_capacity(n_union);
+        let mut cur_cm = 0.0f64;
+        for m in 0..n_union {
+            let step = if m == 0 {
+                0.0
+            } else if is_target[m] && is_target[m - 1] {
+                0.001
+            } else {
+                0.05
+            };
+            cur_cm += step;
+            union_cm.push(cur_cm);
+        }
+
+        let mut ref_rows = Vec::with_capacity(n_union);
+        let mut tgt_rows = Vec::new();
+        let mut phased_rows = Vec::new();
+        let mut tgt_cm = Vec::new();
+        for m in 0..n_union {
+            let meta = VariantMeta {
+                chrom: "1".to_owned(),
+                pos: (m as u64 + 1) * 1000,
+                id: format!("rs{m}"),
+                ref_allele: "A".to_owned(),
+                alt_alleles: vec!["G".to_owned()],
+            };
+            let mut ref_calls = Vec::with_capacity(n_ref_samples);
+            for s in 0..n_ref_samples {
+                let a0 = ((s * 7 + m * 13 + (s ^ m)) % 5 == 0) as u16;
+                let a1 = ((s * 11 + m * 5 + (s & m)) % 3 == 0) as u16;
+                ref_calls.push(DiploidCall {
+                    alleles: [Some(a0), Some(a1)],
+                    phased: true,
+                });
+            }
+            ref_rows.push(PhasedRow {
+                meta: meta.clone(),
+                calls: DiploidCalls::from_calls(ref_calls),
+                dosage: None,
+                ap1: None,
+                ap2: None,
+                gp: None,
+                info_af: None,
+                info_dr2: None,
+                imputed: false,
+            });
+            if is_target[m] {
+                let mut tgt_calls = Vec::with_capacity(n_tgt_samples);
+                for s in 0..n_tgt_samples {
+                    let d0 = if m < n_union / 2 { s } else { (s + 5) % n_ref_samples };
+                    let d1 = if m < n_union / 2 {
+                        (s + 9) % n_ref_samples
+                    } else {
+                        (s + 13) % n_ref_samples
+                    };
+                    let mut a0 = ref_rows[m].calls.get(d0).unwrap().alleles[0].unwrap();
+                    let mut a1 = ref_rows[m].calls.get(d1).unwrap().alleles[1].unwrap();
+                    if (m + s) % 17 == 0 {
+                        a0 ^= 1;
+                    }
+                    if (m + s) % 19 == 0 {
+                        a1 ^= 1;
+                    }
+                    tgt_calls.push(DiploidCall {
+                        alleles: [Some(a0), Some(a1)],
+                        phased: true,
+                    });
+                }
+                let tgt_calls = DiploidCalls::from_calls(tgt_calls);
+                tgt_rows.push(VariantRow {
+                    meta: meta.clone(),
+                    calls: tgt_calls.clone(),
+                });
+                phased_rows.push(PhasedRow {
+                    meta,
+                    calls: tgt_calls,
+                    dosage: None,
+                    ap1: None,
+                    ap2: None,
+                    gp: None,
+                    info_af: None,
+                    info_dr2: None,
+                    imputed: false,
+                });
+                tgt_cm.push(union_cm[m]);
+            }
+        }
+
+        let target_window = PhaseWindow {
+            chrom: "1".to_owned(),
+            index: 0,
+            rows: tgt_rows,
+            cm_positions: tgt_cm,
+            incoming_overlap_len: 0,
+            emit_start: 0,
+            emit_end: target_union_positions.len(),
+        };
+        let phased_target = PhasedWindow {
+            chrom: "1".to_owned(),
+            index: 0,
+            rows: phased_rows,
+            emit_start: 0,
+            emit_end: target_union_positions.len(),
+        };
+        let ref_window = PhasedWindow {
+            chrom: "1".to_owned(),
+            index: 0,
+            rows: ref_rows,
+            emit_start: 0,
+            emit_end: n_union,
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let impute_cfg = ImputeConfig {
+            states: 24,
+            window_markers: 100,
+            segment_cm: 0.4,
+            step_cm: 0.1,
+            nsteps: 4,
+            cluster_cm: 0.005,
+            output: VcfOutputFields {
+                dosage: true,
+                allele_probabilities: true,
+                genotype_probabilities: false,
+            },
+        };
+        let hmm_cfg = HMMConfig {
+            ne: 1_000_000,
+            recombination_intensity: 0.08,
+            err: 1e-3,
+            em: false,
+            burnin: 1,
+            iterations: 1,
+            initial_lr: 0.0,
+            phase_states: 24,
+            haplotype_count: n_ref_samples * 2,
+        };
+
+        let mut target_row_indices = vec![None; n_union];
+        let mut next_t = 0usize;
+        for m in 0..n_union {
+            if is_target[m] {
+                target_row_indices[m] = Some(next_t);
+                next_t += 1;
+            }
+        }
+        let hmm_union_indices: Vec<usize> = target_union_positions.to_vec();
+        let ref_row_indices: Vec<Option<usize>> = (0..n_union).map(Some).collect();
+        let packed_reference = composite::PackedBiallelicReference::from_reference_rows(
+            &ref_window.rows,
+            &ref_row_indices,
+            &vec![false; n_union],
+            n_ref_samples,
+        )
+        .expect("pack reference");
+        let reference_major_alleles: Vec<Option<u16>> = (0..n_union)
+            .map(|m| {
+                let mut alt = 0usize;
+                for h in 0..packed_reference.n_haplotypes() {
+                    if packed_reference.allele_unchecked(m, h) == Some(1) {
+                        alt += 1;
+                    }
+                }
+                Some(u16::from(alt * 2 > packed_reference.n_haplotypes()))
+            })
+            .collect();
+        let cluster_plan = build_hmm_cluster_plan(
+            &target_row_indices,
+            &target_window.cm_positions,
+            &target_window.cm_positions,
+            impute_cfg.cluster_cm,
+        );
+        assert!(
+            cluster_plan.member_union_indices.iter().any(|m| m.len() >= 2),
+            "test must exercise multi-marker clusters"
+        );
+        let ibs_index = ImpIbsReferenceIndex::new(
+            &packed_reference,
+            &cluster_plan,
+            impute_cfg.step_cm,
+            impute_cfg.nsteps,
+            impute_cfg.segment_cm,
+            impute_cfg.states,
+            &pool,
+        )
+        .expect("ibs index");
+        let sequence_index =
+            crate::imp::projection::ReferenceSequenceIndex::new(&packed_reference, &pool);
+        let cluster_codes = crate::imp::cluster_codes::ClusterSequenceIndex::new(
+            &packed_reference,
+            &cluster_plan.member_union_indices,
+            64 * 1024 * 1024,
+            &pool,
+        );
+
+        let mut next_out = 0usize;
+        let mut posterior_marker_by_output = vec![None; n_union];
+        let mut posterior_marker_indices = Vec::new();
+        for m in 0..n_union {
+            if target_row_indices[m].is_none() {
+                posterior_marker_by_output[m] = Some(next_out);
+                posterior_marker_indices.push(m);
+                next_out += 1;
+            }
+        }
+        let posterior_layout_markers = next_out;
+        assert!(posterior_layout_markers > 0);
+
+        let n_clusters = cluster_plan.member_union_indices.len();
+        let n_ref_haps = packed_reference.n_haplotypes();
+        let ref_words = n_ref_haps.div_ceil(64);
+        let mut clusters_desc = Vec::with_capacity(n_clusters);
+        let mut cluster_members = Vec::new();
+        for c in 0..n_clusters {
+            let members = &cluster_plan.member_union_indices[c];
+            let member_offset = cluster_members.len() as u32;
+            for &m in members {
+                cluster_members.push(m as u32);
+            }
+            let switch_prob = if c == 0 {
+                0.0f32
+            } else {
+                let d = (cluster_plan.cm_positions[c] - cluster_plan.cm_positions[c - 1]) as f32;
+                (-(-f64::from(hmm_cfg.recombination_intensity) * f64::from(d)).exp_m1())
+                    .clamp(0.0, 1.0) as f32
+            };
+            let err = (hmm_cfg.err * members.len() as f64).min(0.5);
+            clusters_desc.push(crate::bed2bit_gpu::ImpImputeClusterDesc {
+                first_union_marker: members[0] as u32,
+                last_union_marker: *members.last().unwrap() as u32,
+                switch_prob,
+                match_prob: (1.0 - err) as f32,
+                mismatch_prob: err.max(1.0e-12) as f32,
+                member_offset,
+                member_count: members.len() as u32,
+                _pad0: 0,
+            });
+        }
+        let mut cluster_codes_packed = vec![0u32; n_clusters * n_ref_haps];
+        for c in 0..n_clusters {
+            let dst = &mut cluster_codes_packed[c * n_ref_haps..(c + 1) * n_ref_haps];
+            match cluster_codes.cluster(c) {
+                Some(crate::imp::cluster_codes::ClusterSequenceCodes::U8(src)) => {
+                    for (o, &(b, k)) in dst.iter_mut().zip(src.iter()) {
+                        *o = u32::from(b) | (u32::from(k) << 16);
+                    }
+                }
+                Some(crate::imp::cluster_codes::ClusterSequenceCodes::U16(src)) => {
+                    for (o, &(b, k)) in dst.iter_mut().zip(src.iter()) {
+                        *o = u32::from(b) | (u32::from(k) << 16);
+                    }
+                }
+                _ => panic!("expected U8/U16 cluster codes in unit test"),
+            }
+        }
+        let mut ref_bits = vec![0u64; n_union * ref_words];
+        for m in 0..n_union {
+            ref_bits[m * ref_words..(m + 1) * ref_words]
+                .copy_from_slice(packed_reference.complete_marker_words(m).unwrap());
+        }
+        let union_to_out: Vec<u32> = posterior_marker_by_output
+            .iter()
+            .map(|o| o.map_or(u32::MAX, |i| i as u32))
+            .collect();
+        let mut union_alpha = vec![0.0f32; n_union];
+        for c in 0..n_clusters - 1 {
+            let c_end = cluster_plan.member_union_indices[c].last().unwrap() + 1;
+            let r_first = cluster_plan.member_union_indices[c + 1][0];
+            let left_cm = cluster_plan.cluster_end_cm_positions[c];
+            let span = union_cm[r_first] - left_cm;
+            if span > f64::EPSILON {
+                for m in c_end..r_first {
+                    union_alpha[m] = ((union_cm[m] - left_cm) / span).clamp(0.0, 1.0) as f32;
+                }
+            }
+        }
+        ctx.imp_impute_upload_window(
+            &clusters_desc,
+            &cluster_codes_packed,
+            &cluster_members,
+            &ref_bits,
+            &union_to_out,
+            &union_alpha,
+            n_ref_haps,
+            posterior_layout_markers,
+        )
+        .expect("gpu backend must support imp_impute_upload_window")
+        .expect("imp_impute_upload_window must succeed");
+
+        let gpu_win = GpuImputeWindowState {
+            ctx,
+            n_clusters,
+            gpu_budget_bytes: 64 * 1024 * 1024,
+        };
+        let n_haps = n_tgt_samples * 2;
+        let mut gpu_posteriors = vec![0.0f32; n_haps * posterior_layout_markers];
+        let (_stats, _prep, _launch, gpu_done, cpu_fb) = run_gpu_impute_batch(
+            &gpu_win,
+            &target_window,
+            &phased_target,
+            &target_row_indices,
+            &hmm_union_indices,
+            &packed_reference,
+            &sequence_index,
+            &cluster_codes,
+            &ibs_index,
+            &reference_major_alleles,
+            impute_cfg.states,
+            &cluster_plan,
+            &union_cm,
+            &hmm_cfg,
+            0,
+            n_haps,
+            posterior_layout_markers,
+            false,
+            &posterior_marker_indices,
+            n_union,
+            42,
+            false,
+            &pool,
+            &mut gpu_posteriors,
+        )
+        .expect("run_gpu_impute_batch");
+        assert_eq!(gpu_done, n_haps, "all test haplotypes must execute on GPU");
+        assert_eq!(cpu_fb, 0, "no test haplotype should fall back to CPU");
+
+        let mut scratch = HaplotypeScratch::new(n_union);
+        let mut cpu_full = vec![0.0f32; n_union];
+        let mut max_abs_diff = 0.0f32;
+        for h in 0..n_haps {
+            cpu_full.fill(0.0);
+            sample_haplotype_posterior(
+                &target_window,
+                &phased_target,
+                &target_row_indices,
+                &hmm_union_indices,
+                &packed_reference,
+                &sequence_index,
+                &cluster_codes,
+                &ibs_index,
+                &reference_major_alleles,
+                impute_cfg.states,
+                &cluster_plan,
+                &union_cm,
+                &hmm_cfg,
+                h / 2,
+                h % 2,
+                42,
+                &mut scratch,
+                &mut cpu_full,
+            )
+            .expect("cpu sample_haplotype_posterior");
+            for (out_idx, &union_m) in posterior_marker_indices.iter().enumerate() {
+                let g = gpu_posteriors[h * posterior_layout_markers + out_idx];
+                let c = cpu_full[union_m];
+                assert!(g.is_finite(), "non-finite GPU posterior at hap={h} m={union_m}");
+                let diff = (g - c).abs();
+                if diff > max_abs_diff {
+                    max_abs_diff = diff;
+                }
+            }
+        }
+        assert!(
+            max_abs_diff < 1e-4,
+            "GPU fused imputation posterior max_abs_diff={max_abs_diff:.6e} exceeded 1e-4"
         );
     }
 }

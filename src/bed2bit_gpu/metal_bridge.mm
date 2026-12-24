@@ -1600,6 +1600,529 @@ kernel void imp_phase_baum_three_track_f32(
         }
     }
 }
+
+struct MetalImpImputeClusterDesc {
+    uint first_union_marker;
+    uint last_union_marker;
+    float switch_prob;
+    float match_prob;
+    float mismatch_prob;
+    uint member_offset;
+    uint member_count;
+    uint _pad0;
+};
+
+struct MetalImpImputeDonorSeg {
+    uint end_marker;
+    uint donor_haplotype;
+};
+
+struct MetalImpImputeHapDesc {
+    ulong seg_state_offset;
+    ulong query_code_offset;
+    ulong out_post_offset;
+    uint state_count;
+    uint _pad0;
+};
+
+struct MetalImpImputeParams {
+    uint n_clusters;
+    uint n_union_markers;
+    uint n_ref_haps;
+    uint ref_words;
+    uint n_ckpts;
+    uint max_states;
+    uint _pad0;
+    uint _pad1;
+};
+
+inline float imp_imp_reduce_sum_f32(
+    float v,
+    threadgroup float* red_buf,
+    uint simd_lane,
+    uint simd_id,
+    uint simd_count
+) {
+    v = simd_sum(v);
+    if (simd_lane == 0u) {
+        red_buf[simd_id] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint i = 0u; i < simd_count; ++i) {
+        total += red_buf[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
+}
+
+inline float2 imp_imp_reduce_sum_f32x2(
+    float2 v,
+    threadgroup float2* red_buf,
+    uint simd_lane,
+    uint simd_id,
+    uint simd_count
+) {
+    v = simd_sum(v);
+    if (simd_lane == 0u) {
+        red_buf[simd_id] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float2 total = float2(0.0f);
+    for (uint i = 0u; i < simd_count; ++i) {
+        total += red_buf[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
+}
+
+inline MetalImpImputeDonorSeg imp_imp_lookup_seg(
+    device const MetalImpImputeDonorSeg* donor_segs,
+    uint sb,
+    uint se,
+    uint marker
+) {
+    uint lo = sb;
+    uint hi = se;
+    while (lo < hi) {
+        uint mid = lo + ((hi - lo) >> 1);
+        if (donor_segs[mid].end_marker <= marker) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo >= se) lo = se - 1u;
+    return donor_segs[lo];
+}
+
+inline bool imp_imp_eval_mismatch(
+    MetalImpImputeClusterDesc cl,
+    uint c,
+    uint q_bits,
+    uint q_known,
+    device const uint* cluster_codes,
+    device const uint* cluster_members,
+    device const ulong* ref_bits,
+    device const MetalImpImputeDonorSeg* donor_segs,
+    uint n_ref_haps,
+    uint ref_words,
+    thread uint& cur,
+    uint seg_end_idx
+) {
+    if (q_known == 0u) {
+        return false;
+    }
+    while (cur + 1u < seg_end_idx && donor_segs[cur].end_marker <= cl.first_union_marker) {
+        cur += 1u;
+    }
+    MetalImpImputeDonorSeg seg = donor_segs[cur];
+    if (seg.end_marker > cl.last_union_marker) {
+        uint d_code = cluster_codes[ulong(c) * ulong(n_ref_haps) + ulong(seg.donor_haplotype)];
+        uint d_bits = d_code & 0xFFFFu;
+        uint d_known = d_code >> 16;
+        return ((d_bits ^ q_bits) & d_known & q_known) != 0u;
+    }
+    uint t_cur = cur;
+    for (uint mi = 0u; mi < cl.member_count; ++mi) {
+        if (((q_known >> mi) & 1u) == 0u) continue;
+        uint um = cluster_members[cl.member_offset + mi];
+        while (t_cur + 1u < seg_end_idx && donor_segs[t_cur].end_marker <= um) {
+            t_cur += 1u;
+        }
+        uint donor = donor_segs[t_cur].donor_haplotype;
+        uint d_allele = uint((ref_bits[ulong(um) * ulong(ref_words) + ulong(donor >> 6)] >> (donor & 63u)) & 1ul);
+        uint q_allele = (q_bits >> mi) & 1u;
+        if (d_allele != q_allele) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void imp_imp_project_range(
+    uint tid,
+    uint range_start,
+    uint range_end,
+    bool use_interp,
+    uint n_act,
+    MetalImpImputeHapDesc desc,
+    threadgroup const ushort* sh_act_state,
+    threadgroup const float* sh_act_wl,
+    threadgroup const float* sh_act_wr,
+    threadgroup uint* sh_act_donor,
+    threadgroup atomic_uint* sh_min_seg_end,
+    device const uint* seg_state_offsets,
+    device const MetalImpImputeDonorSeg* donor_segs,
+    device const ulong* ref_bits,
+    device const uint* union_to_out,
+    device const float* union_alpha,
+    device float* out_posteriors,
+    uint ref_words
+) {
+    if (range_start >= range_end || n_act == 0u) {
+        return;
+    }
+    if (tid == 0u) {
+        atomic_store_explicit(sh_min_seg_end, 0xFFFFFFFFu, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint local_min = 0xFFFFFFFFu;
+    for (uint a = tid; a < n_act; a += 256u) {
+        uint s = uint(sh_act_state[a]);
+        uint sb = seg_state_offsets[desc.seg_state_offset + ulong(s)];
+        uint se = seg_state_offsets[desc.seg_state_offset + ulong(s) + 1ul];
+        MetalImpImputeDonorSeg seg = imp_imp_lookup_seg(donor_segs, sb, se, range_start);
+        sh_act_donor[a] = seg.donor_haplotype;
+        if (seg.end_marker < local_min) {
+            local_min = seg.end_marker;
+        }
+    }
+    atomic_fetch_min_explicit(sh_min_seg_end, local_min, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint fast_end = atomic_load_explicit(sh_min_seg_end, memory_order_relaxed);
+
+    for (uint m = range_start + tid; m < range_end; m += 256u) {
+        uint out_idx = union_to_out[m];
+        if (out_idx == 0xFFFFFFFFu) {
+            continue;
+        }
+        ulong row_base = ulong(m) * ulong(ref_words);
+        float alpha = use_interp ? union_alpha[m] : 0.0f;
+        float one_m_alpha = 1.0f - alpha;
+        float tot_w = 0.0f;
+        float alt_w = 0.0f;
+        if (m < fast_end) {
+            for (uint a = 0u; a < n_act; ++a) {
+                float w = use_interp ? (one_m_alpha * sh_act_wl[a] + alpha * sh_act_wr[a]) : sh_act_wl[a];
+                tot_w += w;
+                uint d = sh_act_donor[a];
+                if ((ref_bits[row_base + ulong(d >> 6)] >> (d & 63u)) & 1ul) {
+                    alt_w += w;
+                }
+            }
+        } else {
+            for (uint a = 0u; a < n_act; ++a) {
+                float w = use_interp ? (one_m_alpha * sh_act_wl[a] + alpha * sh_act_wr[a]) : sh_act_wl[a];
+                tot_w += w;
+                uint s = uint(sh_act_state[a]);
+                uint sb = seg_state_offsets[desc.seg_state_offset + ulong(s)];
+                uint se = seg_state_offsets[desc.seg_state_offset + ulong(s) + 1ul];
+                uint d = imp_imp_lookup_seg(donor_segs, sb, se, m).donor_haplotype;
+                if ((ref_bits[row_base + ulong(d >> 6)] >> (d & 63u)) & 1ul) {
+                    alt_w += w;
+                }
+            }
+        }
+        float p = (tot_w > 1.17549435e-38f) ? clamp(alt_w / tot_w, 0.0f, 1.0f) : 0.0f;
+        out_posteriors[desc.out_post_offset + ulong(out_idx)] = p;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+kernel void imp_impute_fused_f32(
+    device const MetalImpImputeHapDesc* haps [[buffer(0)]],
+    device const MetalImpImputeClusterDesc* clusters [[buffer(1)]],
+    device const uint* cluster_codes [[buffer(2)]],
+    device const uint* cluster_members [[buffer(3)]],
+    device const ulong* ref_bits [[buffer(4)]],
+    device const uint* union_to_out [[buffer(5)]],
+    device const float* union_alpha [[buffer(6)]],
+    device const uint* seg_state_offsets [[buffer(7)]],
+    device const MetalImpImputeDonorSeg* donor_segs [[buffer(8)]],
+    device const uint* query_codes [[buffer(9)]],
+    device float* ckpt_fwd [[buffer(10)]],
+    device float* tile_fwd [[buffer(11)]],
+    device float* out_posteriors [[buffer(12)]],
+    constant MetalImpImputeParams& params [[buffer(13)]],
+    uint hap_idx [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]
+) {
+    MetalImpImputeHapDesc desc = haps[hap_idx];
+    uint S = desc.state_count;
+    if (S == 0u || S > 2048u || params.n_clusters == 0u) return;
+
+    threadgroup float red_buf1[16];
+    threadgroup float2 red_buf2[16];
+    threadgroup float sh_act_wl[2048];
+    threadgroup float sh_act_wr[2048];
+    threadgroup uint sh_act_donor[2048];
+    threadgroup ushort sh_act_state[2048];
+    threadgroup atomic_uint sh_n_act;
+    threadgroup atomic_uint sh_min_seg_end;
+
+    float inv_S = 1.0f / float(S);
+    float state_threshold = min(0.005f, 0.9999f * inv_S);
+    ulong ckpt_base = ulong(hap_idx) * ulong(params.n_ckpts) * ulong(params.max_states);
+    ulong tile_base = ulong(hap_idx) * 16ul * ulong(params.max_states);
+
+    float fwd[8];
+    uint seg_cur[8];
+    uint seg_end_arr[8];
+    for (uint k = 0u; k < 8u; ++k) {
+        uint s = tid + k * 256u;
+        if (s < S) {
+            fwd[k] = inv_S;
+            seg_cur[k] = seg_state_offsets[desc.seg_state_offset + ulong(s)];
+            seg_end_arr[k] = seg_state_offsets[desc.seg_state_offset + ulong(s) + 1ul];
+        } else {
+            fwd[k] = 0.0f;
+            seg_cur[k] = 0u;
+            seg_end_arr[k] = 0u;
+        }
+    }
+
+    // Pass 1: Forward sweep saving checkpoints every 16 clusters.
+    float prev_sum = 1.0f;
+    for (uint c = 0u; c < params.n_clusters; ++c) {
+        if ((c & 15u) == 0u) {
+            ulong cb = ckpt_base + ulong(c >> 4) * ulong(params.max_states);
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 256u;
+                if (s >= S) break;
+                ckpt_fwd[cb + ulong(s)] = fwd[k];
+            }
+        }
+        MetalImpImputeClusterDesc cl = clusters[c];
+        uint q_code = query_codes[desc.query_code_offset + ulong(c)];
+        uint q_bits = q_code & 0xFFFFu;
+        uint q_known = q_code >> 16;
+        float sw = (c == 0u || S <= 1u) ? 0.0f : cl.switch_prob;
+        float sc = 1.0f - sw;
+        float shift = sw * prev_sum * inv_S;
+        float fsum_local = 0.0f;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint s = tid + k * 256u;
+            if (s >= S) break;
+            float em = 1.0f;
+            if (q_known != 0u) {
+                bool mm = imp_imp_eval_mismatch(
+                    cl, c, q_bits, q_known, cluster_codes, cluster_members, ref_bits,
+                    donor_segs, params.n_ref_haps, params.ref_words, seg_cur[k], seg_end_arr[k]);
+                em = mm ? cl.mismatch_prob : cl.match_prob;
+            }
+            float v = em * (sc * fwd[k] + shift);
+            fwd[k] = v;
+            fsum_local += v;
+        }
+        float fsum = imp_imp_reduce_sum_f32(fsum_local, red_buf1, simd_lane, simd_id, simd_count);
+        if (fsum > 1.17549435e-38f) {
+            float inv_f = 1.0f / fsum;
+            for (uint k = 0u; k < 8u; ++k) {
+                if (tid + k * 256u >= S) break;
+                fwd[k] *= inv_f;
+            }
+        } else {
+            for (uint k = 0u; k < 8u; ++k) {
+                if (tid + k * 256u >= S) break;
+                fwd[k] = inv_S;
+            }
+        }
+        prev_sum = 1.0f;
+    }
+
+    // Pass 2: Checkpointed Backward sweep + fused active-state pruning + 1-bit linear projection.
+    float bwd[8];
+    float right_post[8];
+    for (uint k = 0u; k < 8u; ++k) {
+        uint s = tid + k * 256u;
+        bwd[k] = (s < S) ? 1.0f : 0.0f;
+        right_post[k] = 0.0f;
+    }
+    bool has_right = false;
+    uint right_first_union_marker = params.n_union_markers;
+
+    for (int b = int(params.n_ckpts) - 1; b >= 0; --b) {
+        uint c_start = uint(b) << 4;
+        uint block_len = min(16u, params.n_clusters - c_start);
+        ulong cb = ckpt_base + ulong(b) * ulong(params.max_states);
+        uint first_block_marker = clusters[c_start].first_union_marker;
+
+        for (uint k = 0u; k < 8u; ++k) {
+            uint s = tid + k * 256u;
+            if (s >= S) break;
+            fwd[k] = ckpt_fwd[cb + ulong(s)];
+            uint sb = seg_state_offsets[desc.seg_state_offset + ulong(s)];
+            uint se = seg_end_arr[k];
+            uint lo = sb, hi = se;
+            while (lo < hi) {
+                uint mid = lo + ((hi - lo) >> 1);
+                if (donor_segs[mid].end_marker <= first_block_marker) lo = mid + 1u;
+                else hi = mid;
+            }
+            seg_cur[k] = (lo < se) ? lo : (se - 1u);
+        }
+
+        uchar local_mm[16];
+        float psum_tile = 1.0f;
+        for (uint lc = 0u; lc < block_len; ++lc) {
+            uint c = c_start + lc;
+            MetalImpImputeClusterDesc cl = clusters[c];
+            uint q_code = query_codes[desc.query_code_offset + ulong(c)];
+            uint q_bits = q_code & 0xFFFFu;
+            uint q_known = q_code >> 16;
+            float sw = (c == 0u || S <= 1u) ? 0.0f : cl.switch_prob;
+            float sc = 1.0f - sw;
+            float shift = sw * psum_tile * inv_S;
+            uchar mm_mask = 0u;
+            float fsum_local = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 256u;
+                if (s >= S) break;
+                float em = 1.0f;
+                if (q_known != 0u) {
+                    bool mm = imp_imp_eval_mismatch(
+                        cl, c, q_bits, q_known, cluster_codes, cluster_members, ref_bits,
+                        donor_segs, params.n_ref_haps, params.ref_words, seg_cur[k], seg_end_arr[k]);
+                    if (mm) mm_mask |= uchar(1u << k);
+                    em = mm ? cl.mismatch_prob : cl.match_prob;
+                }
+                float v = em * (sc * fwd[k] + shift);
+                fwd[k] = v;
+                fsum_local += v;
+            }
+            local_mm[lc] = mm_mask;
+            float fsum = imp_imp_reduce_sum_f32(fsum_local, red_buf1, simd_lane, simd_id, simd_count);
+            ulong tb = tile_base + ulong(lc) * ulong(params.max_states);
+            if (fsum > 1.17549435e-38f) {
+                float inv_f = 1.0f / fsum;
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint s = tid + k * 256u;
+                    if (s >= S) break;
+                    fwd[k] *= inv_f;
+                    tile_fwd[tb + ulong(s)] = fwd[k];
+                }
+            } else {
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint s = tid + k * 256u;
+                    if (s >= S) break;
+                    fwd[k] = inv_S;
+                    tile_fwd[tb + ulong(s)] = inv_S;
+                }
+            }
+            psum_tile = 1.0f;
+        }
+
+        for (int lc = int(block_len) - 1; lc >= 0; --lc) {
+            uint c = c_start + uint(lc);
+            MetalImpImputeClusterDesc cl = clusters[c];
+            uint q_code = query_codes[desc.query_code_offset + ulong(c)];
+            uint q_known = q_code >> 16;
+            ulong tb = tile_base + ulong(lc) * ulong(params.max_states);
+            uchar mm_mask = local_mm[lc];
+
+            float post_local[8];
+            float psum_local = 0.0f;
+            float ebsum_local = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 256u;
+                if (s >= S) {
+                    post_local[k] = 0.0f;
+                    break;
+                }
+                float f_val = tile_fwd[tb + ulong(s)];
+                float b_val = bwd[k];
+                float mass = f_val * b_val;
+                post_local[k] = mass;
+                psum_local += mass;
+                if (c > 0u) {
+                    float em = (q_known == 0u) ? 1.0f : (((mm_mask >> k) & 1u) ? cl.mismatch_prob : cl.match_prob);
+                    ebsum_local += em * b_val;
+                }
+            }
+            float2 sums = imp_imp_reduce_sum_f32x2(float2(psum_local, ebsum_local), red_buf2, simd_lane, simd_id, simd_count);
+            float inv_post = (sums.x > 1.17549435e-38f) ? (1.0f / sums.x) : 1.0f;
+
+            if (tid == 0u) {
+                atomic_store_explicit(&sh_n_act, 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 256u;
+                if (s >= S) break;
+                float p = post_local[k] * inv_post;
+                post_local[k] = p;
+                float rp = has_right ? right_post[k] : 0.0f;
+                if (p > state_threshold || (has_right && rp > state_threshold)) {
+                    uint idx = atomic_fetch_add_explicit(&sh_n_act, 1u, memory_order_relaxed);
+                    if (idx < 2048u) {
+                        sh_act_state[idx] = ushort(s);
+                        sh_act_wl[idx] = p;
+                        sh_act_wr[idx] = rp;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint n_act = min(atomic_load_explicit(&sh_n_act, memory_order_relaxed), 2048u);
+
+            if (!has_right && cl.last_union_marker + 1u < params.n_union_markers) {
+                imp_imp_project_range(
+                    tid, cl.last_union_marker + 1u, params.n_union_markers, false, n_act, desc,
+                    sh_act_state, sh_act_wl, sh_act_wr, sh_act_donor, &sh_min_seg_end,
+                    seg_state_offsets, donor_segs, ref_bits, union_to_out, union_alpha,
+                    out_posteriors, params.ref_words);
+            }
+            if (has_right && cl.last_union_marker + 1u < right_first_union_marker) {
+                imp_imp_project_range(
+                    tid, cl.last_union_marker + 1u, right_first_union_marker, true, n_act, desc,
+                    sh_act_state, sh_act_wl, sh_act_wr, sh_act_donor, &sh_min_seg_end,
+                    seg_state_offsets, donor_segs, ref_bits, union_to_out, union_alpha,
+                    out_posteriors, params.ref_words);
+            }
+            imp_imp_project_range(
+                tid, cl.first_union_marker, cl.last_union_marker + 1u, false, n_act, desc,
+                sh_act_state, sh_act_wl, sh_act_wr, sh_act_donor, &sh_min_seg_end,
+                seg_state_offsets, donor_segs, ref_bits, union_to_out, union_alpha,
+                out_posteriors, params.ref_words);
+            if (c == 0u && cl.first_union_marker > 0u) {
+                imp_imp_project_range(
+                    tid, 0u, cl.first_union_marker, false, n_act, desc,
+                    sh_act_state, sh_act_wl, sh_act_wr, sh_act_donor, &sh_min_seg_end,
+                    seg_state_offsets, donor_segs, ref_bits, union_to_out, union_alpha,
+                    out_posteriors, params.ref_words);
+            }
+
+            for (uint k = 0u; k < 8u; ++k) {
+                if (tid + k * 256u >= S) break;
+                right_post[k] = post_local[k];
+            }
+            has_right = true;
+            right_first_union_marker = cl.first_union_marker;
+
+            if (c > 0u) {
+                float sw = (S <= 1u) ? 0.0f : cl.switch_prob;
+                float sc = 1.0f - sw;
+                float uniform = sw * sums.y * inv_S;
+                float bsum_local = 0.0f;
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint s = tid + k * 256u;
+                    if (s >= S) break;
+                    float em = (q_known == 0u) ? 1.0f : (((mm_mask >> k) & 1u) ? cl.mismatch_prob : cl.match_prob);
+                    float bv = sc * em * bwd[k] + uniform;
+                    bwd[k] = bv;
+                    bsum_local += bv;
+                }
+                float bsum = imp_imp_reduce_sum_f32(bsum_local, red_buf1, simd_lane, simd_id, simd_count);
+                if (bsum > 1.17549435e-38f) {
+                    float inv_b = 1.0f / bsum;
+                    for (uint k = 0u; k < 8u; ++k) {
+                        if (tid + k * 256u >= S) break;
+                        bwd[k] *= inv_b;
+                    }
+                } else {
+                    for (uint k = 0u; k < 8u; ++k) {
+                        if (tid + k * 256u >= S) break;
+                        bwd[k] = inv_S;
+                    }
+                }
+            }
+        }
+    }
+}
 )METAL";
 
 // Strict IEEE-754 (fastMathEnabled = NO) MSL kernels for full-iteration resident PCG.
@@ -2123,6 +2646,7 @@ struct JxMetalBed2BitCtx {
     id<MTLComputePipelineState> pso_imp_em_hmm_tiled_batch = nil;
     id<MTLComputePipelineState> pso_imp_phase_baum_single = nil;
     id<MTLComputePipelineState> pso_imp_phase_baum_three = nil;
+    id<MTLComputePipelineState> pso_imp_impute_fused = nil;
     std::string device_name;
     uint64_t max_working_set_bytes = 0;
 
@@ -2159,6 +2683,40 @@ struct JxMetalBed2BitCtx {
     size_t cap_imp_pb_beta = 0;
     id<MTLBuffer> buf_imp_pb_out = nil;
     size_t cap_imp_pb_out = 0;
+
+    // Window-resident and batch buffers for Phase B3 fused GPU imputation.
+    bool imp_imp_window_valid = false;
+    uint32_t imp_imp_n_clusters = 0;
+    uint32_t imp_imp_n_union_markers = 0;
+    uint32_t imp_imp_n_ref_haps = 0;
+    uint32_t imp_imp_ref_words = 0;
+    uint32_t imp_imp_n_out_markers = 0;
+    id<MTLBuffer> buf_imp_imp_clusters = nil;
+    size_t cap_imp_imp_clusters = 0;
+    id<MTLBuffer> buf_imp_imp_cluster_codes = nil;
+    size_t cap_imp_imp_cluster_codes = 0;
+    id<MTLBuffer> buf_imp_imp_cluster_members = nil;
+    size_t cap_imp_imp_cluster_members = 0;
+    id<MTLBuffer> buf_imp_imp_ref_bits = nil;
+    size_t cap_imp_imp_ref_bits = 0;
+    id<MTLBuffer> buf_imp_imp_union_to_out = nil;
+    size_t cap_imp_imp_union_to_out = 0;
+    id<MTLBuffer> buf_imp_imp_union_alpha = nil;
+    size_t cap_imp_imp_union_alpha = 0;
+    id<MTLBuffer> buf_imp_imp_haps = nil;
+    size_t cap_imp_imp_haps = 0;
+    id<MTLBuffer> buf_imp_imp_seg_offsets = nil;
+    size_t cap_imp_imp_seg_offsets = 0;
+    id<MTLBuffer> buf_imp_imp_donor_segs = nil;
+    size_t cap_imp_imp_donor_segs = 0;
+    id<MTLBuffer> buf_imp_imp_query_codes = nil;
+    size_t cap_imp_imp_query_codes = 0;
+    id<MTLBuffer> buf_imp_imp_ckpt_fwd = nil;
+    size_t cap_imp_imp_ckpt_fwd = 0;
+    id<MTLBuffer> buf_imp_imp_tile_fwd = nil;
+    size_t cap_imp_imp_tile_fwd = 0;
+    id<MTLBuffer> buf_imp_imp_out = nil;
+    size_t cap_imp_imp_out = 0;
 
     // Reusable shared-memory staging buffers (guarded by mutex).
     mutable std::mutex staging_mu;
@@ -3108,6 +3666,8 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
                     make_pso(device, imp_em_lib, "imp_phase_baum_single_track_f32", nullptr, 0u);
                 ctx->pso_imp_phase_baum_three =
                     make_pso(device, imp_em_lib, "imp_phase_baum_three_track_f32", nullptr, 0u);
+                ctx->pso_imp_impute_fused =
+                    make_pso(device, imp_em_lib, "imp_impute_fused_f32", nullptr, 0u);
             }
         }
         return ctx;
@@ -9258,6 +9818,287 @@ int jx_metal_bed2bit_imp_phase_baum_batch(
         if (out_events_len > 0u) {
             std::memcpy(out_events, [ctx->buf_imp_pb_out contents], out_events_len * sizeof(ImpPhaseBaumEventOut));
         }
+        return 0;
+    }
+}
+
+struct ImpImputeClusterDesc {
+    uint32_t first_union_marker;
+    uint32_t last_union_marker;
+    float switch_prob;
+    float match_prob;
+    float mismatch_prob;
+    uint32_t member_offset;
+    uint32_t member_count;
+    uint32_t _pad0;
+};
+
+struct ImpImputeDonorSeg {
+    uint32_t end_marker;
+    uint32_t donor_haplotype;
+};
+
+struct ImpImputeHapDesc {
+    uint64_t seg_state_offset;
+    uint64_t query_code_offset;
+    uint64_t out_post_offset;
+    uint32_t state_count;
+    uint32_t _pad0;
+};
+
+int jx_metal_bed2bit_imp_impute_upload_window(
+    JxMetalBed2BitCtx* ctx,
+    const ImpImputeClusterDesc* clusters,
+    uint32_t n_clusters,
+    const uint32_t* cluster_codes,
+    size_t cluster_codes_len,
+    const uint32_t* cluster_members,
+    size_t cluster_members_len,
+    const uint64_t* ref_bits,
+    size_t ref_bits_len,
+    const uint32_t* union_to_out,
+    size_t n_union_markers,
+    const float* union_alpha,
+    uint32_t n_ref_haps,
+    uint32_t n_out_markers,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx) {
+        write_err(err_buf, err_cap, "Null Metal context for imp_impute_upload_window");
+        return -1;
+    }
+    if (!clusters || n_clusters == 0u || !cluster_codes || !ref_bits ||
+        !union_to_out || !union_alpha || n_union_markers == 0u ||
+        n_ref_haps == 0u || n_out_markers == 0u ||
+        (cluster_members_len > 0u && !cluster_members)) {
+        write_err(err_buf, err_cap, "Invalid arguments to metal imp_impute_upload_window");
+        return -2;
+    }
+    if (ctx->pso_imp_impute_fused == nil) {
+        write_err(err_buf, err_cap, "Metal imp_impute_fused pipeline unavailable");
+        return -3;
+    }
+    const uint32_t ref_words = (n_ref_haps + 63u) / 64u;
+    const uint64_t expected_codes = static_cast<uint64_t>(n_clusters) * static_cast<uint64_t>(n_ref_haps);
+    const uint64_t expected_ref_bits = static_cast<uint64_t>(n_union_markers) * static_cast<uint64_t>(ref_words);
+    if (cluster_codes_len < expected_codes || ref_bits_len < expected_ref_bits) {
+        write_err(err_buf, err_cap, "metal imp_impute_upload_window buffer lengths too small");
+        return -2;
+    }
+    for (uint32_t c = 0u; c < n_clusters; ++c) {
+        const ImpImputeClusterDesc& cl = clusters[c];
+        if (cl.first_union_marker > cl.last_union_marker ||
+            cl.last_union_marker >= n_union_markers ||
+            cl.member_count == 0u || cl.member_count > 16u ||
+            cl.member_offset > cluster_members_len ||
+            cl.member_count > cluster_members_len - cl.member_offset) {
+            write_err(err_buf, err_cap, "metal imp_impute_upload_window cluster bounds invalid");
+            return -2;
+        }
+    }
+    for (size_t i = 0u; i < cluster_members_len; ++i) {
+        if (cluster_members[i] >= n_union_markers) {
+            write_err(err_buf, err_cap, "metal imp_impute_upload_window cluster_members out of range");
+            return -2;
+        }
+    }
+    for (size_t m = 0u; m < n_union_markers; ++m) {
+        if (union_to_out[m] != UINT32_MAX && union_to_out[m] >= n_out_markers) {
+            write_err(err_buf, err_cap, "metal imp_impute_upload_window union_to_out out of range");
+            return -2;
+        }
+    }
+
+    const size_t clusters_bytes = static_cast<size_t>(n_clusters) * sizeof(ImpImputeClusterDesc);
+    const size_t codes_bytes = cluster_codes_len * sizeof(uint32_t);
+    const size_t members_bytes = std::max<size_t>(cluster_members_len * sizeof(uint32_t), sizeof(uint32_t));
+    const size_t ref_bytes = ref_bits_len * sizeof(uint64_t);
+    const size_t u2o_bytes = n_union_markers * sizeof(uint32_t);
+    const size_t alpha_bytes = n_union_markers * sizeof(float);
+
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+        if (!ensure_shared_buffer(ctx->device, ctx->buf_imp_imp_clusters, ctx->cap_imp_imp_clusters, clusters_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_imp_cluster_codes, ctx->cap_imp_imp_cluster_codes, codes_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_imp_cluster_members, ctx->cap_imp_imp_cluster_members, members_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_imp_ref_bits, ctx->cap_imp_imp_ref_bits, ref_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_imp_union_to_out, ctx->cap_imp_imp_union_to_out, u2o_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_imp_union_alpha, ctx->cap_imp_imp_union_alpha, alpha_bytes, err_buf, err_cap)) {
+            ctx->imp_imp_window_valid = false;
+            return -4;
+        }
+        std::memcpy([ctx->buf_imp_imp_clusters contents], clusters, clusters_bytes);
+        std::memcpy([ctx->buf_imp_imp_cluster_codes contents], cluster_codes, codes_bytes);
+        if (cluster_members_len > 0u) {
+            std::memcpy([ctx->buf_imp_imp_cluster_members contents], cluster_members, cluster_members_len * sizeof(uint32_t));
+        }
+        std::memcpy([ctx->buf_imp_imp_ref_bits contents], ref_bits, ref_bytes);
+        std::memcpy([ctx->buf_imp_imp_union_to_out contents], union_to_out, u2o_bytes);
+        std::memcpy([ctx->buf_imp_imp_union_alpha contents], union_alpha, alpha_bytes);
+
+        ctx->imp_imp_n_clusters = n_clusters;
+        ctx->imp_imp_n_union_markers = static_cast<uint32_t>(n_union_markers);
+        ctx->imp_imp_n_ref_haps = n_ref_haps;
+        ctx->imp_imp_ref_words = ref_words;
+        ctx->imp_imp_n_out_markers = n_out_markers;
+        ctx->imp_imp_window_valid = true;
+        return 0;
+    }
+}
+
+int jx_metal_bed2bit_imp_impute_batch(
+    JxMetalBed2BitCtx* ctx,
+    const ImpImputeHapDesc* haps,
+    uint32_t hap_count,
+    const uint32_t* seg_state_offsets,
+    size_t seg_state_offsets_len,
+    const ImpImputeDonorSeg* donor_segs,
+    size_t donor_segs_len,
+    const uint32_t* query_codes,
+    size_t query_codes_len,
+    float* out_posteriors,
+    size_t out_posteriors_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx) {
+        write_err(err_buf, err_cap, "Null Metal context for imp_impute_batch");
+        return -1;
+    }
+    if (hap_count == 0u) {
+        return 0;
+    }
+    if (!haps || !seg_state_offsets || seg_state_offsets_len == 0u ||
+        !donor_segs || donor_segs_len == 0u ||
+        !query_codes || query_codes_len == 0u ||
+        !out_posteriors || out_posteriors_len == 0u) {
+        write_err(err_buf, err_cap, "Invalid arguments to metal imp_impute_batch");
+        return -2;
+    }
+    if (ctx->pso_imp_impute_fused == nil) {
+        write_err(err_buf, err_cap, "Metal imp_impute_fused pipeline unavailable");
+        return -3;
+    }
+
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+        if (!ctx->imp_imp_window_valid) {
+            write_err(err_buf, err_cap, "metal imp_impute_batch called without uploaded window");
+            return -2;
+        }
+        const uint32_t n_clusters = ctx->imp_imp_n_clusters;
+        const uint32_t n_out_markers = ctx->imp_imp_n_out_markers;
+        uint32_t max_states = 0u;
+        for (uint32_t h = 0u; h < hap_count; ++h) {
+            const ImpImputeHapDesc& d = haps[h];
+            if (d.state_count == 0u || d.state_count > 2048u) {
+                write_err(err_buf, err_cap, "metal imp_impute_batch haplotype state_count invalid");
+                return -2;
+            }
+            const uint64_t seg_off_need = static_cast<uint64_t>(d.state_count) + 1ull;
+            if (d.seg_state_offset > seg_state_offsets_len || seg_off_need > seg_state_offsets_len - d.seg_state_offset ||
+                d.query_code_offset > query_codes_len || n_clusters > query_codes_len - d.query_code_offset ||
+                d.out_post_offset > out_posteriors_len || n_out_markers > out_posteriors_len - d.out_post_offset) {
+                write_err(err_buf, err_cap, "metal imp_impute_batch haplotype bounds exceeded");
+                return -2;
+            }
+            for (uint32_t s = 0u; s < d.state_count; ++s) {
+                const uint32_t sb = seg_state_offsets[d.seg_state_offset + s];
+                const uint32_t se = seg_state_offsets[d.seg_state_offset + s + 1u];
+                if (sb >= se || se > donor_segs_len) {
+                    write_err(err_buf, err_cap, "metal imp_impute_batch donor_segs state range invalid");
+                    return -2;
+                }
+            }
+            if (d.state_count > max_states) {
+                max_states = d.state_count;
+            }
+        }
+
+        const uint32_t ckpt_stride = 16u;
+        const uint32_t n_ckpts = (n_clusters + ckpt_stride - 1u) / ckpt_stride;
+        const size_t haps_bytes = static_cast<size_t>(hap_count) * sizeof(ImpImputeHapDesc);
+        const size_t seg_off_bytes = seg_state_offsets_len * sizeof(uint32_t);
+        const size_t segs_bytes = donor_segs_len * sizeof(ImpImputeDonorSeg);
+        const size_t qcodes_bytes = query_codes_len * sizeof(uint32_t);
+        const size_t ckpt_bytes = std::max<size_t>(static_cast<size_t>(hap_count) * static_cast<size_t>(n_ckpts) * static_cast<size_t>(max_states) * sizeof(float), 16u);
+        const size_t tile_bytes = std::max<size_t>(static_cast<size_t>(hap_count) * static_cast<size_t>(ckpt_stride) * static_cast<size_t>(max_states) * sizeof(float), 16u);
+        const size_t out_bytes = out_posteriors_len * sizeof(float);
+
+        if (!ensure_shared_buffer(ctx->device, ctx->buf_imp_imp_haps, ctx->cap_imp_imp_haps, haps_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_imp_seg_offsets, ctx->cap_imp_imp_seg_offsets, seg_off_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_imp_donor_segs, ctx->cap_imp_imp_donor_segs, segs_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_imp_query_codes, ctx->cap_imp_imp_query_codes, qcodes_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_imp_ckpt_fwd, ctx->cap_imp_imp_ckpt_fwd, ckpt_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_imp_tile_fwd, ctx->cap_imp_imp_tile_fwd, tile_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_imp_out, ctx->cap_imp_imp_out, out_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+
+        std::memcpy([ctx->buf_imp_imp_haps contents], haps, haps_bytes);
+        std::memcpy([ctx->buf_imp_imp_seg_offsets contents], seg_state_offsets, seg_off_bytes);
+        std::memcpy([ctx->buf_imp_imp_donor_segs contents], donor_segs, segs_bytes);
+        std::memcpy([ctx->buf_imp_imp_query_codes contents], query_codes, qcodes_bytes);
+
+        struct MetalImpImputeParamsHost {
+            uint32_t n_clusters;
+            uint32_t n_union_markers;
+            uint32_t n_ref_haps;
+            uint32_t ref_words;
+            uint32_t n_ckpts;
+            uint32_t max_states;
+            uint32_t _pad0;
+            uint32_t _pad1;
+        };
+        MetalImpImputeParamsHost params{
+            n_clusters,
+            ctx->imp_imp_n_union_markers,
+            ctx->imp_imp_n_ref_haps,
+            ctx->imp_imp_ref_words,
+            n_ckpts,
+            max_states,
+            0u,
+            0u
+        };
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for imp_impute_batch");
+            return -5;
+        }
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create compute encoder for imp_impute_batch");
+            return -5;
+        }
+        [enc setComputePipelineState:ctx->pso_imp_impute_fused];
+        [enc setBuffer:ctx->buf_imp_imp_haps offset:0 atIndex:0];
+        [enc setBuffer:ctx->buf_imp_imp_clusters offset:0 atIndex:1];
+        [enc setBuffer:ctx->buf_imp_imp_cluster_codes offset:0 atIndex:2];
+        [enc setBuffer:ctx->buf_imp_imp_cluster_members offset:0 atIndex:3];
+        [enc setBuffer:ctx->buf_imp_imp_ref_bits offset:0 atIndex:4];
+        [enc setBuffer:ctx->buf_imp_imp_union_to_out offset:0 atIndex:5];
+        [enc setBuffer:ctx->buf_imp_imp_union_alpha offset:0 atIndex:6];
+        [enc setBuffer:ctx->buf_imp_imp_seg_offsets offset:0 atIndex:7];
+        [enc setBuffer:ctx->buf_imp_imp_donor_segs offset:0 atIndex:8];
+        [enc setBuffer:ctx->buf_imp_imp_query_codes offset:0 atIndex:9];
+        [enc setBuffer:ctx->buf_imp_imp_ckpt_fwd offset:0 atIndex:10];
+        [enc setBuffer:ctx->buf_imp_imp_tile_fwd offset:0 atIndex:11];
+        [enc setBuffer:ctx->buf_imp_imp_out offset:0 atIndex:12];
+        [enc setBytes:&params length:sizeof(params) atIndex:13];
+        [enc dispatchThreadgroups:MTLSizeMake(hap_count, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            NSError* err = [cb error];
+            const char* msg = err ? [[err localizedDescription] UTF8String] : "Metal imp_impute_batch command buffer failed";
+            write_err(err_buf, err_cap, msg ? msg : "Metal imp_impute_batch command buffer failed");
+            return -6;
+        }
+        std::memcpy(out_posteriors, [ctx->buf_imp_imp_out contents], out_bytes);
         return 0;
     }
 }

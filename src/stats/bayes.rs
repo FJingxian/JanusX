@@ -3200,6 +3200,7 @@ pub(crate) struct DenseBayesBackend<'a> {
     n: usize,
     p: usize,
     block_rows: usize,
+    pool: Option<&'a Arc<rayon::ThreadPool>>,
 }
 
 impl<'a> DenseBayesBackend<'a> {
@@ -3212,7 +3213,13 @@ impl<'a> DenseBayesBackend<'a> {
             n,
             p,
             block_rows: p.min(2048).max(1),
+            pool: None,
         })
+    }
+
+    pub(crate) fn with_pool(mut self, pool: Option<&'a Arc<rayon::ThreadPool>>) -> Self {
+        self.pool = pool;
+        self
     }
 }
 
@@ -3227,6 +3234,10 @@ impl BayesMarkerBackend for DenseBayesBackend<'_> {
 
     fn block_rows(&self) -> usize {
         self.block_rows
+    }
+
+    fn thread_pool(&self) -> Option<&Arc<rayon::ThreadPool>> {
+        self.pool
     }
 
     fn fill_block(

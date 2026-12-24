@@ -25,6 +25,7 @@ use pyo3::{prelude::*, BoundObject};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
+use rayon::prelude::*;
 use std::borrow::Cow;
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -47,6 +48,9 @@ const PI_FLOOR: f64 = 1.0e-15;
 const VAR_FLOOR: f64 = 1.0e-12;
 const RESIDUAL_RECOMPUTE_INTERVAL: usize = 50;
 const ACTIVE_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+const BLOCK_GRAM_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+const BLOCK_GS_PAR_WORK_THRESHOLD: usize = 65_536;
+const BLOCK_GRAM_TILE_N: usize = 2048;
 const SQUAREM_MIN_STEP: f64 = -1.05;
 const SQUAREM_MAX_STEP: f64 = -50.0;
 const SQUAREM_LOG_RATIO_CLAMP: f64 = 40.0;
@@ -223,6 +227,10 @@ pub struct BayesRViConfig {
     pub active_min_size: usize,
     /// Optional ELBO-protected hyperparameter EM acceleration mode (P1.1b).
     pub hyperparam_accel: HyperparamAccel,
+    /// Optional block size for Gram-assisted exact block Gauss-Seidel (P1.2a).
+    /// `None` or `Some(1)` uses classic single-column sequential CAVI;
+    /// `Some(B)` with `B >= 2` enables Rayon-parallel ExactBlockGS.
+    pub block_gs_size: Option<usize>,
 }
 
 impl Default for BayesRViConfig {
@@ -258,6 +266,7 @@ impl Default for BayesRViConfig {
             active_warmup_full_sweeps: 2,
             active_min_size: 32,
             hyperparam_accel: HyperparamAccel::None,
+            block_gs_size: None,
         }
     }
 }
@@ -423,6 +432,8 @@ pub struct BayesRViResult {
     pub squarem_invalid_proposals: usize,
     /// Peak heap bytes occupied by the reusable SQUAREM rollback state buffer.
     pub squarem_backup_bytes: usize,
+    /// Heap bytes occupied by cached block Gram matrices for ExactBlockGS (P1.2a).
+    pub gram_cache_bytes: usize,
     pub solver: BayesRSolver,
 }
 
@@ -829,6 +840,614 @@ fn build_scan_order(p: usize, scan_order: ScanOrder) -> Vec<usize> {
     order
 }
 
+/// Strictly upper-triangular block Gram matrices in `f64` for ExactBlockGS (P1.2a).
+struct BlockGramCache {
+    block_size: usize,
+    upper_tri: Vec<f64>,
+    block_offsets: Vec<usize>,
+    block_lens: Vec<usize>,
+    bytes: usize,
+}
+
+/// Reusable per-sweep scratch buffers for ExactBlockGS (zero heap allocations in EM loop).
+struct ExactBlockGsScratch {
+    u_block: Vec<f64>,
+    active_deltas: Vec<(usize, f64)>,
+}
+
+impl ExactBlockGsScratch {
+    fn new(block_size: usize) -> Self {
+        Self {
+            u_block: vec![0.0_f64; block_size],
+            active_deltas: Vec::with_capacity(block_size),
+        }
+    }
+}
+
+#[inline]
+fn run_in_pool<R: Send>(pool: Option<&Arc<rayon::ThreadPool>>, f: impl FnOnce() -> R + Send) -> R {
+    if let Some(p) = pool {
+        p.install(f)
+    } else {
+        f()
+    }
+}
+
+#[inline]
+fn upper_tri_len(b: usize) -> usize {
+    b.saturating_mul(b.saturating_sub(1)) / 2
+}
+
+const GRAM_BUDGET_FALLBACK_SENTINEL: &str = "__janusx_gram_budget_fallback__";
+
+#[inline]
+fn gram_cache_capacity_bytes(
+    upper_tri_cap: usize,
+    block_offsets_cap: usize,
+    block_lens_cap: usize,
+) -> usize {
+    upper_tri_cap
+        .saturating_mul(std::mem::size_of::<f64>())
+        .saturating_add(
+            block_offsets_cap
+                .saturating_add(block_lens_cap)
+                .saturating_mul(std::mem::size_of::<usize>()),
+        )
+}
+
+fn estimate_block_gram_layout(
+    p: usize,
+    block_size: usize,
+    backend_chunk_rows: Option<usize>,
+) -> (usize, usize, usize) {
+    let mut total_elems = 0usize;
+    let mut total_blocks = 0usize;
+    let mut pos = 0usize;
+    let chunk = backend_chunk_rows.unwrap_or(p).max(1);
+    while pos < p {
+        let chunk_end = (pos + chunk).min(p);
+        let mut sub = pos;
+        while sub < chunk_end {
+            let sub_len = (chunk_end - sub).min(block_size);
+            total_elems = total_elems.saturating_add(upper_tri_len(sub_len));
+            total_blocks = total_blocks.saturating_add(1);
+            sub += sub_len;
+        }
+        pos = chunk_end;
+    }
+    let est_bytes = total_elems
+        .saturating_mul(std::mem::size_of::<f64>())
+        .saturating_add(total_blocks.saturating_mul(2 * std::mem::size_of::<usize>()));
+    (total_elems, total_blocks, est_bytes)
+}
+
+#[cfg(test)]
+fn estimate_block_gram_bytes(
+    p: usize,
+    block_size: usize,
+    backend_chunk_rows: Option<usize>,
+) -> usize {
+    estimate_block_gram_layout(p, block_size, backend_chunk_rows).2
+}
+
+/// Native 4-wide register-blocked strictly upper-triangular `f32 -> f64` Gram kernel.
+/// Computes only the `b*(b-1)/2` upper-triangular pairs (50% fewer FLOPs than full GEMM)
+/// and stays inside `janusx` (`opt-level = 3` in both dev and release profiles).
+#[inline]
+fn accumulate_upper_tri_gram_tile_f32(rows: &[&[f32]], tile_len: usize, out_upper: &mut [f64]) {
+    let b = rows.len();
+    let mut dst = 0usize;
+    for li in 0..b {
+        let ri = rows[li];
+        let mut lk = li + 1;
+        while lk + 4 <= b {
+            let r0 = rows[lk];
+            let r1 = rows[lk + 1];
+            let r2 = rows[lk + 2];
+            let r3 = rows[lk + 3];
+            let mut s0 = 0.0_f64;
+            let mut s1 = 0.0_f64;
+            let mut s2 = 0.0_f64;
+            let mut s3 = 0.0_f64;
+            for s in 0..tile_len {
+                let a = ri[s] as f64;
+                s0 += a * (r0[s] as f64);
+                s1 += a * (r1[s] as f64);
+                s2 += a * (r2[s] as f64);
+                s3 += a * (r3[s] as f64);
+            }
+            out_upper[dst] += s0;
+            out_upper[dst + 1] += s1;
+            out_upper[dst + 2] += s2;
+            out_upper[dst + 3] += s3;
+            dst += 4;
+            lk += 4;
+        }
+        while lk < b {
+            let r0 = rows[lk];
+            let mut s0 = 0.0_f64;
+            for s in 0..tile_len {
+                s0 += (ri[s] as f64) * (r0[s] as f64);
+            }
+            out_upper[dst] += s0;
+            dst += 1;
+            lk += 1;
+        }
+    }
+}
+
+fn compute_upper_tri_gram_from_dense_rows(
+    m_dense: &[f32],
+    n: usize,
+    indices: &[usize],
+    _a_buf: &mut Vec<f32>,
+    out_upper: &mut [f64],
+) {
+    let b = indices.len();
+    if b <= 1 {
+        return;
+    }
+    out_upper.fill(0.0);
+    let mut row_slices: Vec<&[f32]> = Vec::with_capacity(b);
+    let mut tile_start = 0usize;
+    while tile_start < n {
+        let tile_len = (n - tile_start).min(BLOCK_GRAM_TILE_N);
+        row_slices.clear();
+        for &j in indices {
+            row_slices.push(&m_dense[j * n + tile_start..j * n + tile_start + tile_len]);
+        }
+        accumulate_upper_tri_gram_tile_f32(&row_slices, tile_len, out_upper);
+        tile_start += tile_len;
+    }
+}
+
+fn compute_upper_tri_gram_from_block_f32(
+    marker_block: &[f32],
+    n: usize,
+    sub_start: usize,
+    sub_len: usize,
+    _a_buf: &mut Vec<f32>,
+    out_upper: &mut [f64],
+) {
+    if sub_len <= 1 {
+        return;
+    }
+    out_upper.fill(0.0);
+    let mut row_slices: Vec<&[f32]> = Vec::with_capacity(sub_len);
+    let mut tile_start = 0usize;
+    while tile_start < n {
+        let tile_len = (n - tile_start).min(BLOCK_GRAM_TILE_N);
+        row_slices.clear();
+        for li in 0..sub_len {
+            let offset = sub_start + li;
+            row_slices
+                .push(&marker_block[offset * n + tile_start..offset * n + tile_start + tile_len]);
+        }
+        accumulate_upper_tri_gram_tile_f32(&row_slices, tile_len, out_upper);
+        tile_start += tile_len;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_upper_tri_gram_from_packed_2bit(
+    packed_block: &[u8],
+    bps: usize,
+    row_start: usize,
+    sub_start: usize,
+    sub_len: usize,
+    spec: &Bayes2BitDirectSpec,
+    n: usize,
+    a_buf: &mut Vec<f32>,
+    out_upper: &mut [f64],
+) {
+    if sub_len <= 1 {
+        return;
+    }
+    out_upper.fill(0.0);
+    let tile_cap = n.min(BLOCK_GRAM_TILE_N);
+    a_buf.resize(sub_len * tile_cap, 0.0);
+    let mut tile_start = 0usize;
+    while tile_start < n {
+        let tile_len = (n - tile_start).min(BLOCK_GRAM_TILE_N);
+        for li in 0..sub_len {
+            let offset = sub_start + li;
+            let j = row_start + offset;
+            let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
+            let lut = &spec.luts[j];
+            let dst = &mut a_buf[li * tile_len..(li + 1) * tile_len];
+            if spec.full_sample_fast {
+                let b0 = tile_start / 4;
+                let full_bytes = tile_len / 4;
+                for b_local in 0..full_bytes {
+                    let byte = row_bytes[b0 + b_local];
+                    let base = b_local * 4;
+                    dst[base] = lut[(byte & 3) as usize];
+                    dst[base + 1] = lut[((byte >> 2) & 3) as usize];
+                    dst[base + 2] = lut[((byte >> 4) & 3) as usize];
+                    dst[base + 3] = lut[((byte >> 6) & 3) as usize];
+                }
+                let rem_start = full_bytes * 4;
+                if rem_start < tile_len {
+                    let byte = row_bytes[b0 + full_bytes];
+                    for r_local in rem_start..tile_len {
+                        let code = ((byte >> ((r_local & 3) << 1)) & 3) as usize;
+                        dst[r_local] = lut[code];
+                    }
+                }
+            } else {
+                let s_indices = &spec.sample_indices[tile_start..tile_start + tile_len];
+                for (d, &sample_idx) in dst.iter_mut().zip(s_indices.iter()) {
+                    let byte = row_bytes[sample_idx >> 2];
+                    let code = ((byte >> ((sample_idx & 3) << 1)) & 3) as usize;
+                    *d = lut[code];
+                }
+            }
+        }
+        let mut row_slices: Vec<&[f32]> = Vec::with_capacity(sub_len);
+        for li in 0..sub_len {
+            row_slices.push(&a_buf[li * tile_len..(li + 1) * tile_len]);
+        }
+        accumulate_upper_tri_gram_tile_f32(&row_slices, tile_len, out_upper);
+        tile_start += tile_len;
+    }
+}
+
+fn build_block_gram_cache_with_limit<B: BayesMarkerBackend>(
+    backend: &mut B,
+    dense_matrix: Option<&[f32]>,
+    scan_indices: Option<&[usize]>,
+    fused_2bit_spec: Option<&Bayes2BitDirectSpec>,
+    requested_block_size: usize,
+    max_bytes: usize,
+) -> Result<Option<BlockGramCache>, String> {
+    let n = backend.n_samples();
+    let p = backend.n_markers();
+    if p < 2 {
+        return Ok(None);
+    }
+    let is_dense = dense_matrix.is_some() && scan_indices.is_some();
+    let effective_b = if is_dense {
+        requested_block_size.min(p)
+    } else {
+        requested_block_size.min(p).min(backend.block_rows().max(1))
+    };
+    if effective_b < 2 {
+        return Ok(None);
+    }
+    let backend_chunk = if is_dense {
+        None
+    } else {
+        Some(backend.block_rows().max(1))
+    };
+    let (expected_elems, expected_blocks, est_bytes) =
+        estimate_block_gram_layout(p, effective_b, backend_chunk);
+    if est_bytes > max_bytes {
+        return Ok(None);
+    }
+
+    let mut upper_tri: Vec<f64> = Vec::new();
+    let mut block_offsets: Vec<usize> = Vec::new();
+    let mut block_lens: Vec<usize> = Vec::new();
+    if upper_tri.try_reserve_exact(expected_elems).is_err()
+        || block_offsets.try_reserve_exact(expected_blocks).is_err()
+        || block_lens.try_reserve_exact(expected_blocks).is_err()
+    {
+        return Ok(None);
+    }
+    if gram_cache_capacity_bytes(
+        upper_tri.capacity(),
+        block_offsets.capacity(),
+        block_lens.capacity(),
+    ) > max_bytes
+    {
+        return Ok(None);
+    }
+
+    let par_pool: Option<Arc<rayon::ThreadPool>> = backend.thread_pool().cloned();
+
+    if let (Some(m_dense), Some(order)) = (dense_matrix, scan_indices) {
+        let num_blocks = p.div_ceil(effective_b);
+        let mut total_elems = 0usize;
+        for chunk in order.chunks(effective_b) {
+            block_offsets.push(total_elems);
+            block_lens.push(chunk.len());
+            total_elems = total_elems.saturating_add(upper_tri_len(chunk.len()));
+        }
+        if total_elems > upper_tri.capacity() {
+            let extra = total_elems - upper_tri.len();
+            if upper_tri.try_reserve_exact(extra).is_err() {
+                return Ok(None);
+            }
+        }
+        if gram_cache_capacity_bytes(
+            upper_tri.capacity(),
+            block_offsets.capacity(),
+            block_lens.capacity(),
+        ) > max_bytes
+        {
+            return Ok(None);
+        }
+        upper_tri.resize(total_elems, 0.0);
+        if p * n >= BLOCK_GS_PAR_WORK_THRESHOLD && num_blocks > 1 {
+            // Build non-overlapping mutable slices for each block so Rayon can compute
+            // every block's Gram matrix concurrently without synchronization.
+            let mut slices: Vec<&mut [f64]> = Vec::with_capacity(num_blocks);
+            let mut rest = upper_tri.as_mut_slice();
+            for &len in &block_lens {
+                let elems = upper_tri_len(len);
+                let (head, tail) = rest.split_at_mut(elems);
+                slices.push(head);
+                rest = tail;
+            }
+            run_in_pool(par_pool.as_ref(), || {
+                slices.into_par_iter().enumerate().for_each_init(
+                    Vec::<f32>::new,
+                    |a_buf, (blk_idx, out_upper)| {
+                        let start = blk_idx * effective_b;
+                        let end = (start + effective_b).min(p);
+                        compute_upper_tri_gram_from_dense_rows(
+                            m_dense,
+                            n,
+                            &order[start..end],
+                            a_buf,
+                            out_upper,
+                        );
+                    },
+                );
+            });
+        } else {
+            let mut a_buf = Vec::new();
+            for (blk_idx, chunk) in order.chunks(effective_b).enumerate() {
+                let offset = block_offsets[blk_idx];
+                let elems = upper_tri_len(chunk.len());
+                compute_upper_tri_gram_from_dense_rows(
+                    m_dense,
+                    n,
+                    chunk,
+                    &mut a_buf,
+                    &mut upper_tri[offset..offset + elems],
+                );
+            }
+        }
+        let bytes = gram_cache_capacity_bytes(
+            upper_tri.capacity(),
+            block_offsets.capacity(),
+            block_lens.capacity(),
+        );
+        if bytes > max_bytes {
+            return Ok(None);
+        }
+        return Ok(Some(BlockGramCache {
+            block_size: effective_b,
+            upper_tri,
+            block_offsets,
+            block_lens,
+            bytes,
+        }));
+    }
+
+    let mut budget_fallback = false;
+    let iter_res = if let Some(spec) = fused_2bit_spec {
+        backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
+            let chunk_rows = row_end - row_start;
+            let n_sub = chunk_rows.div_ceil(effective_b);
+            let base_offset = upper_tri.len();
+            let mut added_elems = 0usize;
+            let mut sub_meta: Vec<(usize, usize, usize)> = Vec::with_capacity(n_sub);
+            let mut sub_start = 0usize;
+            while sub_start < chunk_rows {
+                let sub_len = (chunk_rows - sub_start).min(effective_b);
+                let elems = upper_tri_len(sub_len);
+                sub_meta.push((sub_start, sub_len, elems));
+                added_elems = added_elems.saturating_add(elems);
+                sub_start += sub_len;
+            }
+            let needed_elems = base_offset.saturating_add(added_elems);
+            if needed_elems > upper_tri.capacity() {
+                let extra = needed_elems - upper_tri.len();
+                if upper_tri.try_reserve_exact(extra).is_err() {
+                    budget_fallback = true;
+                    return Err(GRAM_BUDGET_FALLBACK_SENTINEL.to_string());
+                }
+            }
+            if block_offsets.len().saturating_add(n_sub) > block_offsets.capacity()
+                && block_offsets.try_reserve_exact(n_sub).is_err()
+            {
+                budget_fallback = true;
+                return Err(GRAM_BUDGET_FALLBACK_SENTINEL.to_string());
+            }
+            if block_lens.len().saturating_add(n_sub) > block_lens.capacity()
+                && block_lens.try_reserve_exact(n_sub).is_err()
+            {
+                budget_fallback = true;
+                return Err(GRAM_BUDGET_FALLBACK_SENTINEL.to_string());
+            }
+            if gram_cache_capacity_bytes(
+                upper_tri.capacity(),
+                block_offsets.capacity(),
+                block_lens.capacity(),
+            ) > max_bytes
+            {
+                budget_fallback = true;
+                return Err(GRAM_BUDGET_FALLBACK_SENTINEL.to_string());
+            }
+            let mut local_off = 0usize;
+            for &(_, sub_len, elems) in &sub_meta {
+                block_offsets.push(base_offset + local_off);
+                block_lens.push(sub_len);
+                local_off += elems;
+            }
+            upper_tri.resize(needed_elems, 0.0);
+            let chunk_slice = &mut upper_tri[base_offset..needed_elems];
+            if chunk_rows * n >= BLOCK_GS_PAR_WORK_THRESHOLD && n_sub > 1 {
+                let mut slices: Vec<&mut [f64]> = Vec::with_capacity(n_sub);
+                let mut rest = chunk_slice;
+                for &(_, _, elems) in &sub_meta {
+                    let (head, tail) = rest.split_at_mut(elems);
+                    slices.push(head);
+                    rest = tail;
+                }
+                run_in_pool(par_pool.as_ref(), || {
+                    slices
+                        .into_par_iter()
+                        .zip(sub_meta.par_iter())
+                        .for_each_init(
+                            Vec::<f32>::new,
+                            |a_buf, (out_upper, &(s_start, s_len, _))| {
+                                compute_upper_tri_gram_from_packed_2bit(
+                                    packed_block,
+                                    bps,
+                                    row_start,
+                                    s_start,
+                                    s_len,
+                                    spec,
+                                    n,
+                                    a_buf,
+                                    out_upper,
+                                );
+                            },
+                        );
+                });
+            } else {
+                let mut a_buf = Vec::new();
+                let mut local_off = 0usize;
+                for &(s_start, s_len, elems) in &sub_meta {
+                    compute_upper_tri_gram_from_packed_2bit(
+                        packed_block,
+                        bps,
+                        row_start,
+                        s_start,
+                        s_len,
+                        spec,
+                        n,
+                        &mut a_buf,
+                        &mut chunk_slice[local_off..local_off + elems],
+                    );
+                    local_off += elems;
+                }
+            }
+            Ok(())
+        })
+    } else {
+        backend.for_each_block(|row_start, row_end, marker_block| {
+            let chunk_rows = row_end - row_start;
+            let n_sub = chunk_rows.div_ceil(effective_b);
+            let base_offset = upper_tri.len();
+            let mut added_elems = 0usize;
+            let mut sub_meta: Vec<(usize, usize, usize)> = Vec::with_capacity(n_sub);
+            let mut sub_start = 0usize;
+            while sub_start < chunk_rows {
+                let sub_len = (chunk_rows - sub_start).min(effective_b);
+                let elems = upper_tri_len(sub_len);
+                sub_meta.push((sub_start, sub_len, elems));
+                added_elems = added_elems.saturating_add(elems);
+                sub_start += sub_len;
+            }
+            let needed_elems = base_offset.saturating_add(added_elems);
+            if needed_elems > upper_tri.capacity() {
+                let extra = needed_elems - upper_tri.len();
+                if upper_tri.try_reserve_exact(extra).is_err() {
+                    budget_fallback = true;
+                    return Err(GRAM_BUDGET_FALLBACK_SENTINEL.to_string());
+                }
+            }
+            if block_offsets.len().saturating_add(n_sub) > block_offsets.capacity()
+                && block_offsets.try_reserve_exact(n_sub).is_err()
+            {
+                budget_fallback = true;
+                return Err(GRAM_BUDGET_FALLBACK_SENTINEL.to_string());
+            }
+            if block_lens.len().saturating_add(n_sub) > block_lens.capacity()
+                && block_lens.try_reserve_exact(n_sub).is_err()
+            {
+                budget_fallback = true;
+                return Err(GRAM_BUDGET_FALLBACK_SENTINEL.to_string());
+            }
+            if gram_cache_capacity_bytes(
+                upper_tri.capacity(),
+                block_offsets.capacity(),
+                block_lens.capacity(),
+            ) > max_bytes
+            {
+                budget_fallback = true;
+                return Err(GRAM_BUDGET_FALLBACK_SENTINEL.to_string());
+            }
+            let mut local_off = 0usize;
+            for &(_, sub_len, elems) in &sub_meta {
+                block_offsets.push(base_offset + local_off);
+                block_lens.push(sub_len);
+                local_off += elems;
+            }
+            upper_tri.resize(needed_elems, 0.0);
+            let chunk_slice = &mut upper_tri[base_offset..needed_elems];
+            if chunk_rows * n >= BLOCK_GS_PAR_WORK_THRESHOLD && n_sub > 1 {
+                let mut slices: Vec<&mut [f64]> = Vec::with_capacity(n_sub);
+                let mut rest = chunk_slice;
+                for &(_, _, elems) in &sub_meta {
+                    let (head, tail) = rest.split_at_mut(elems);
+                    slices.push(head);
+                    rest = tail;
+                }
+                run_in_pool(par_pool.as_ref(), || {
+                    slices
+                        .into_par_iter()
+                        .zip(sub_meta.par_iter())
+                        .for_each_init(
+                            Vec::<f32>::new,
+                            |a_buf, (out_upper, &(s_start, s_len, _))| {
+                                compute_upper_tri_gram_from_block_f32(
+                                    marker_block,
+                                    n,
+                                    s_start,
+                                    s_len,
+                                    a_buf,
+                                    out_upper,
+                                );
+                            },
+                        );
+                });
+            } else {
+                let mut a_buf = Vec::new();
+                let mut local_off = 0usize;
+                for &(s_start, s_len, elems) in &sub_meta {
+                    compute_upper_tri_gram_from_block_f32(
+                        marker_block,
+                        n,
+                        s_start,
+                        s_len,
+                        &mut a_buf,
+                        &mut chunk_slice[local_off..local_off + elems],
+                    );
+                    local_off += elems;
+                }
+            }
+            Ok(())
+        })
+    };
+    if let Err(err) = iter_res {
+        if budget_fallback {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+
+    let bytes = gram_cache_capacity_bytes(
+        upper_tri.capacity(),
+        block_offsets.capacity(),
+        block_lens.capacity(),
+    );
+    if bytes > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some(BlockGramCache {
+        block_size: effective_b,
+        upper_tri,
+        block_offsets,
+        block_lens,
+        bytes,
+    }))
+}
+
 /// Core CPU Full CAVI solver over any `BayesMarkerBackend`.
 ///
 /// For `DenseBayesBackend`, pass `dense_matrix: Some(m)` to enable arbitrary
@@ -996,11 +1615,29 @@ pub fn bayesr_vi_core_impl<B: BayesMarkerBackend>(
         include_pi_prior,
     )?;
 
+    if config.block_gs_size == Some(0) {
+        return Err("BayesR VI block_gs_size must be >= 1 when specified".to_string());
+    }
     let scan_indices = if dense_matrix.is_some() {
         Some(build_scan_order(p, config.scan_order))
     } else {
         None
     };
+    let block_gram_cache = match config.block_gs_size {
+        Some(b) if b >= 2 => build_block_gram_cache_with_limit(
+            backend,
+            dense_matrix,
+            scan_indices.as_deref(),
+            fused_2bit_spec.as_ref(),
+            b,
+            BLOCK_GRAM_CACHE_MAX_BYTES,
+        )?,
+        _ => None,
+    };
+    let gram_cache_bytes = block_gram_cache.as_ref().map_or(0, |c| c.bytes);
+    let mut block_gs_scratch = block_gram_cache
+        .as_ref()
+        .map(|c| ExactBlockGsScratch::new(c.block_size));
 
     let mut elbo_trace = Vec::with_capacity(config.max_iter.min(1024));
     let mut elbo_sweep_indices = Vec::with_capacity(config.max_iter.min(1024));
@@ -1035,6 +1672,8 @@ pub fn bayesr_vi_core_impl<B: BayesMarkerBackend>(
             dense_matrix,
             scan_indices.as_deref(),
             fused_2bit_spec.as_ref(),
+            block_gram_cache.as_ref(),
+            block_gs_scratch.as_mut(),
             y,
             x,
             q,
@@ -1116,6 +1755,8 @@ pub fn bayesr_vi_core_impl<B: BayesMarkerBackend>(
                                     dense_matrix,
                                     scan_indices.as_deref(),
                                     fused_2bit_spec.as_ref(),
+                                    block_gram_cache.as_ref(),
+                                    block_gs_scratch.as_mut(),
                                     y,
                                     x,
                                     q,
@@ -1234,6 +1875,7 @@ pub fn bayesr_vi_core_impl<B: BayesMarkerBackend>(
         squarem_trial_sweeps,
         squarem_invalid_proposals,
         squarem_backup_bytes,
+        gram_cache_bytes,
         solver: BayesRSolver::Vi,
     })
 }
@@ -1385,6 +2027,8 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
     dense_matrix: Option<&[f32]>,
     scan_indices: Option<&[usize]>,
     fused_2bit_spec: Option<&Bayes2BitDirectSpec>,
+    block_gram_cache: Option<&BlockGramCache>,
+    block_gs_scratch: Option<&mut ExactBlockGsScratch>,
     y: &[f64],
     x: &[f64],
     q: usize,
@@ -1432,7 +2076,386 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
     let mut max_beta_change = 0.0_f64;
     let sigma_e2 = state.sigma_e2;
 
-    if let (Some(m_dense), Some(order)) = (dense_matrix, scan_indices) {
+    if let (Some(gram), Some(scratch)) = (block_gram_cache, block_gs_scratch) {
+        let par_pool: Option<Arc<rayon::ThreadPool>> = backend.thread_pool().cloned();
+        let block_size = gram.block_size;
+        let axpy_chunk_samples = ((n.div_ceil(8)).max(256) + 3) & !3;
+        let dot_chunk_rows = (block_size / 8).max(4);
+
+        if let (Some(m_dense), Some(order)) = (dense_matrix, scan_indices) {
+            for (blk_idx, block_indices) in order.chunks(block_size).enumerate() {
+                let b = block_indices.len();
+                // Phase 1: Parallel block dot products u_B = M_B r.
+                if n * b >= BLOCK_GS_PAR_WORK_THRESHOLD {
+                    let residual_ref = &state.residual;
+                    run_in_pool(par_pool.as_ref(), || {
+                        scratch.u_block[..b]
+                            .par_chunks_mut(dot_chunk_rows)
+                            .enumerate()
+                            .for_each(|(c_idx, u_chunk)| {
+                                let base_li = c_idx * dot_chunk_rows;
+                                for (k, u_out) in u_chunk.iter_mut().enumerate() {
+                                    let j = block_indices[base_li + k];
+                                    let marker = &m_dense[j * n..(j + 1) * n];
+                                    *u_out = dot_f64_f32(residual_ref, marker);
+                                }
+                            });
+                    });
+                } else {
+                    for (li, &j) in block_indices.iter().enumerate() {
+                        let marker = &m_dense[j * n..(j + 1) * n];
+                        scratch.u_block[li] = dot_f64_f32(&state.residual, marker);
+                    }
+                }
+
+                // Phase 2: Exact intra-block sequential Gauss-Seidel CAVI via Gram update.
+                scratch.active_deltas.clear();
+                let mut gram_row_start = gram.block_offsets[blk_idx];
+                for (li, &j) in block_indices.iter().enumerate() {
+                    let old_beta = state.beta_mean[j];
+                    let u = scratch.u_block[li] + old_beta * x2[j];
+                    let (phi_j, mu_j, s2_j, new_beta, new_m2) =
+                        update_single_marker_variational(&log_pi, &tau2, u, x2[j], sigma_e2)?;
+                    let delta = old_beta - new_beta;
+                    let rem = b - 1 - li;
+                    if delta != 0.0 {
+                        scratch.active_deltas.push((li, delta));
+                        let abs_delta = delta.abs();
+                        if let Some(changes) = beta_changes.as_deref_mut() {
+                            changes[j] = abs_delta;
+                        }
+                        max_beta_change = max_beta_change.max(abs_delta);
+                        if rem > 0 {
+                            let gram_row = &gram.upper_tri[gram_row_start..gram_row_start + rem];
+                            let u_tail = &mut scratch.u_block[li + 1..b];
+                            for (uk, &g) in u_tail.iter_mut().zip(gram_row.iter()) {
+                                *uk += g * delta;
+                            }
+                        }
+                    }
+                    gram_row_start += rem;
+                    let base = j * BAYESR_VI_COMPONENTS;
+                    state.phi[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&phi_j);
+                    state.cond_mean[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&mu_j);
+                    state.cond_var[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&s2_j);
+                    state.beta_mean[j] = new_beta;
+                    state.beta_second_moment[j] = new_m2;
+                }
+
+                // Phase 3: Parallel block residual update r <- r + M_B^T delta_B.
+                let active_deltas = &scratch.active_deltas;
+                if !active_deltas.is_empty() {
+                    if n * active_deltas.len() >= BLOCK_GS_PAR_WORK_THRESHOLD {
+                        run_in_pool(par_pool.as_ref(), || {
+                            state
+                                .residual
+                                .par_chunks_mut(axpy_chunk_samples)
+                                .enumerate()
+                                .for_each(|(c_idx, r_chunk)| {
+                                    let s0 = c_idx * axpy_chunk_samples;
+                                    let clen = r_chunk.len();
+                                    let s1 = s0 + clen;
+                                    let mut idx = 0usize;
+                                    while idx + 4 <= active_deltas.len() {
+                                        let (li0, d0) = active_deltas[idx];
+                                        let (li1, d1) = active_deltas[idx + 1];
+                                        let (li2, d2) = active_deltas[idx + 2];
+                                        let (li3, d3) = active_deltas[idx + 3];
+                                        let m0 = &m_dense[block_indices[li0] * n + s0
+                                            ..block_indices[li0] * n + s1];
+                                        let m1 = &m_dense[block_indices[li1] * n + s0
+                                            ..block_indices[li1] * n + s1];
+                                        let m2 = &m_dense[block_indices[li2] * n + s0
+                                            ..block_indices[li2] * n + s1];
+                                        let m3 = &m_dense[block_indices[li3] * n + s0
+                                            ..block_indices[li3] * n + s1];
+                                        for s in 0..clen {
+                                            r_chunk[s] += d0 * (m0[s] as f64)
+                                                + d1 * (m1[s] as f64)
+                                                + d2 * (m2[s] as f64)
+                                                + d3 * (m3[s] as f64);
+                                        }
+                                        idx += 4;
+                                    }
+                                    while idx < active_deltas.len() {
+                                        let (li, delta) = active_deltas[idx];
+                                        let j = block_indices[li];
+                                        let m_slice = &m_dense[j * n + s0..j * n + s1];
+                                        axpy_f64_f32(delta, m_slice, r_chunk);
+                                        idx += 1;
+                                    }
+                                });
+                        });
+                    } else {
+                        for &(li, delta) in active_deltas {
+                            let j = block_indices[li];
+                            let marker = &m_dense[j * n..(j + 1) * n];
+                            axpy_f64_f32(delta, marker, &mut state.residual);
+                        }
+                    }
+                }
+            }
+        } else if let Some(spec) = fused_2bit_spec {
+            let mut blk_idx = 0usize;
+            backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
+                let chunk_rows = row_end - row_start;
+                let mut sub_start = 0usize;
+                while sub_start < chunk_rows {
+                    let b = (chunk_rows - sub_start).min(block_size);
+                    debug_assert_eq!(gram.block_lens[blk_idx], b);
+
+                    // Phase 1: Parallel 2-bit block dot products.
+                    if n * b >= BLOCK_GS_PAR_WORK_THRESHOLD {
+                        let residual_ref = &state.residual;
+                        run_in_pool(par_pool.as_ref(), || {
+                            scratch.u_block[..b].par_iter_mut().enumerate().for_each(
+                                |(li, u_out)| {
+                                    let offset = sub_start + li;
+                                    let j = row_start + offset;
+                                    let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
+                                    *u_out = dot_2bit_row_f64(
+                                        row_bytes,
+                                        residual_ref,
+                                        &spec.luts[j],
+                                        spec,
+                                    );
+                                },
+                            );
+                        });
+                    } else {
+                        for li in 0..b {
+                            let offset = sub_start + li;
+                            let j = row_start + offset;
+                            let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
+                            scratch.u_block[li] =
+                                dot_2bit_row_f64(row_bytes, &state.residual, &spec.luts[j], spec);
+                        }
+                    }
+
+                    // Phase 2: Exact intra-block sequential Gauss-Seidel CAVI via Gram update.
+                    scratch.active_deltas.clear();
+                    let mut gram_row_start = gram.block_offsets[blk_idx];
+                    for li in 0..b {
+                        let j = row_start + sub_start + li;
+                        let old_beta = state.beta_mean[j];
+                        let u = scratch.u_block[li] + old_beta * x2[j];
+                        let (phi_j, mu_j, s2_j, new_beta, new_m2) =
+                            update_single_marker_variational(&log_pi, &tau2, u, x2[j], sigma_e2)?;
+                        let delta = old_beta - new_beta;
+                        let rem = b - 1 - li;
+                        if delta != 0.0 {
+                            scratch.active_deltas.push((li, delta));
+                            let abs_delta = delta.abs();
+                            if let Some(changes) = beta_changes.as_deref_mut() {
+                                changes[j] = abs_delta;
+                            }
+                            max_beta_change = max_beta_change.max(abs_delta);
+                            if rem > 0 {
+                                let gram_row =
+                                    &gram.upper_tri[gram_row_start..gram_row_start + rem];
+                                let u_tail = &mut scratch.u_block[li + 1..b];
+                                for (uk, &g) in u_tail.iter_mut().zip(gram_row.iter()) {
+                                    *uk += g * delta;
+                                }
+                            }
+                        }
+                        gram_row_start += rem;
+                        let base = j * BAYESR_VI_COMPONENTS;
+                        state.phi[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&phi_j);
+                        state.cond_mean[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&mu_j);
+                        state.cond_var[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&s2_j);
+                        state.beta_mean[j] = new_beta;
+                        state.beta_second_moment[j] = new_m2;
+                    }
+
+                    // Phase 3: Parallel 2-bit block residual update.
+                    let active_deltas = &scratch.active_deltas;
+                    if !active_deltas.is_empty() {
+                        if n * active_deltas.len() >= BLOCK_GS_PAR_WORK_THRESHOLD {
+                            run_in_pool(par_pool.as_ref(), || {
+                                state
+                                    .residual
+                                    .par_chunks_mut(axpy_chunk_samples)
+                                    .enumerate()
+                                    .for_each(|(c_idx, r_chunk)| {
+                                        let s0 = c_idx * axpy_chunk_samples;
+                                        let clen = r_chunk.len();
+                                        if spec.full_sample_fast {
+                                            let b0 = s0 / 4;
+                                            let full_bytes = clen / 4;
+                                            let rem_start = full_bytes * 4;
+                                            for &(li, delta) in active_deltas {
+                                                let offset = sub_start + li;
+                                                let j = row_start + offset;
+                                                let row_bytes =
+                                                    &packed_block[offset * bps..(offset + 1) * bps];
+                                                let lut = &spec.luts[j];
+                                                for b_local in 0..full_bytes {
+                                                    let byte = row_bytes[b0 + b_local];
+                                                    let base = b_local * 4;
+                                                    r_chunk[base] +=
+                                                        delta * (lut[(byte & 3) as usize] as f64);
+                                                    r_chunk[base + 1] += delta
+                                                        * (lut[((byte >> 2) & 3) as usize] as f64);
+                                                    r_chunk[base + 2] += delta
+                                                        * (lut[((byte >> 4) & 3) as usize] as f64);
+                                                    r_chunk[base + 3] += delta
+                                                        * (lut[((byte >> 6) & 3) as usize] as f64);
+                                                }
+                                                if rem_start < clen {
+                                                    let byte = row_bytes[b0 + full_bytes];
+                                                    for r_local in rem_start..clen {
+                                                        let code = ((byte >> ((r_local & 3) << 1))
+                                                            & 3)
+                                                            as usize;
+                                                        r_chunk[r_local] +=
+                                                            delta * (lut[code] as f64);
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            let s_indices = &spec.sample_indices[s0..s0 + clen];
+                                            for &(li, delta) in active_deltas {
+                                                let offset = sub_start + li;
+                                                let j = row_start + offset;
+                                                let row_bytes =
+                                                    &packed_block[offset * bps..(offset + 1) * bps];
+                                                let lut = &spec.luts[j];
+                                                for (rv, &sample_idx) in
+                                                    r_chunk.iter_mut().zip(s_indices.iter())
+                                                {
+                                                    let byte = row_bytes[sample_idx >> 2];
+                                                    let code = ((byte >> ((sample_idx & 3) << 1))
+                                                        & 3)
+                                                        as usize;
+                                                    *rv += delta * (lut[code] as f64);
+                                                }
+                                            }
+                                        }
+                                    });
+                            });
+                        } else {
+                            for &(li, delta) in active_deltas {
+                                let offset = sub_start + li;
+                                let j = row_start + offset;
+                                let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
+                                axpy_2bit_row_f64(
+                                    delta,
+                                    row_bytes,
+                                    &spec.luts[j],
+                                    &mut state.residual,
+                                    spec,
+                                );
+                            }
+                        }
+                    }
+
+                    sub_start += b;
+                    blk_idx += 1;
+                }
+                Ok(())
+            })?;
+        } else {
+            let mut blk_idx = 0usize;
+            backend.for_each_block(|row_start, row_end, marker_block| {
+                let chunk_rows = row_end - row_start;
+                let mut sub_start = 0usize;
+                while sub_start < chunk_rows {
+                    let b = (chunk_rows - sub_start).min(block_size);
+                    debug_assert_eq!(gram.block_lens[blk_idx], b);
+
+                    // Phase 1: Parallel block dot products.
+                    if n * b >= BLOCK_GS_PAR_WORK_THRESHOLD {
+                        let residual_ref = &state.residual;
+                        run_in_pool(par_pool.as_ref(), || {
+                            scratch.u_block[..b].par_iter_mut().enumerate().for_each(
+                                |(li, u_out)| {
+                                    let offset = sub_start + li;
+                                    let marker = &marker_block[offset * n..(offset + 1) * n];
+                                    *u_out = dot_f64_f32(residual_ref, marker);
+                                },
+                            );
+                        });
+                    } else {
+                        for li in 0..b {
+                            let offset = sub_start + li;
+                            let marker = &marker_block[offset * n..(offset + 1) * n];
+                            scratch.u_block[li] = dot_f64_f32(&state.residual, marker);
+                        }
+                    }
+
+                    // Phase 2: Exact intra-block sequential Gauss-Seidel CAVI via Gram update.
+                    scratch.active_deltas.clear();
+                    let mut gram_row_start = gram.block_offsets[blk_idx];
+                    for li in 0..b {
+                        let j = row_start + sub_start + li;
+                        let old_beta = state.beta_mean[j];
+                        let u = scratch.u_block[li] + old_beta * x2[j];
+                        let (phi_j, mu_j, s2_j, new_beta, new_m2) =
+                            update_single_marker_variational(&log_pi, &tau2, u, x2[j], sigma_e2)?;
+                        let delta = old_beta - new_beta;
+                        let rem = b - 1 - li;
+                        if delta != 0.0 {
+                            scratch.active_deltas.push((li, delta));
+                            let abs_delta = delta.abs();
+                            if let Some(changes) = beta_changes.as_deref_mut() {
+                                changes[j] = abs_delta;
+                            }
+                            max_beta_change = max_beta_change.max(abs_delta);
+                            if rem > 0 {
+                                let gram_row =
+                                    &gram.upper_tri[gram_row_start..gram_row_start + rem];
+                                let u_tail = &mut scratch.u_block[li + 1..b];
+                                for (uk, &g) in u_tail.iter_mut().zip(gram_row.iter()) {
+                                    *uk += g * delta;
+                                }
+                            }
+                        }
+                        gram_row_start += rem;
+                        let base = j * BAYESR_VI_COMPONENTS;
+                        state.phi[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&phi_j);
+                        state.cond_mean[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&mu_j);
+                        state.cond_var[base..base + BAYESR_VI_COMPONENTS].copy_from_slice(&s2_j);
+                        state.beta_mean[j] = new_beta;
+                        state.beta_second_moment[j] = new_m2;
+                    }
+
+                    // Phase 3: Parallel block residual update.
+                    let active_deltas = &scratch.active_deltas;
+                    if !active_deltas.is_empty() {
+                        if n * active_deltas.len() >= BLOCK_GS_PAR_WORK_THRESHOLD {
+                            run_in_pool(par_pool.as_ref(), || {
+                                state
+                                    .residual
+                                    .par_chunks_mut(axpy_chunk_samples)
+                                    .enumerate()
+                                    .for_each(|(c_idx, r_chunk)| {
+                                        let s0 = c_idx * axpy_chunk_samples;
+                                        let s1 = s0 + r_chunk.len();
+                                        for &(li, delta) in active_deltas {
+                                            let offset = sub_start + li;
+                                            let m_slice =
+                                                &marker_block[offset * n + s0..offset * n + s1];
+                                            axpy_f64_f32(delta, m_slice, r_chunk);
+                                        }
+                                    });
+                            });
+                        } else {
+                            for &(li, delta) in active_deltas {
+                                let offset = sub_start + li;
+                                let marker = &marker_block[offset * n..(offset + 1) * n];
+                                axpy_f64_f32(delta, marker, &mut state.residual);
+                            }
+                        }
+                    }
+
+                    sub_start += b;
+                    blk_idx += 1;
+                }
+                Ok(())
+            })?;
+        }
+    } else if let (Some(m_dense), Some(order)) = (dense_matrix, scan_indices) {
         for &j in order {
             let marker = &m_dense[j * n..(j + 1) * n];
             let old_beta = state.beta_mean[j];
@@ -2302,11 +3325,29 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
         include_pi_prior,
     )?;
 
+    if config.block_gs_size == Some(0) {
+        return Err("BayesR VI block_gs_size must be >= 1 when specified".to_string());
+    }
     let scan_indices = if dense_matrix.is_some() {
         Some(build_scan_order(p, config.scan_order))
     } else {
         None
     };
+    let block_gram_cache = match config.block_gs_size {
+        Some(b) if b >= 2 => build_block_gram_cache_with_limit(
+            backend,
+            dense_matrix,
+            scan_indices.as_deref(),
+            fused_2bit_spec.as_ref(),
+            b,
+            BLOCK_GRAM_CACHE_MAX_BYTES,
+        )?,
+        _ => None,
+    };
+    let gram_cache_bytes = block_gram_cache.as_ref().map_or(0, |c| c.bytes);
+    let mut block_gs_scratch = block_gram_cache
+        .as_ref()
+        .map(|c| ExactBlockGsScratch::new(c.block_size));
 
     // Separate logical active-set membership (`is_active`, initialized to all false
     // so the first post-warmup selection applies `active_pip_enter`) from the
@@ -2394,6 +3435,8 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
                 dense_matrix,
                 scan_indices.as_deref(),
                 fused_2bit_spec.as_ref(),
+                block_gram_cache.as_ref(),
+                block_gs_scratch.as_mut(),
                 y,
                 x,
                 q,
@@ -2503,6 +3546,8 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
                                         dense_matrix,
                                         scan_indices.as_deref(),
                                         fused_2bit_spec.as_ref(),
+                                        block_gram_cache.as_ref(),
+                                        block_gs_scratch.as_mut(),
                                         y,
                                         x,
                                         q,
@@ -2782,6 +3827,7 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
         squarem_trial_sweeps,
         squarem_invalid_proposals,
         squarem_backup_bytes,
+        gram_cache_bytes,
         solver: BayesRSolver::ActiveVi,
     })
 }
@@ -2859,7 +3905,8 @@ pub fn bayesr_vi_packed_core_impl_with_solver<'a>(
         pool,
     )?;
     if let Some(m_dense) = backend.maybe_predecode_dense_f32()? {
-        let mut dense_backend = DenseBayesBackend::new(&m_dense, sample_indices.len(), p)?;
+        let mut dense_backend =
+            DenseBayesBackend::new(&m_dense, sample_indices.len(), p)?.with_pool(pool);
         return match solver {
             BayesRSolver::Vi => {
                 bayesr_vi_core_impl(&mut dense_backend, Some(&m_dense), y, x, q, config)
@@ -3150,6 +4197,7 @@ fn bayesr_vi_result_to_pydict<'py>(
         result.squarem_invalid_proposals,
     )?;
     out.set_item("squarem_backup_bytes", result.squarem_backup_bytes)?;
+    out.set_item("gram_cache_bytes", result.gram_cache_bytes)?;
     out.set_item("solver", result.solver.as_str())?;
     out.set_item("inference_type", "variational_em_approximate")?;
     Ok(out)
@@ -3174,7 +4222,8 @@ fn bayesr_vi_result_to_pydict<'py>(
     scan_order = "forward",
     seed = None,
     solver = "vi",
-    hyperparam_accel = "none"
+    hyperparam_accel = "none",
+    block_gs_size = None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn bayesr_vi<'py>(
@@ -3197,6 +4246,7 @@ pub fn bayesr_vi<'py>(
     seed: Option<u64>,
     solver: &str,
     hyperparam_accel: &str,
+    block_gs_size: Option<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
     validate_pyo3_tolerances(elbo_tol, beta_tol)?;
     let parsed_solver = BayesRSolver::parse(solver).map_err(PyValueError::new_err)?;
@@ -3233,6 +4283,7 @@ pub fn bayesr_vi<'py>(
         hyperparam_update: parsed_hyper,
         scan_order: parsed_scan,
         hyperparam_accel: parsed_accel,
+        block_gs_size,
         ..BayesRViConfig::default()
     };
     let result =
@@ -3268,7 +4319,8 @@ pub fn bayesr_vi<'py>(
     threads = 0,
     block_rows = None,
     solver = "vi",
-    hyperparam_accel = "none"
+    hyperparam_accel = "none",
+    block_gs_size = None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn bayesr_vi_packed<'py>(
@@ -3297,6 +4349,7 @@ pub fn bayesr_vi_packed<'py>(
     block_rows: Option<usize>,
     solver: &str,
     hyperparam_accel: &str,
+    block_gs_size: Option<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if n_samples == 0 {
         return Err(PyValueError::new_err("BayesR VI n_samples must be > 0"));
@@ -3362,6 +4415,7 @@ pub fn bayesr_vi_packed<'py>(
         s0_lambda2,
         hyperparam_update: parsed_hyper,
         hyperparam_accel: parsed_accel,
+        block_gs_size,
         ..BayesRViConfig::default()
     };
     let packed_flat: Cow<'_, [u8]> = match crate::stats_common::array_standard_slice(&packed) {
@@ -3426,7 +4480,8 @@ pub fn bayesr_vi_packed<'py>(
     block_rows = None,
     mmap_window_mb = None,
     solver = "vi",
-    hyperparam_accel = "none"
+    hyperparam_accel = "none",
+    block_gs_size = None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn bayesr_vi_stream_bed<'py>(
@@ -3457,6 +4512,7 @@ pub fn bayesr_vi_stream_bed<'py>(
     mmap_window_mb: Option<usize>,
     solver: &str,
     hyperparam_accel: &str,
+    block_gs_size: Option<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if n_samples == 0 {
         return Err(PyValueError::new_err("BayesR VI n_samples must be > 0"));
@@ -3516,6 +4572,7 @@ pub fn bayesr_vi_stream_bed<'py>(
         s0_lambda2,
         hyperparam_update: parsed_hyper,
         hyperparam_accel: parsed_accel,
+        block_gs_size,
         ..BayesRViConfig::default()
     };
     let pool_owned = get_cached_pool(threads)?;
@@ -6817,6 +7874,952 @@ mod tests {
                 act_sq.genotype_rows_read,
                 full_sq.genotype_rows_read
             );
+        }
+    }
+
+    fn make_regime_data(
+        seed: u64,
+        regime: &str,
+        n: usize,
+        p: usize,
+    ) -> (Vec<f32>, Vec<f64>, Vec<f64>) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut m = vec![0.0_f32; p * n];
+        match regime {
+            "strong_ld" => {
+                let rho = 0.95_f64;
+                let scale = (1.0 - rho * rho).sqrt();
+                for j in 0..p {
+                    if j % 10 == 0 {
+                        for i in 0..n {
+                            m[j * n + i] = rng.sample::<f64, _>(StandardNormal) as f32;
+                        }
+                    } else {
+                        for i in 0..n {
+                            let prev = m[(j - 1) * n + i] as f64;
+                            m[j * n + i] =
+                                (rho * prev + scale * rng.sample::<f64, _>(StandardNormal)) as f32;
+                        }
+                    }
+                }
+            }
+            _ => {
+                for v in &mut m {
+                    *v = rng.sample::<f64, _>(StandardNormal) as f32;
+                }
+            }
+        }
+        standardize_rows_in_place(&mut m, n, p);
+        let mut beta_true = vec![0.0_f64; p];
+        match regime {
+            "sparse" => {
+                for &idx in &[3usize, 37, 91, 145, 212] {
+                    if idx < p {
+                        beta_true[idx] = if idx % 2 == 0 { 0.85 } else { -0.75 };
+                    }
+                }
+            }
+            "strong_ld" => {
+                for &idx in &[0usize, 40, 100, 160] {
+                    if idx < p {
+                        beta_true[idx] = if idx % 80 == 0 { 0.9 } else { -0.8 };
+                    }
+                }
+            }
+            "polygenic" => {
+                for j in 0..(p / 3) {
+                    beta_true[j] = 0.12 * rng.sample::<f64, _>(StandardNormal);
+                }
+            }
+            _ => unreachable!(),
+        }
+        let g = predict_gebv(&m, n, p, &beta_true);
+        let g_var = {
+            let mean = g.iter().sum::<f64>() / (n as f64);
+            g.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (n as f64)
+        };
+        let noise_sd = g_var.max(1.0).sqrt();
+        let y: Vec<f64> = g
+            .iter()
+            .map(|&gi| gi + noise_sd * rng.sample::<f64, _>(StandardNormal))
+            .collect();
+        let x = vec![1.0_f64; n];
+        (m, y, x)
+    }
+
+    #[test]
+    fn test_18_exact_block_gs_parity_and_benchmarks() {
+        let assert_invariants = |label: &str, r: &BayesRViResult| {
+            assert!(r.elbo.is_finite(), "{label}: ELBO must be finite");
+            assert!(
+                r.max_elbo_drop <= 1e-12,
+                "{label}: max_elbo_drop={:.3e} > 1e-12",
+                r.max_elbo_drop
+            );
+            assert!(r.converged, "{label}: expected convergence");
+            assert!(r.beta.iter().all(|v| v.is_finite()), "{label}: beta finite");
+            assert!(
+                r.varbeta.iter().all(|v| v.is_finite() && *v >= 0.0),
+                "{label}: varbeta >= 0"
+            );
+            assert!(
+                r.pip
+                    .iter()
+                    .all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0),
+                "{label}: pip in [0,1]"
+            );
+            let pi_sum: f64 = r.pi.iter().sum();
+            assert!((pi_sum - 1.0).abs() < 1e-12, "{label}: sum(pi)=1");
+        };
+
+        // 18a: Exact numerical parity across Sparse, Strong-LD (rho=0.95), Polygenic,
+        // B in {32, 64, 128}, both Full CAVI and Full CAVI + SQUAREM(pi), and ScanOrders.
+        for regime in ["sparse", "strong_ld", "polygenic"] {
+            let (m, y, x) = make_regime_data(1800, regime, 160, 260);
+            for accel in [HyperparamAccel::None, HyperparamAccel::SquaremPi] {
+                let cfg_seq = BayesRViConfig {
+                    max_iter: if accel == HyperparamAccel::None {
+                        2000
+                    } else {
+                        500
+                    },
+                    hyperparam_accel: accel,
+                    block_gs_size: None,
+                    ..BayesRViConfig::default()
+                };
+                let seq = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg_seq)
+                    .expect("seq reference");
+                assert_invariants(&format!("18a {regime} {accel:?} seq"), &seq);
+                assert_eq!(seq.gram_cache_bytes, 0);
+
+                // block_gs_size = Some(1) must fall back cleanly to classic sequential CAVI.
+                let cfg_b1 = BayesRViConfig {
+                    block_gs_size: Some(1),
+                    ..cfg_seq.clone()
+                };
+                let b1 = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg_b1)
+                    .expect("b=1 reference");
+                assert_eq!(b1.gram_cache_bytes, 0);
+                assert_eq!(b1.beta, seq.beta);
+
+                for b_size in [32usize, 64, 128] {
+                    let cfg_blk = BayesRViConfig {
+                        block_gs_size: Some(b_size),
+                        ..cfg_seq.clone()
+                    };
+                    let blk = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg_blk)
+                        .expect("ExactBlockGS");
+                    assert_invariants(&format!("18a {regime} {accel:?} B={b_size}"), &blk);
+                    assert!(blk.gram_cache_bytes > 0);
+                    let max_beta_diff = seq
+                        .beta
+                        .iter()
+                        .zip(blk.beta.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f64, f64::max);
+                    let elbo_diff = (seq.elbo - blk.elbo).abs();
+                    assert!(
+                        max_beta_diff < 1e-10,
+                        "18a {regime} {accel:?} B={b_size}: max_beta_diff={max_beta_diff:.3e}"
+                    );
+                    assert!(
+                        elbo_diff < 1e-9,
+                        "18a {regime} {accel:?} B={b_size}: elbo_diff={elbo_diff:.3e}"
+                    );
+                    assert_eq!(
+                        blk.full_sweeps, seq.full_sweeps,
+                        "18a {regime} {accel:?} B={b_size}: sweep count mismatch"
+                    );
+                }
+            }
+        }
+
+        // ScanOrder::Reverse & ScanOrder::Permuted parity.
+        {
+            let (m, y, x) = make_regime_data(1810, "strong_ld", 140, 200);
+            for scan_order in [ScanOrder::Reverse, ScanOrder::Permuted(42)] {
+                let cfg_seq = BayesRViConfig {
+                    max_iter: 500,
+                    scan_order,
+                    hyperparam_accel: HyperparamAccel::SquaremPi,
+                    block_gs_size: None,
+                    ..BayesRViConfig::default()
+                };
+                let cfg_blk = BayesRViConfig {
+                    block_gs_size: Some(64),
+                    ..cfg_seq.clone()
+                };
+                let seq = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg_seq)
+                    .expect("scan seq");
+                let blk = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg_blk)
+                    .expect("scan blk");
+                assert_invariants("18a scan blk", &blk);
+                let max_beta_diff = seq
+                    .beta
+                    .iter()
+                    .zip(blk.beta.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    max_beta_diff < 1e-10,
+                    "18a scan {scan_order:?}: max_beta_diff={max_beta_diff:.3e}"
+                );
+                assert_eq!(blk.full_sweeps, seq.full_sweeps);
+            }
+        }
+
+        // 18b: Multi-seed regression (5 seeds x 3 regimes) with ExactBlockGS(B=64) + SQUAREM(pi).
+        for seed in [1801u64, 1802, 1803, 1804, 1805] {
+            for regime in ["sparse", "strong_ld", "polygenic"] {
+                let (m, y, x) = make_regime_data(seed, regime, 150, 240);
+                let cfg_seq = BayesRViConfig {
+                    max_iter: 1500,
+                    hyperparam_accel: HyperparamAccel::SquaremPi,
+                    block_gs_size: None,
+                    ..BayesRViConfig::default()
+                };
+                let cfg_blk = BayesRViConfig {
+                    block_gs_size: Some(64),
+                    ..cfg_seq.clone()
+                };
+                let seq = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg_seq)
+                    .expect("multiseed seq");
+                let blk = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg_blk)
+                    .expect("multiseed blk");
+                assert_invariants(&format!("18b seed={seed} {regime}"), &blk);
+                let max_beta_diff = seq
+                    .beta
+                    .iter()
+                    .zip(blk.beta.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f64, f64::max);
+                let elbo_diff = (seq.elbo - blk.elbo).abs();
+                assert!(
+                    max_beta_diff < 5e-6,
+                    "18b seed={seed} {regime}: max_beta_diff={max_beta_diff:.3e}"
+                );
+                assert!(
+                    elbo_diff < 1e-6,
+                    "18b seed={seed} {regime}: elbo_diff={elbo_diff:.3e}"
+                );
+                assert!(
+                    blk.full_sweeps.abs_diff(seq.full_sweeps) <= 2,
+                    "18b seed={seed} {regime}: sweep diff seq={} blk={}",
+                    seq.full_sweeps,
+                    blk.full_sweeps
+                );
+            }
+        }
+
+        // 18c: Dense vs Packed 2-bit vs Streamed BED parity for ExactBlockGS + SQUAREM(pi),
+        // covering both full_sample_fast = true and full_sample_fast = false (subset sample_indices),
+        // plus ActiveVi + ExactBlockGS(B=64).
+        {
+            let n_total = 200usize;
+            let p_bed = 320usize;
+            let mut rng = StdRng::seed_from_u64(1806);
+            let bps = n_total.div_ceil(4);
+            let mut packed = vec![0u8; p_bed * bps];
+            let mut m_full_dense = vec![0.0_f32; p_bed * n_total];
+            let row_flip = vec![false; p_bed];
+            let mut row_mean = vec![0.0_f32; p_bed];
+            let mut row_inv_sd = vec![0.0_f32; p_bed];
+            for j in 0..p_bed {
+                let mut raw = vec![0.0_f64; n_total];
+                for i in 0..n_total {
+                    let a1 = (rng.random::<f64>() < 0.35) as u8;
+                    let a2 = (rng.random::<f64>() < 0.35) as u8;
+                    let code = match a1 + a2 {
+                        0 => 0,
+                        1 => 2,
+                        _ => 3,
+                    };
+                    packed[j * bps + (i >> 2)] |= code << ((i & 3) << 1);
+                    raw[i] = (a1 + a2) as f64;
+                }
+                let mean = raw.iter().sum::<f64>() / (n_total as f64);
+                let var = raw.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (n_total as f64);
+                row_mean[j] = mean as f32;
+                row_inv_sd[j] = if var > 1e-12 {
+                    (1.0 / var.sqrt()) as f32
+                } else {
+                    0.0
+                };
+                let lut = crate::bayes::bayes_2bit_value_lut(false, row_mean[j], row_inv_sd[j]);
+                for i in 0..n_total {
+                    let code = ((packed[j * bps + (i >> 2)] >> ((i & 3) << 1)) & 3) as usize;
+                    m_full_dense[j * n_total + i] = lut[code];
+                }
+            }
+            let y_full: Vec<f64> = (0..n_total)
+                .map(|i| {
+                    0.85 * (m_full_dense[7 * n_total + i] as f64)
+                        - 0.7 * (m_full_dense[115 * n_total + i] as f64)
+                        + 0.6 * (m_full_dense[260 * n_total + i] as f64)
+                        + 0.55 * rng.sample::<f64, _>(StandardNormal)
+                })
+                .collect();
+            let row_indices: Vec<i64> = (0..p_bed as i64).collect();
+
+            let base_path = std::env::temp_dir()
+                .join(format!("janusx_bayesr_vi_test18_{}", std::process::id()));
+            let bed_path = base_path.with_extension("bed");
+            let bim_path = base_path.with_extension("bim");
+            let fam_path = base_path.with_extension("fam");
+            let mut bed_bytes = Vec::with_capacity(3 + packed.len());
+            bed_bytes.extend_from_slice(&[0x6c, 0x1b, 0x01]);
+            bed_bytes.extend_from_slice(&packed);
+            std::fs::write(&bed_path, &bed_bytes).expect("write temp .bed");
+            let mut bim_text = String::new();
+            for j in 0..p_bed {
+                bim_text.push_str(&format!("1 rs{j} 0 {} A G\n", (j + 1) * 100));
+            }
+            std::fs::write(&bim_path, bim_text).expect("write temp .bim");
+            let mut fam_text = String::new();
+            for i in 0..n_total {
+                fam_text.push_str(&format!("F{i} I{i} 0 0 1 -9\n"));
+            }
+            std::fs::write(&fam_path, fam_text).expect("write temp .fam");
+            let prefix_str = base_path.to_str().expect("utf-8 temp path");
+
+            let pool_owned = get_cached_pool(0).expect("pool");
+            let pool = pool_owned.as_ref();
+
+            // Case 1: full_sample_fast = true (all 200 samples), Case 2: subset (151 samples, non-multiple of 4).
+            let subset_idx: Vec<usize> = (0..n_total)
+                .filter(|i| i % 4 != 3)
+                .chain(std::iter::once(3))
+                .collect();
+            let cases: [(&str, Vec<usize>); 2] = [
+                ("full_sample_fast", (0..n_total).collect()),
+                ("subset_samples", subset_idx),
+            ];
+            for (case_name, sample_idx) in cases {
+                let n_sub = sample_idx.len();
+                let mut m_sub_dense = vec![0.0_f32; p_bed * n_sub];
+                for j in 0..p_bed {
+                    for (dst_i, &src_i) in sample_idx.iter().enumerate() {
+                        m_sub_dense[j * n_sub + dst_i] = m_full_dense[j * n_total + src_i];
+                    }
+                }
+                let y_sub: Vec<f64> = sample_idx.iter().map(|&i| y_full[i]).collect();
+                let x_sub = vec![1.0_f64; n_sub];
+
+                let cfg_seq = BayesRViConfig {
+                    max_iter: 500,
+                    hyperparam_accel: HyperparamAccel::SquaremPi,
+                    block_gs_size: None,
+                    ..BayesRViConfig::default()
+                };
+                let cfg_blk = BayesRViConfig {
+                    block_gs_size: Some(64),
+                    ..cfg_seq.clone()
+                };
+
+                let dense_seq = bayesr_vi_dense_dispatch(
+                    BayesRSolver::Vi,
+                    &m_sub_dense,
+                    &y_sub,
+                    &x_sub,
+                    1,
+                    &cfg_seq,
+                )
+                .expect("dense seq");
+                let dense_blk = bayesr_vi_dense_dispatch(
+                    BayesRSolver::Vi,
+                    &m_sub_dense,
+                    &y_sub,
+                    &x_sub,
+                    1,
+                    &cfg_blk,
+                )
+                .expect("dense blk");
+                let mut packed_src = BayesPackedSource::Resident {
+                    packed_flat: &packed,
+                    bytes_per_snp: bps,
+                };
+                let packed_blk = bayesr_vi_packed_core_impl_with_solver(
+                    BayesRSolver::Vi,
+                    &mut packed_src,
+                    n_total,
+                    &y_sub,
+                    &row_flip,
+                    &row_mean,
+                    &row_inv_sd,
+                    None,
+                    &sample_idx,
+                    &x_sub,
+                    1,
+                    &cfg_blk,
+                    Some(128),
+                    pool,
+                )
+                .expect("packed blk");
+                let bed_blk = bayesr_vi_stream_bed_core_impl_with_solver(
+                    BayesRSolver::Vi,
+                    prefix_str,
+                    &y_sub,
+                    n_total,
+                    &row_indices,
+                    &row_flip,
+                    &row_mean,
+                    &row_inv_sd,
+                    &sample_idx,
+                    &x_sub,
+                    1,
+                    &cfg_blk,
+                    Some(128),
+                    Some(16),
+                    pool,
+                )
+                .expect("bed blk");
+                let act_blk = bayesr_vi_stream_bed_core_impl_with_solver(
+                    BayesRSolver::ActiveVi,
+                    prefix_str,
+                    &y_sub,
+                    n_total,
+                    &row_indices,
+                    &row_flip,
+                    &row_mean,
+                    &row_inv_sd,
+                    &sample_idx,
+                    &x_sub,
+                    1,
+                    &cfg_blk,
+                    Some(128),
+                    Some(16),
+                    pool,
+                )
+                .expect("active bed blk");
+
+                assert_invariants(&format!("18c {case_name} dense_blk"), &dense_blk);
+                assert_invariants(&format!("18c {case_name} packed_blk"), &packed_blk);
+                assert_invariants(&format!("18c {case_name} bed_blk"), &bed_blk);
+                assert_invariants(&format!("18c {case_name} act_blk"), &act_blk);
+                assert!(packed_blk.gram_cache_bytes > 0);
+                assert!(bed_blk.gram_cache_bytes > 0);
+                assert!(act_blk.gram_cache_bytes > 0);
+
+                for (tag, other) in [
+                    ("dense_blk", &dense_blk),
+                    ("packed_blk", &packed_blk),
+                    ("bed_blk", &bed_blk),
+                ] {
+                    let max_beta_diff = dense_seq
+                        .beta
+                        .iter()
+                        .zip(other.beta.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f64, f64::max);
+                    assert!(
+                        max_beta_diff < 1e-10,
+                        "18c {case_name} {tag}: max_beta_diff={max_beta_diff:.3e}"
+                    );
+                    assert_eq!(other.full_sweeps, dense_seq.full_sweeps);
+                }
+                let act_r = pearson_corr(&dense_seq.beta, &act_blk.beta);
+                assert!(act_r > 0.9999, "18c {case_name} act_blk beta_r={act_r}");
+            }
+
+            let _ = std::fs::remove_file(&bed_path);
+            let _ = std::fs::remove_file(&bim_path);
+            let _ = std::fs::remove_file(&fam_path);
+        }
+
+        // 18d: Memory-cap fallback and invalid block_gs_size = Some(0) rejection.
+        {
+            let (m, y, x) = make_regime_data(1807, "sparse", 80, 128);
+            let cfg_zero = BayesRViConfig {
+                block_gs_size: Some(0),
+                ..BayesRViConfig::default()
+            };
+            assert!(
+                bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg_zero).is_err(),
+                "block_gs_size = Some(0) must return Err"
+            );
+            assert!(
+                bayesr_vi_dense_dispatch(BayesRSolver::ActiveVi, &m, &y, &x, 1, &cfg_zero).is_err(),
+                "ActiveVi block_gs_size = Some(0) must return Err"
+            );
+
+            assert!(
+                estimate_block_gram_bytes(10_000, 10_000, None) > BLOCK_GRAM_CACHE_MAX_BYTES,
+                "10k x 10k upper-tri f64 Gram should exceed 256 MiB cap"
+            );
+            let mut dense_backend = DenseBayesBackend::new(&m, 80, 128).expect("dense backend");
+            let order: Vec<usize> = (0..128).collect();
+            let capped = build_block_gram_cache_with_limit(
+                &mut dense_backend,
+                Some(&m),
+                Some(&order),
+                None,
+                64,
+                1024, // intentionally below required ~32 KiB
+            )
+            .expect("capped build should succeed with None fallback");
+            assert!(
+                capped.is_none(),
+                "exceeding max_bytes must gracefully fall back to None"
+            );
+        }
+
+        // 18e: Deferred n=150, p=3000 active_refresh_interval = usize::MAX sparse regression test.
+        {
+            let (m, y, x) = make_regime_data(1808, "sparse", 150, 3000);
+            let cfg_full = BayesRViConfig {
+                max_iter: 400,
+                hyperparam_accel: HyperparamAccel::SquaremPi,
+                block_gs_size: Some(64),
+                ..BayesRViConfig::default()
+            };
+            let cfg_act_max = BayesRViConfig {
+                active_refresh_interval: usize::MAX,
+                ..cfg_full.clone()
+            };
+            let full_res = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg_full)
+                .expect("18e full");
+            let act_res =
+                bayesr_vi_dense_dispatch(BayesRSolver::ActiveVi, &m, &y, &x, 1, &cfg_act_max)
+                    .expect("18e act usize::MAX");
+            assert_invariants("18e full", &full_res);
+            assert_invariants("18e act usize::MAX", &act_res);
+            let beta_r = pearson_corr(&full_res.beta, &act_res.beta);
+            println!(
+                "[P1.2a 18e Sparse n=150 p=3000 usize::MAX] Full+SQ+B64: full={} rows={} | Act+SQ+B64: full={} act={} rows={} | beta_r={:.6}",
+                full_res.full_sweeps,
+                full_res.genotype_rows_read,
+                act_res.full_sweeps,
+                act_res.active_sweeps,
+                act_res.genotype_rows_read,
+                beta_r,
+            );
+            assert!(beta_r > 0.999, "18e beta_r={beta_r}");
+            assert!(act_res.genotype_rows_read < full_res.genotype_rows_read);
+        }
+
+        // 18f: Multi-core wall-time benchmark: sequential Full CAVI + SQUAREM(pi)
+        // vs ExactBlockGS(B=64/128) + SQUAREM(pi) on 500x5000 and 2000x20000.
+        for (n_bm, p_bm) in [(500usize, 5_000usize), (2_000usize, 20_000usize)] {
+            let (m, y, x) = make_regime_data(1809, "sparse", n_bm, p_bm);
+            let cfg_seq = BayesRViConfig {
+                max_iter: 300,
+                hyperparam_accel: HyperparamAccel::SquaremPi,
+                block_gs_size: None,
+                ..BayesRViConfig::default()
+            };
+            let t0 = std::time::Instant::now();
+            let seq = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg_seq)
+                .expect("bm seq");
+            let seq_ms = t0.elapsed().as_secs_f64() * 1e3;
+            assert!(seq.elbo.is_finite() && seq.max_elbo_drop <= 1e-12);
+
+            for b_size in [64usize, 128] {
+                let cfg_blk = BayesRViConfig {
+                    block_gs_size: Some(b_size),
+                    ..cfg_seq.clone()
+                };
+                let t1 = std::time::Instant::now();
+                let blk = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg_blk)
+                    .expect("bm blk");
+                let blk_ms = t1.elapsed().as_secs_f64() * 1e3;
+                assert!(blk.elbo.is_finite() && blk.max_elbo_drop <= 1e-12);
+                assert_eq!(blk.converged, seq.converged);
+                let max_beta_diff = seq
+                    .beta
+                    .iter()
+                    .zip(blk.beta.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f64, f64::max);
+                println!(
+                    "[P1.2a 18f Dense {n_bm}x{p_bm} B={b_size}] Seq: {:.1} ms ({} sw, {:.2} ms/sw) | BlockGS: {:.1} ms ({} sw, {:.2} ms/sw, gram={:.2} MiB) | speedup={:.2}x | max_beta_diff={:.2e}",
+                    seq_ms,
+                    seq.full_sweeps,
+                    seq_ms / (seq.full_sweeps.max(1) as f64),
+                    blk_ms,
+                    blk.full_sweeps,
+                    blk_ms / (blk.full_sweeps.max(1) as f64),
+                    (blk.gram_cache_bytes as f64) / (1024.0 * 1024.0),
+                    seq_ms / blk_ms.max(1e-9),
+                    max_beta_diff,
+                );
+                assert!(
+                    max_beta_diff < 5e-6,
+                    "18f {n_bm}x{p_bm} B={b_size}: max_beta_diff={max_beta_diff:.3e}"
+                );
+                assert!(
+                    blk.full_sweeps.abs_diff(seq.full_sweeps) <= 2,
+                    "18f {n_bm}x{p_bm} B={b_size}: sweep diff seq={} blk={}",
+                    seq.full_sweeps,
+                    blk.full_sweeps
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_19_exact_block_gs_budget_bounds_pool_and_packed_parallel() {
+        // P1-1a: Streamed backend with n=4, p=600_000, B=96, block_rows=2048 must stay
+        // strictly within the 256 MiB capacity cap (~215.25 MiB) with zero Vec doubling.
+        struct MockStreamBackend {
+            n: usize,
+            p: usize,
+            block_rows: usize,
+            fail_on_read: bool,
+        }
+        impl BayesMarkerBackend for MockStreamBackend {
+            fn n_samples(&self) -> usize {
+                self.n
+            }
+            fn n_markers(&self) -> usize {
+                self.p
+            }
+            fn block_rows(&self) -> usize {
+                self.block_rows
+            }
+            fn fill_block(
+                &mut self,
+                _row_start: usize,
+                _row_end: usize,
+                out_block: &mut [f32],
+                _n: usize,
+            ) -> Result<(), String> {
+                if self.fail_on_read {
+                    return Err("mock backend I/O failure".to_string());
+                }
+                out_block.fill(0.0);
+                Ok(())
+            }
+        }
+
+        {
+            let mut mock = MockStreamBackend {
+                n: 4,
+                p: 600_000,
+                block_rows: 2048,
+                fail_on_read: false,
+            };
+            let (exp_elems, exp_blocks, exp_bytes) =
+                estimate_block_gram_layout(600_000, 96, Some(2048));
+            assert!(
+                exp_bytes <= BLOCK_GRAM_CACHE_MAX_BYTES,
+                "expected layout {exp_bytes} must fit within 256 MiB"
+            );
+            let cache = build_block_gram_cache_with_limit(
+                &mut mock,
+                None,
+                None,
+                None,
+                96,
+                BLOCK_GRAM_CACHE_MAX_BYTES,
+            )
+            .expect("mock stream gram build")
+            .expect("mock stream gram should fit within 256 MiB");
+            assert_eq!(cache.block_size, 96);
+            assert_eq!(cache.upper_tri.len(), exp_elems);
+            assert_eq!(cache.upper_tri.capacity(), exp_elems);
+            assert_eq!(cache.block_offsets.len(), exp_blocks);
+            assert_eq!(cache.block_offsets.capacity(), exp_blocks);
+            assert_eq!(cache.block_lens.len(), exp_blocks);
+            assert_eq!(cache.block_lens.capacity(), exp_blocks);
+            assert_eq!(cache.bytes, exp_bytes);
+            assert!(
+                cache.bytes <= BLOCK_GRAM_CACHE_MAX_BYTES,
+                "actual capacity {} exceeded 256 MiB cap",
+                cache.bytes
+            );
+        }
+
+        // P1-1b: Backend read errors must propagate instead of being swallowed as budget fallback.
+        {
+            let mut failing = MockStreamBackend {
+                n: 4,
+                p: 32,
+                block_rows: 16,
+                fail_on_read: true,
+            };
+            let err = build_block_gram_cache_with_limit(
+                &mut failing,
+                None,
+                None,
+                None,
+                8,
+                BLOCK_GRAM_CACHE_MAX_BYTES,
+            )
+            .err()
+            .expect("backend read error must propagate");
+            assert!(
+                err.contains("mock backend I/O failure"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // P1-2: Oversized block_gs_size = Some(usize::MAX) must clamp to effective_b and never panic/OOM.
+        {
+            let (m, y, x) = make_regime_data(1901, "sparse", 6, 2);
+            let cfg_seq = BayesRViConfig {
+                max_iter: 200,
+                block_gs_size: None,
+                ..BayesRViConfig::default()
+            };
+            let cfg_huge = BayesRViConfig {
+                block_gs_size: Some(usize::MAX),
+                ..cfg_seq.clone()
+            };
+            let seq_vi =
+                bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg_seq).expect("seq");
+            let huge_vi = bayesr_vi_dense_dispatch(BayesRSolver::Vi, &m, &y, &x, 1, &cfg_huge)
+                .expect("huge Vi");
+            let huge_act =
+                bayesr_vi_dense_dispatch(BayesRSolver::ActiveVi, &m, &y, &x, 1, &cfg_huge)
+                    .expect("huge ActiveVi");
+            let max_diff = seq_vi
+                .beta
+                .iter()
+                .zip(huge_vi.beta.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(max_diff < 1e-12, "huge Vi max_diff={max_diff:.3e}");
+            assert!(huge_act.elbo.is_finite());
+        }
+
+        // P2-1: DenseBayesBackend::with_pool propagates thread pool after predecode.
+        {
+            let pool = Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .expect("1-thread pool"),
+            );
+            let (m, y, x) = make_regime_data(1902, "sparse", 40, 24);
+            let dense_with_pool = DenseBayesBackend::new(&m, 40, 24)
+                .expect("dense")
+                .with_pool(Some(&pool));
+            assert!(
+                dense_with_pool.thread_pool().is_some(),
+                "DenseBayesBackend::with_pool must expose the thread pool"
+            );
+            assert_eq!(
+                dense_with_pool.thread_pool().unwrap().current_num_threads(),
+                1
+            );
+            let _ = (y, x);
+        }
+
+        // P2-2: Expanded Packed parallel hot-path parity (n_total=2755, p=323, block_rows=131, B=64)
+        // with subset > 2048 samples and non-multiple block tails, covering both fused 2-bit
+        // and non-fused for_each_block paths without predecode.
+        struct NonFusedWrapper<'a, B: BayesMarkerBackend> {
+            inner: &'a mut B,
+        }
+        impl<B: BayesMarkerBackend> BayesMarkerBackend for NonFusedWrapper<'_, B> {
+            fn n_samples(&self) -> usize {
+                self.inner.n_samples()
+            }
+            fn n_markers(&self) -> usize {
+                self.inner.n_markers()
+            }
+            fn block_rows(&self) -> usize {
+                self.inner.block_rows()
+            }
+            fn thread_pool(&self) -> Option<&Arc<rayon::ThreadPool>> {
+                self.inner.thread_pool()
+            }
+            fn fill_block(
+                &mut self,
+                row_start: usize,
+                row_end: usize,
+                out_block: &mut [f32],
+                n: usize,
+            ) -> Result<(), String> {
+                self.inner.fill_block(row_start, row_end, out_block, n)
+            }
+            fn fused_2bit_spec(&self) -> Option<Bayes2BitDirectSpec> {
+                None
+            }
+        }
+
+        {
+            let n_total = 2755usize;
+            let p_bed = 323usize;
+            let block_rows = 131usize;
+            let b_size = 64usize;
+            let mut rng = StdRng::seed_from_u64(1903);
+            let bps = n_total.div_ceil(4);
+            let mut packed = vec![0u8; p_bed * bps];
+            let row_flip = vec![false; p_bed];
+            let mut row_mean = vec![0.0_f32; p_bed];
+            let mut row_inv_sd = vec![0.0_f32; p_bed];
+            let mut m_full_dense = vec![0.0_f32; p_bed * n_total];
+            let codes = [0u8, 2u8, 3u8]; // Unflipped dosages 0, 1, 2.
+            for j in 0..p_bed {
+                let mut raw = vec![0.0_f64; n_total];
+                for i in 0..n_total {
+                    let dosage = rng.random_range(0..codes.len());
+                    let c = codes[dosage];
+                    let byte_idx = j * bps + (i >> 2);
+                    packed[byte_idx] |= c << ((i & 3) << 1);
+                    raw[i] = dosage as f64;
+                }
+                let mean = raw.iter().sum::<f64>() / (n_total as f64);
+                let var = raw.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (n_total as f64);
+                let inv_sd = if var > 1e-12 { 1.0 / var.sqrt() } else { 0.0 };
+                row_mean[j] = mean as f32;
+                row_inv_sd[j] = inv_sd as f32;
+                for i in 0..n_total {
+                    m_full_dense[j * n_total + i] = (raw[i] as f32 - row_mean[j]) * row_inv_sd[j];
+                }
+            }
+            // Subset of 2,200 non-contiguous samples (> 2,048), so 2200 * 64 = 140,800 >= 65,536.
+            let sample_idx: Vec<usize> = (0..n_total).filter(|i| i % 5 != 0).take(2200).collect();
+            let n_sub = sample_idx.len();
+            assert!(n_sub > 2048);
+            assert!(n_sub * b_size >= BLOCK_GS_PAR_WORK_THRESHOLD);
+
+            let mut m_sub_dense = vec![0.0_f32; p_bed * n_sub];
+            for j in 0..p_bed {
+                for (si, &orig_i) in sample_idx.iter().enumerate() {
+                    m_sub_dense[j * n_sub + si] = m_full_dense[j * n_total + orig_i];
+                }
+            }
+            let mut y_sub = vec![0.0_f64; n_sub];
+            let causal = [7usize, 63, 130, 131, 260, 320];
+            for (ci, &j) in causal.iter().enumerate() {
+                let eff = if ci % 2 == 0 { 0.35 } else { -0.3 };
+                for si in 0..n_sub {
+                    y_sub[si] += (m_sub_dense[j * n_sub + si] as f64) * eff;
+                }
+            }
+            for v in &mut y_sub {
+                let u1: f64 = rng.random::<f64>().max(1e-12);
+                let u2: f64 = rng.random::<f64>();
+                *v += (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+            }
+            let x_sub = vec![1.0_f64; n_sub];
+            let pool = Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(4)
+                    .build()
+                    .expect("4-thread pool"),
+            );
+
+            let cfg_seq = BayesRViConfig {
+                max_iter: 40,
+                hyperparam_accel: HyperparamAccel::SquaremPi,
+                block_gs_size: None,
+                ..BayesRViConfig::default()
+            };
+            let cfg_blk = BayesRViConfig {
+                block_gs_size: Some(b_size),
+                ..cfg_seq.clone()
+            };
+
+            let seq = bayesr_vi_dense_dispatch(
+                BayesRSolver::Vi,
+                &m_sub_dense,
+                &y_sub,
+                &x_sub,
+                1,
+                &cfg_seq,
+            )
+            .expect("expanded dense seq");
+
+            let exp_gram_bytes = estimate_block_gram_bytes(p_bed, b_size, Some(block_rows));
+
+            // Fused 2-bit packed path (direct PackedBayesBackend, no predecode).
+            let mut src_fused = BayesPackedSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp: bps,
+            };
+            let mut backend_fused = PackedBayesBackend::new(
+                &mut src_fused,
+                n_total,
+                p_bed,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                None,
+                &sample_idx,
+                Some(block_rows),
+                Some(&pool),
+            )
+            .expect("packed fused backend");
+            let fused_res =
+                bayesr_vi_core_impl(&mut backend_fused, None, &y_sub, &x_sub, 1, &cfg_blk)
+                    .expect("expanded packed fused");
+            assert_eq!(fused_res.gram_cache_bytes, exp_gram_bytes);
+
+            // Non-fused for_each_block path (disables fused 2-bit, still exercises parallel hot path).
+            let mut src_nonfused = BayesPackedSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp: bps,
+            };
+            let mut backend_inner = PackedBayesBackend::new(
+                &mut src_nonfused,
+                n_total,
+                p_bed,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                None,
+                &sample_idx,
+                Some(block_rows),
+                Some(&pool),
+            )
+            .expect("packed nonfused backend");
+            let mut backend_nonfused = NonFusedWrapper {
+                inner: &mut backend_inner,
+            };
+            let nonfused_res =
+                bayesr_vi_core_impl(&mut backend_nonfused, None, &y_sub, &x_sub, 1, &cfg_blk)
+                    .expect("expanded packed nonfused");
+            assert_eq!(nonfused_res.gram_cache_bytes, exp_gram_bytes);
+
+            for (tag, other) in [("fused", &fused_res), ("nonfused", &nonfused_res)] {
+                let max_beta_diff = seq
+                    .beta
+                    .iter()
+                    .zip(other.beta.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    max_beta_diff < 1e-10,
+                    "19 expanded packed {tag}: max_beta_diff={max_beta_diff:.3e}"
+                );
+                assert_eq!(other.full_sweeps, seq.full_sweeps);
+            }
+
+            // Also verify packed block_rows=1 cleanly falls back to sequential CAVI (effective_b < 2).
+            let mut src_br1 = BayesPackedSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp: bps,
+            };
+            let mut backend_br1 = PackedBayesBackend::new(
+                &mut src_br1,
+                n_total,
+                p_bed,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                None,
+                &sample_idx[..32],
+                Some(1),
+                Some(&pool),
+            )
+            .expect("packed br1 backend");
+            let br1_res = bayesr_vi_core_impl(
+                &mut backend_br1,
+                None,
+                &y_sub[..32],
+                &x_sub[..32],
+                1,
+                &BayesRViConfig {
+                    max_iter: 5,
+                    block_gs_size: Some(64),
+                    ..BayesRViConfig::default()
+                },
+            )
+            .expect("packed br1 fallback");
+            assert_eq!(br1_res.gram_cache_bytes, 0);
         }
     }
 }

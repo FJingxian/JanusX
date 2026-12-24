@@ -734,7 +734,7 @@ fn build_rrblup_source<'a>(
         })
     } else {
         let window_mb = rrblup_stream_window_mb(n_samples, block_rows);
-        let matrix = WindowedBedMatrix::open_pread(prefix, window_mb)?;
+        let matrix = WindowedBedMatrix::open(prefix, window_mb)?;
         Ok(RrblupPcgSource::Windowed {
             matrix,
             bytes_per_snp,
@@ -11443,7 +11443,7 @@ fn rrblup_dual_fused_pcg_cpu_batch_solve_with_meta(
     let padded_n = bytes_per_snp.saturating_mul(4);
     let dual_row_step = fused_2bit_packed_row_step(row_step, bytes_per_snp, m);
     let window_mb = rrblup_stream_window_mb(n_samples, dual_row_step);
-    let mut matrix = WindowedBedMatrix::open_pread(prefix, window_mb)?;
+    let mut matrix = WindowedBedMatrix::open(prefix, window_mb)?;
     let n_threads = pool_ref
         .map_or_else(rayon::current_num_threads, |tp| tp.current_num_threads())
         .max(1);
@@ -12776,7 +12776,7 @@ fn rrblup_dual_fused_pcg_batch_solve_with_cap_meta(
     crate::bed2bit_gpu::build_standardized_luts_f32(row_flip, row_mean, row_inv_sd, &mut gpu_luts);
 
     let window_mb = rrblup_stream_window_mb(n_samples, dual_row_step);
-    let mut matrix = WindowedBedMatrix::open_pread(prefix, window_mb)?;
+    let mut matrix = WindowedBedMatrix::open(prefix, window_mb)?;
     let cache_enabled = crate::bed2bit_gpu::resident_cache_enabled()
         && crate::bed2bit_gpu::has_active_shared_gpu_resident_cache_scope();
     let source_fp_owned = if cache_enabled {
@@ -16048,7 +16048,7 @@ pub fn rrblup_standardized_grm_from_source<'py>(
         .detach(move || -> Result<Vec<f64>, String> {
             let mut matrix = if resident_packed.is_none() {
                 let window_mb = rrblup_stream_window_mb(n_samples, row_step).max(64);
-                let matrix = WindowedBedMatrix::open_pread(&source_prefix, window_mb)?;
+                let matrix = WindowedBedMatrix::open(&source_prefix, window_mb)?;
                 if matrix.n_samples_full() != n_samples {
                     return Err(format!(
                         "rrBLUP GRM sample count mismatch: BED has {}, metadata says {n_samples}.",
@@ -19096,7 +19096,7 @@ mod tests {
 
         let _cache_scope = crate::bed2bit_gpu::SharedGpuResidentCacheScope::enter();
         let mut matrix =
-            WindowedBedMatrix::open_pread(prefix.to_str().unwrap(), 8).expect("open_pread");
+            WindowedBedMatrix::open(prefix.to_str().unwrap(), 8).expect("open");
         let source_fp = matrix
             .source_fingerprint()
             .expect("source_fingerprint")

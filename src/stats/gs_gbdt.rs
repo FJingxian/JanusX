@@ -2060,7 +2060,7 @@ pub fn gs_gbdt_cv_tune_bed_f64<'py>(
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(row_idx64);
-                let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
+                let mut matrix = WindowedBedMatrix::open(&bed_prefix, 64)?;
                 let m = row_idx.len();
                 let n = tr.len();
                 let mem_budget = resolve_gbdt_mem_budget_bytes(mem_budget_bytes)?;
@@ -2275,7 +2275,7 @@ pub fn gs_gbdt_fit_predict_bed_f64<'py>(
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(row_idx64);
-                let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
+                let mut matrix = WindowedBedMatrix::open(&bed_prefix, 64)?;
                 let m = row_idx.len();
                 let n = tr.len();
                 let mem_budget = resolve_gbdt_mem_budget_bytes(mem_budget_bytes)?;
@@ -2569,7 +2569,7 @@ pub fn gs_gbdt_tune_and_fit_predict_bed_f64<'py>(
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(row_idx64);
-                let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
+                let mut matrix = WindowedBedMatrix::open(&bed_prefix, 64)?;
                 let m = row_idx.len();
                 let n = tr.len();
                 let mem_budget = resolve_gbdt_mem_budget_bytes(mem_budget_bytes)?;
@@ -2990,7 +2990,7 @@ pub fn gs_gbdt_fit_export_bed_f64<'py>(
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(row_idx64);
-                let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
+                let mut matrix = WindowedBedMatrix::open(&bed_prefix, 64)?;
                 let m = row_idx.len();
                 let n = tr.len();
                 let mem_budget = resolve_gbdt_mem_budget_bytes(mem_budget_bytes)?;

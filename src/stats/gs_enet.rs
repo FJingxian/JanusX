@@ -1363,7 +1363,7 @@ pub fn gs_enet_cv_tune_bed_f64<'py>(
                         }
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
+                let mut matrix = WindowedBedMatrix::open(&bed_prefix, 64)?;
                 let m = row_idx.len();
                 let n = tr.len();
 
@@ -1601,7 +1601,7 @@ pub fn gs_enet_fit_predict_bed_f64<'py>(
                         }
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
+                let mut matrix = WindowedBedMatrix::open(&bed_prefix, 64)?;
                 let m = row_idx.len();
                 let gpu_ctx = Bed2BitGpuContext::maybe_for_workload(m, n_samples_full, 1)
                     .ok()
@@ -2119,7 +2119,7 @@ pub fn gs_enet_tune_and_fit_predict_bed_f64<'py>(
                         }
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
+                let mut matrix = WindowedBedMatrix::open(&bed_prefix, 64)?;
                 let m = row_idx.len();
                 let n = tr.len();
                 let cap = resolve_enet_active_cap(active_cap, n, m)?;

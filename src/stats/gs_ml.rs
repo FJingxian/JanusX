@@ -2108,7 +2108,7 @@ pub(crate) fn gs_bed_extract_rows_stats_and_packed_u8<'py>(
 
     let (packed_flat, row_mean, row_inv_sd, out_bps) = py
         .detach(move || -> Result<(Vec<u8>, Vec<f64>, Vec<f64>, usize), String> {
-            let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
+            let mut matrix = WindowedBedMatrix::open(&bed_prefix, 64)?;
             let m_packed = matrix.n_source_snps();
             let bps_full = matrix.bytes_per_snp();
             let mut src_rows = Vec::with_capacity(m);
@@ -2289,7 +2289,7 @@ pub(crate) fn gs_bed_standardized_ztv_f64<'py>(
 
     let (beta_std, row_mean, row_inv_sd) = py
         .detach(move || -> Result<(Vec<f64>, Vec<f32>, Vec<f32>), String> {
-            let mut matrix = WindowedBedMatrix::open_pread(&bed_prefix, 64)?;
+            let mut matrix = WindowedBedMatrix::open(&bed_prefix, 64)?;
             let m_packed = matrix.n_source_snps();
             let bps_full = matrix.bytes_per_snp();
             let mut src_rows = Vec::with_capacity(m);

@@ -4205,7 +4205,7 @@ impl MflmmPreparedState {
                 ));
             }
         }
-        let mut matrix = WindowedBedMatrix::open_pread(bed_prefix, 64)?;
+        let mut matrix = WindowedBedMatrix::open(bed_prefix, 64)?;
         let m_total = matrix.n_source_snps();
         if m_total == 0 {
             return Err("mflmm found 0 SNPs in .bim/.pvar".to_string());
@@ -4916,7 +4916,7 @@ impl MflmmPreparedState {
             };
             let gpu_panel_stream_enabled = gpu_panel_arg.is_some();
 
-            let mut matrix = WindowedBedMatrix::open_pread(&self.bed_prefix, 64)?;
+            let mut matrix = WindowedBedMatrix::open(&self.bed_prefix, 64)?;
             let mut rel_indices: Vec<usize> = Vec::with_capacity(512);
             let mut row_scratch = vec![0.0_f32; n];
 

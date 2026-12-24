@@ -1652,7 +1652,7 @@ pub(crate) fn lm_stream_bed_additive_windowed_unified(
         }
     }
 
-    let mut bed_window = WindowedBedMatrix::open_lm_lmm(norm_prefix, mmap_window_mb)?;
+    let mut bed_window = WindowedBedMatrix::open(norm_prefix, mmap_window_mb)?;
     if bed_window.n_samples_full() != n_samples_full {
         return Err(format!(
             "BED/FAM sample count mismatch: window={}, fam={n_samples_full}",
@@ -2443,7 +2443,7 @@ fn lm_stream_bed_segments_compact_windowed_unified(
         }
     }
 
-    let mut bed_window = WindowedBedMatrix::open_lm_lmm(norm_prefix, mmap_window_mb)?;
+    let mut bed_window = WindowedBedMatrix::open(norm_prefix, mmap_window_mb)?;
     let bytes_per_snp = bed_window.bytes_per_snp();
     let n_snps = bed_window.n_source_snps();
     let mut bim_reader = BimChunkReader::open(norm_prefix)?;
@@ -2836,7 +2836,7 @@ pub(crate) fn lm_stream_bed_additive_prepared_unified(
         return Err("bytes_per_snp is zero".to_string());
     }
     let window_mb = mmap_window_mb.filter(|&v| v > 0).unwrap_or(64);
-    let mut bed_window = WindowedBedMatrix::open_lm_lmm(norm_prefix, window_mb)?;
+    let mut bed_window = WindowedBedMatrix::open(norm_prefix, window_mb)?;
     let n_snps = bed_window.n_source_snps();
     let source_rows = parse_index_vec_i64(row_idx64.as_slice(), n_snps, "row_indices")
         .map_err(|e| e.to_string())?;

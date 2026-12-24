@@ -8912,11 +8912,7 @@ pub fn splmm_assoc_pcg_bed_to_tsv_fused_approx<'py>(
 // ---------------------------------------------------------------------------
 // gload::GenotypeMatrix adapter for SplmmPreparedInput
 // ---------------------------------------------------------------------------
-// Zero-copy bridge: lets existing code paths call functions that expect a
-// UnifiedInput<G> without cloning the metadata vectors.  New modules should
-// construct a UnifiedInput<BedMmapMatrix> or UnifiedInput<PackedBedMatrix>
-// directly via gload::open_bed_mmap_unified() and pass that to
-// block-decode helpers.  Long-term SplmmPreparedInput should be retired.
+// Borrow the prepared matrix while adapting its metadata to UnifiedInput.
 
 /// Build a GlobalStats from a SplmmPreparedInput (clones vectors once).
 fn unified_stats_from_splmm_prepared(p: &SplmmPreparedInput) -> crate::gload::GlobalStats {

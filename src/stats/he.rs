@@ -3150,7 +3150,7 @@ pub(crate) fn he_variance_components_meta_stream_with_covariates(
         block_rows
     };
     let window_mb = he_stream_window_mb(window_rows, bytes_per_snp, mmap_window_mb);
-    let matrix = WindowedBedMatrix::open_pread(prefix, window_mb)?;
+    let matrix = WindowedBedMatrix::open(prefix, window_mb)?;
     let mut source = HeGrmSource::Windowed {
         matrix,
         bytes_per_snp,
@@ -5248,7 +5248,7 @@ pub fn he_pcg_bed_batch<'py>(
                 block_rows
             };
             let window_mb = he_stream_window_mb(window_rows, bytes_per_snp, mmap_window_mb);
-            let matrix = WindowedBedMatrix::open_pread(&prefix, window_mb)?;
+            let matrix = WindowedBedMatrix::open(&prefix, window_mb)?;
             let mut source = HeGrmSource::Windowed {
                 matrix,
                 bytes_per_snp,
@@ -5670,7 +5670,7 @@ mod tests {
         std::fs::write(&bed_path, &bed).expect("write bed");
 
         // Open via pread while BED is intact so total_rows() == 96 passes upfront validation.
-        let matrix = WindowedBedMatrix::open_pread(&prefix_str, 1).expect("open pread");
+        let matrix = WindowedBedMatrix::open(&prefix_str, 1).expect("open pread");
         // Truncate BED mid-file so chunk 0 succeeds and chunk 1 fails inside async producer.
         std::fs::OpenOptions::new()
             .write(true)
@@ -5794,7 +5794,7 @@ mod tests {
 
         // First windowed call populates shared GPU-resident cache when a GPU backend is active.
         let mut src_win1 = HeGrmSource::Windowed {
-            matrix: WindowedBedMatrix::open_pread(&prefix_str, 1).expect("open pread 1"),
+            matrix: WindowedBedMatrix::open(&prefix_str, 1).expect("open pread 1"),
             bytes_per_snp: bps,
         };
         let mut out_win1 = vec![0.0_f32; n_out * n_rhs];
@@ -5826,7 +5826,7 @@ mod tests {
 
         // Second windowed call reuses cached GPU matrix and produces matching results.
         let mut src_win2 = HeGrmSource::Windowed {
-            matrix: WindowedBedMatrix::open_pread(&prefix_str, 1).expect("open pread 2"),
+            matrix: WindowedBedMatrix::open(&prefix_str, 1).expect("open pread 2"),
             bytes_per_snp: bps,
         };
         let mut out_win2 = vec![0.0_f32; n_out * n_rhs];
@@ -5899,7 +5899,7 @@ mod tests {
 
         // Standalone HE call outside any outer GS scope must release its temporary GPU cache on return.
         let mut src_standalone = HeGrmSource::Windowed {
-            matrix: WindowedBedMatrix::open_pread(&prefix_str, 1).expect("open pread standalone"),
+            matrix: WindowedBedMatrix::open(&prefix_str, 1).expect("open pread standalone"),
             bytes_per_snp: bps,
         };
         let row_maf: Vec<f32> = row_mean
@@ -6044,7 +6044,7 @@ mod tests {
 
         // 1. Hybrid partial-resident (128/256): populates cache on call 1, reuses exact Arc on call 2.
         let mut src_hyb1 = HeGrmSource::Windowed {
-            matrix: WindowedBedMatrix::open_pread(&prefix_str, 1).expect("open pread hyb1"),
+            matrix: WindowedBedMatrix::open(&prefix_str, 1).expect("open pread hyb1"),
             bytes_per_snp: bps,
         };
         let mut out_hyb1 = vec![0.0_f32; n_out * n_rhs];
@@ -6109,7 +6109,7 @@ mod tests {
         }
 
         let mut src_hyb2 = HeGrmSource::Windowed {
-            matrix: WindowedBedMatrix::open_pread(&prefix_str, 1).expect("open pread hyb2"),
+            matrix: WindowedBedMatrix::open(&prefix_str, 1).expect("open pread hyb2"),
             bytes_per_snp: bps,
         };
         let mut out_hyb2 = vec![0.0_f32; n_out * n_rhs];
@@ -6173,7 +6173,7 @@ mod tests {
 
         // 2. Pure streaming (cap=Some(0)) must evict cached prefix and match reference.
         let mut src_stream = HeGrmSource::Windowed {
-            matrix: WindowedBedMatrix::open_pread(&prefix_str, 1).expect("open pread stream"),
+            matrix: WindowedBedMatrix::open(&prefix_str, 1).expect("open pread stream"),
             bytes_per_snp: bps,
         };
         let mut out_stream = vec![0.0_f32; n_out * n_rhs];

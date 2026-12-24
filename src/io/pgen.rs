@@ -289,27 +289,9 @@ pub(crate) struct PgenReader {
     current_categories: Vec<u8>,
     record_buf: Vec<u8>,
     scratch_packed: Vec<u8>,
-    preload_nocache: bool,
 }
 
 impl PgenReader {
-    pub(crate) fn open(
-        path: &Path,
-        n_samples: usize,
-        n_variants_expected: usize,
-    ) -> Result<Self, String> {
-        Self::open_with_options(path, n_samples, n_variants_expected, false)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn open_for_preload(
-        path: &Path,
-        n_samples: usize,
-        n_variants_expected: usize,
-    ) -> Result<Self, String> {
-        Self::open_with_options(path, n_samples, n_variants_expected, true)
-    }
-
     pub(crate) fn open_from_memory(
         path: &Path,
         bytes: Arc<Vec<u8>>,
@@ -323,25 +305,19 @@ impl PgenReader {
             file_size,
             n_samples,
             n_variants_expected,
-            false,
         )
     }
 
-    fn open_with_options(
+    pub(crate) fn open(
         path: &Path,
         n_samples: usize,
         n_variants_expected: usize,
-        preload_nocache: bool,
     ) -> Result<Self, String> {
         if n_samples == 0 || n_variants_expected == 0 {
             return Err("PGEN input contains zero samples or variants".to_string());
         }
         let raw_file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        if preload_nocache {
-            crate::gload::hint_file_nocache(&raw_file);
-        } else {
-            crate::gload::hint_file_sequential(&raw_file);
-        }
+        crate::gload::hint_file_sequential(&raw_file);
         let file_size = raw_file
             .metadata()
             .map_err(|e| format!("stat {}: {e}", path.display()))?
@@ -355,7 +331,6 @@ impl PgenReader {
             file_size,
             n_samples,
             n_variants_expected,
-            preload_nocache,
         )
     }
 
@@ -365,7 +340,6 @@ impl PgenReader {
         file_size: u64,
         n_samples: usize,
         n_variants_expected: usize,
-        preload_nocache: bool,
     ) -> Result<Self, String> {
         if n_samples == 0 || n_variants_expected == 0 {
             return Err("PGEN input contains zero samples or variants".to_string());
@@ -579,7 +553,6 @@ impl PgenReader {
             current_categories: vec![0u8; bytes_per_variant],
             record_buf: Vec::new(),
             scratch_packed: vec![0u8; bytes_per_variant],
-            preload_nocache,
         };
         match out.mode {
             StorageMode::BedCompat => {}
@@ -1226,23 +1199,6 @@ impl PgenReader {
             }
             self.block_records_lead = start;
             self.block_records_len = block_bytes;
-        } else if self.preload_nocache && block_bytes > 0 {
-            const PAGE_ALIGN: u64 = 16 * 1024;
-            let aligned_start = block_data_offset & !(PAGE_ALIGN - 1);
-            let raw_end = block_data_offset.saturating_add(block_bytes as u64);
-            let aligned_end = raw_end
-                .div_ceil(PAGE_ALIGN)
-                .saturating_mul(PAGE_ALIGN)
-                .min(self.file_size);
-            let read_len = (aligned_end - aligned_start) as usize;
-            let lead = (block_data_offset - aligned_start) as usize;
-            self.block_records.resize(read_len, 0);
-            self.source
-                .read_exact_at(&mut self.block_records[..read_len], aligned_start)
-                .map_err(|e| format!("read {} variant block payload: {e}", self.path.display()))?;
-            self.block_records_lead = lead;
-            self.block_records_len = block_bytes;
-            self.source.advise_dontneed(aligned_start, read_len as u64);
         } else {
             // On Windows FileExt::seek_read also changes the file cursor.
             // Positioned metadata or sparse reads can invalidate this offset.

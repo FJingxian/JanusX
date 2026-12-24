@@ -1305,7 +1305,7 @@ where
         crate::pgen::count_pgen_variants(bed_prefix, n_samples_full)?
     } else {
         let window_mb = mmap_window_mb.filter(|&v| v > 0).unwrap_or(64);
-        let window = WindowedBedMatrix::open_lm_lmm(bed_prefix, window_mb)?;
+        let window = WindowedBedMatrix::open(bed_prefix, window_mb)?;
         let count = window.n_source_snps();
         bed_window = Some(window);
         count

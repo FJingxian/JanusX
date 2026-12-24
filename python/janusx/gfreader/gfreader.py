@@ -23,6 +23,7 @@ from janusx._plink import (
 from janusx.janusx import (
     BedChunkReader,
     HmpChunkReader,
+    PgenChunkReader as _PgenChunkReader,
     TxtChunkReader,
     convert_genotypes,
     count_hmp_snps,
@@ -64,11 +65,6 @@ try:
 except Exception:
     _prepare_bed_logic_meta_selected = None
 try:
-    from janusx.janusx import PgenChunkReader as _PgenChunkReader
-except Exception:
-    _PgenChunkReader = None
-
-try:
     from janusx.script._common.progress import build_rich_progress as _build_rich_progress
 except Exception:
     _build_rich_progress = None
@@ -80,7 +76,6 @@ from janusx.script._common.grmio import (
 )
 from janusx.script._common.cache_lock import cache_generation_lock
 
-_WARNED_BED_MODEL_FALLBACK = False
 _GENO_CACHE_ENV = "JANUSX_CACHE_DIR"
 _WARNED_CACHE_FALLBACK_KEYS: set[str] = set()
 
@@ -213,26 +208,13 @@ def prepare_bed_2bit_packed(
             "prepare_bed_2bit_packed is unavailable in Rust extension. "
             "Please rebuild/install JanusX."
         )
-    try:
-        return _prepare_bed_2bit_packed(
-            str(prefix),
-            maf_threshold=float(maf_threshold),
-            max_missing_rate=float(max_missing_rate),
-            het_threshold=float(het_threshold),
-            snps_only=bool(snps_only),
-        )
-    except TypeError as ex:
-        # Backward compatibility with older extension builds that don't expose
-        # het_threshold in prepare_bed_2bit_packed.
-        msg = str(ex).lower()
-        if ("keyword" not in msg) and ("argument" not in msg) and ("unexpected" not in msg):
-            raise
-        return _prepare_bed_2bit_packed(
-            str(prefix),
-            maf_threshold=float(maf_threshold),
-            max_missing_rate=float(max_missing_rate),
-            snps_only=bool(snps_only),
-        )
+    return _prepare_bed_2bit_packed(
+        str(prefix),
+        maf_threshold=float(maf_threshold),
+        max_missing_rate=float(max_missing_rate),
+        het_threshold=float(het_threshold),
+        snps_only=bool(snps_only),
+    )
 
 
 def prepare_bed_logic_meta_selected(
@@ -774,30 +756,12 @@ def _vcf_cache_prefix(
     prefix: str,
     snps_only: bool = True,
     *,
-    maf: Union[float, None] = None,
-    missing_rate: Union[float, None] = None,
     cache_dir: Union[str, None] = None,
-    source_path: Union[str, None] = None,
+    source_path: str,
 ) -> str:
-    """
-    VCF->PLINK cache prefix.
-    Keep source-cache independent from runtime maf/missing filters, while
-    disambiguating source path, format, SNP-only mode, and cache policy.
-    """
-    mode_tag = ".snp1" if bool(snps_only) else ".snp0"
-    _ = maf
-    _ = missing_rate
-    base = f"{_cache_prefix(prefix, cache_dir=cache_dir)}{mode_tag}"
-    if source_path is not None:
-        key = _source_cache_key(
-            source_path,
-            source_label="VCF",
-            snps_only=bool(snps_only),
-            preserve_phase=True,
-            cache_format="pgen",
-        )
-        return f"{base}.{key}"
-    return base
+    return _cli_source_cache_prefix(
+        prefix, source_path, source_label="VCF", snps_only=snps_only, cache_dir=cache_dir
+    )
 
 
 def _cli_source_cache_prefix(
@@ -1231,27 +1195,6 @@ def _resolve_input(path_or_prefix: str, force_kind: Union[str, None] = None):
     return "unknown", prefix, None
 
 
-def _ensure_plink_cache_at(
-    cache_prefix: str,
-    prefix: str,
-    vcf_path: str,
-    *,
-    snps_only: bool = True,
-    maf: Union[float, None] = None,
-    missing_rate: Union[float, None] = None,
-    het: Union[float, None] = None,
-    threads: int = 0,
-) -> str:
-    return _ensure_plink_cache_from_source_at(
-        cache_prefix,
-        prefix,
-        vcf_path,
-        source_label="VCF",
-        snps_only=snps_only,
-        threads=threads,
-    )
-
-
 def _convert_genotypes_pgen_cache(
     source_path: str,
     cache_prefix: str,
@@ -1457,65 +1400,10 @@ def _ensure_plink_cache(
     vcf_path: str,
     *,
     snps_only: bool = True,
-    maf: Union[float, None] = None,
-    missing_rate: Union[float, None] = None,
-    het: Union[float, None] = None,
 ) -> str:
-    candidates, fallback_dir = _genotype_cache_prefix_candidates(
-        prefix,
-        vcf_path,
-        source_label="VCF",
-        snps_only=bool(snps_only),
-        create_auto_dir=True,
+    return _ensure_plink_cache_for_cli_source(
+        prefix, vcf_path, source_label="VCF", snps_only=snps_only
     )
-    primary = candidates[0]
-    fallback = candidates[1] if len(candidates) > 1 else None
-
-    # If source-side cache directory is not writable, prefer fallback cache dir.
-    if fallback is not None and not _dir_is_writable(os.path.dirname(primary) or "."):
-        _warn_cache_once(
-            f"vcf:{prefix}:{fallback_dir}",
-            _genotype_cache_fallback_message(
-                os.path.dirname(primary) or ".",
-                str(fallback_dir),
-            ),
-        )
-        return _ensure_plink_cache_at(
-            fallback,
-            prefix,
-            vcf_path,
-            snps_only=bool(snps_only),
-            maf=maf,
-            missing_rate=missing_rate,
-            het=het,
-        )
-
-    try:
-        return _ensure_plink_cache_at(
-            primary,
-            prefix,
-            vcf_path,
-            snps_only=bool(snps_only),
-            maf=maf,
-            missing_rate=missing_rate,
-            het=het,
-        )
-    except Exception as ex:
-        if fallback is None or (fallback == primary) or (not _looks_like_permission_error(ex)):
-            raise
-        _warn_cache_once(
-            f"vcf-perm:{prefix}:{fallback_dir}",
-            _genotype_cache_permission_retry_message(primary, str(fallback_dir)),
-        )
-        return _ensure_plink_cache_at(
-            fallback,
-            prefix,
-            vcf_path,
-            snps_only=bool(snps_only),
-            maf=maf,
-            missing_rate=missing_rate,
-            het=het,
-        )
 
 
 def _ensure_plink_cache_for_cli_source(
@@ -1622,7 +1510,7 @@ def prepare_cli_input_cache(
 ) -> str:
     """
     Normalize CLI genotype input to cache-backed paths:
-      - VCF/HMP -> PLINK BED prefix cache
+      - VCF/HMP -> compressed PGEN cache
       - TXT     -> NPY cache path (default) or PLINK BED prefix cache
       - others  -> unchanged
     """
@@ -1855,60 +1743,47 @@ def _count_plink_bim_rows(prefix: str) -> int:
     if resolved is None:
         raise FileNotFoundError(f"Cannot resolve PLINK variant metadata for {prefix}")
     kind, plink_prefix = resolved
-    if kind == "pfile" and _PgenChunkReader is not None:
+    if kind == "pfile":
         # PGEN stores the variant count in its binary header.  Use the native
         # reader directly so corrupt PGEN headers fail immediately instead of
         # silently falling back to PVAR row counting.
         reader = _PgenChunkReader(prefix=plink_prefix)
         return int(reader.n_snps)
-    variant_path = (
-        pvar_path_for_prefix(plink_prefix)
-        if kind == "pfile"
-        else f"{plink_prefix}.bim"
-    )
+    variant_path = f"{plink_prefix}.bim"
     n_snps = 0
-    lower_path = variant_path.lower()
-    if not lower_path.endswith((".gz", ".zst")):
-        # Count LF-delimited ASCII rows in bulk. Other line endings, Unicode
-        # whitespace, comments, and potentially blank rows use the text parser.
-        fast_ok = True
-        last_byte = b""
-        with open(variant_path, "rb") as fh:
-            while True:
-                chunk = fh.read(4 * 1024 * 1024)
-                if not chunk:
-                    break
-                if (
-                    not chunk.isascii()
-                    or b"\r" in chunk
-                    or b"#" in chunk
-                    or b"\n\n" in chunk
-                    or _PLINK_INDENTED_LINE.search(chunk) is not None
-                    or (last_byte in (b"", b"\n") and chunk[0] in _PLINK_LINE_WHITESPACE)
-                ):
-                    fast_ok = False
-                    break
-                n_snps += chunk.count(b"\n")
-                last_byte = chunk[-1:]
-        if fast_ok:
-            if last_byte not in (b"", b"\n"):
-                n_snps += 1
-        else:
-            n_snps = 0
-            with open_text_auto(variant_path, errors="replace") as handle:
-                for line in handle:
-                    row = line.strip()
-                    if row and not row.startswith("#"):
-                        n_snps += 1
+    # Count LF-delimited ASCII rows in bulk. Other line endings, Unicode
+    # whitespace, comments, and potentially blank rows use the text parser.
+    fast_ok = True
+    last_byte = b""
+    with open(variant_path, "rb") as fh:
+        while True:
+            chunk = fh.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            if (
+                not chunk.isascii()
+                or b"\r" in chunk
+                or b"#" in chunk
+                or b"\n\n" in chunk
+                or _PLINK_INDENTED_LINE.search(chunk) is not None
+                or (last_byte in (b"", b"\n") and chunk[0] in _PLINK_LINE_WHITESPACE)
+            ):
+                fast_ok = False
+                break
+            n_snps += chunk.count(b"\n")
+            last_byte = chunk[-1:]
+    if fast_ok:
+        if last_byte not in (b"", b"\n"):
+            n_snps += 1
     else:
+        n_snps = 0
         with open_text_auto(variant_path, errors="replace") as handle:
             for line in handle:
                 row = line.strip()
                 if row and not row.startswith("#"):
                     n_snps += 1
     if n_snps <= 0:
-        label = "PVAR" if lower_path.endswith((".pvar", ".pvar.zst")) else "BIM"
-        raise ValueError(f"{label} contains zero variants: {variant_path}")
+        raise ValueError(f"BIM contains zero variants: {variant_path}")
     return n_snps
 
 
@@ -2046,7 +1921,6 @@ def bed_chunk_reader(
         prediction-cohort MAF flipping. Intended for loaded-model inference.
     """
     _validate_additive_model(model)
-    global _WARNED_BED_MODEL_FALLBACK
     base_kwargs = dict(
         prefix=prefix,
         maf_threshold=float(maf),
@@ -2066,8 +1940,7 @@ def bed_chunk_reader(
         preserve_alt_orientation=bool(preserve_alt_orientation),
     )
     can_stream_pgen = (
-        _PgenChunkReader is not None
-        and _is_pgen_prefix(prefix)
+        _is_pgen_prefix(prefix)
         and snp_range is None
         and snp_indices is None
         and bim_range is None
@@ -2090,61 +1963,8 @@ def bed_chunk_reader(
             het_threshold=float(het),
             preserve_alt_orientation=bool(preserve_alt_orientation),
         )
-        while True:
-            out = reader.next_chunk(chunk_size)
-            if out is None:
-                break
-            geno, sites = out
-            yield np.asarray(geno, dtype=np.float32), sites
-        return
-    try:
-        reader = BedChunkReader(
-            **base_kwargs,
-            model=model,
-            het_threshold=float(het),
-        )
-    except TypeError:
-        # Backward-compat for older compiled extensions that do not yet
-        # expose model/het_threshold in BedChunkReader.
-        if (snp_sites is not None) and len(snp_sites) > 0:
-            raise RuntimeError(
-                "BedChunkReader extension does not support snp_sites selection. "
-                "Please rebuild/reinstall janusx Rust extension."
-            )
-        if chr_keys is not None or bp_min is not None or bp_max is not None or ranges:
-            raise RuntimeError(
-                "BedChunkReader extension does not support chr/bp/ranges filtering. "
-                "Please rebuild/reinstall janusx Rust extension."
-            )
-        if (str(model).strip().lower() != "add") or (abs(float(het) - 1.0) > 1e-12):
-            raise RuntimeError(
-                "BedChunkReader extension does not support model/het_threshold filtering. "
-                "Please rebuild/reinstall janusx Rust extension."
-            )
-        if bool(preserve_alt_orientation):
-            raise RuntimeError(
-                "BedChunkReader extension does not support preserve_alt_orientation. "
-                "Please rebuild/reinstall janusx Rust extension."
-            )
-        legacy_kwargs = dict(base_kwargs)
-        # Older extensions may not support snp_sites.
-        legacy_kwargs.pop("snp_sites", None)
-        legacy_kwargs.pop("chr_keys", None)
-        legacy_kwargs.pop("bp_min", None)
-        legacy_kwargs.pop("bp_max", None)
-        legacy_kwargs.pop("ranges", None)
-        legacy_kwargs.pop("preserve_alt_orientation", None)
-        reader = BedChunkReader(**legacy_kwargs)
-        if not _WARNED_BED_MODEL_FALLBACK:
-            warnings.warn(
-                (
-                    "BedChunkReader extension is in legacy compatibility mode; "
-                    "please rebuild/reinstall janusx Rust extension."
-                ),
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            _WARNED_BED_MODEL_FALLBACK = True
+    else:
+        reader = BedChunkReader(**base_kwargs, model=model, het_threshold=float(het))
 
     while True:
         out = reader.next_chunk(chunk_size)
@@ -2340,8 +2160,8 @@ def load_genotype_chunks(
 
     It works for:
       - PLINK BED/BIM/FAM (SNP-major, on-disk)
-      - VCF / VCF.GZ (converted once to cached PLINK BED/BIM/FAM: ~prefix.*)
-      - HMP / HMP.GZ (prefer cached PLINK BED/BIM/FAM; fallback direct HMP streaming)
+      - VCF / VCF.GZ (converted once to a signed PGEN cache)
+      - HMP / HMP.GZ (cached PGEN, with direct streaming for unselected reads on storage errors)
       - Numeric TXT matrix (converted once to cached NPY: ~prefix.npy)
       - FILE NPY/BIN matrix (read directly from prefix.npy or prefix.bin)
 
@@ -2427,6 +2247,30 @@ def load_genotype_chunks(
     _validate_additive_model(model)
     chunk_size = int(chunk_size)
     kind, prefix, src_path = _resolve_input(path_or_prefix, force_kind=force_kind)
+
+    def _iter_plink(reader_prefix: str):
+        yield from bed_chunk_reader(
+            reader_prefix,
+            chunk_size=chunk_size,
+            maf=maf,
+            missing_rate=missing_rate,
+            impute=impute,
+            model=model,
+            het=het,
+            snp_range=snp_range,
+            snp_indices=snp_indices,
+            bim_range=bim_range,
+            snp_sites=snp_sites,
+            chr_keys=chr_keys,
+            bp_min=bp_min,
+            bp_max=bp_max,
+            ranges=ranges,
+            sample_ids=sample_ids,
+            sample_indices=sample_indices,
+            mmap_window_mb=mmap_window_mb,
+            preserve_alt_orientation=bool(preserve_alt_orientation),
+        )
+
     # 1) Resolve caches and dispatch
     if kind == "vcf":
         if src_path is None:
@@ -2435,37 +2279,11 @@ def load_genotype_chunks(
             prefix,
             src_path,
             snps_only=bool(snps_only),
-            maf=float(maf),
-            missing_rate=float(missing_rate),
-            het=float(het),
         )
-
-        def _iter_cached_bed():
-            yield from bed_chunk_reader(
-                cache_prefix,
-                chunk_size=chunk_size,
-                maf=maf,
-                missing_rate=missing_rate,
-                impute=impute,
-                model=model,
-                het=het,
-                snp_range=snp_range,
-                snp_indices=snp_indices,
-                bim_range=bim_range,
-                snp_sites=snp_sites,
-                chr_keys=chr_keys,
-                bp_min=bp_min,
-                bp_max=bp_max,
-                ranges=ranges,
-                sample_ids=sample_ids,
-                sample_indices=sample_indices,
-                mmap_window_mb=mmap_window_mb,
-                preserve_alt_orientation=bool(preserve_alt_orientation),
-            )
 
         yielded_any = False
         try:
-            for item in _iter_cached_bed():
+            for item in _iter_plink(cache_prefix):
                 yielded_any = True
                 yield item
         except Exception as ex:
@@ -2487,35 +2305,12 @@ def load_genotype_chunks(
                 prefix,
                 src_path,
                 snps_only=bool(snps_only),
-                maf=float(maf),
-                missing_rate=float(missing_rate),
-                het=float(het),
             )
-            yield from _iter_cached_bed()
+            yield from _iter_plink(cache_prefix)
         return
 
     if kind == "plink":
-        yield from bed_chunk_reader(
-            prefix,
-            chunk_size=chunk_size,
-            maf=maf,
-            missing_rate=missing_rate,
-            impute=impute,
-            model=model,
-            het=het,
-            snp_range=snp_range,
-            snp_indices=snp_indices,
-            bim_range=bim_range,
-            snp_sites=snp_sites,
-            chr_keys=chr_keys,
-            bp_min=bp_min,
-            bp_max=bp_max,
-            ranges=ranges,
-            sample_ids=sample_ids,
-            sample_indices=sample_indices,
-            mmap_window_mb=mmap_window_mb,
-            preserve_alt_orientation=bool(preserve_alt_orientation),
-        )
+        yield from _iter_plink(prefix)
         return
 
     if kind == "hmp":
@@ -2534,31 +2329,8 @@ def load_genotype_chunks(
                 snps_only=bool(snps_only),
             )
 
-            def _iter_cached_hmp_bed():
-                yield from bed_chunk_reader(
-                    cache_prefix,
-                    chunk_size=chunk_size,
-                    maf=maf,
-                    missing_rate=missing_rate,
-                    impute=impute,
-                    model=model,
-                    het=het,
-                    snp_range=snp_range,
-                    snp_indices=snp_indices,
-                    bim_range=bim_range,
-                    snp_sites=snp_sites,
-                    chr_keys=chr_keys,
-                    bp_min=bp_min,
-                    bp_max=bp_max,
-                    ranges=ranges,
-                    sample_ids=sample_ids,
-                    sample_indices=sample_indices,
-                    mmap_window_mb=mmap_window_mb,
-                    preserve_alt_orientation=bool(preserve_alt_orientation),
-                )
-
             try:
-                for item in _iter_cached_hmp_bed():
+                for item in _iter_plink(cache_prefix):
                     yielded_any = True
                     yield item
             except Exception as ex:
@@ -2579,7 +2351,7 @@ def load_genotype_chunks(
                     source_label="HMP",
                     snps_only=bool(snps_only),
                 )
-                for item in _iter_cached_hmp_bed():
+                for item in _iter_plink(cache_prefix):
                     yielded_any = True
                     yield item
             return
@@ -2605,47 +2377,6 @@ def load_genotype_chunks(
                 stacklevel=2,
             )
 
-        mode_flags = int(snp_range is not None) + int(snp_indices is not None) + int(bim_range is not None) + int(snp_sites is not None)
-        if mode_flags > 1:
-            raise ValueError(
-                "Provide only one of snp_range, snp_indices, bim_range, or snp_sites."
-            )
-
-        if snp_range is not None:
-            if len(snp_range) != 2:
-                raise ValueError("snp_range must be (start, end).")
-            _start = int(snp_range[0])
-            _end = int(snp_range[1])
-            if _start < 0 or _end <= _start:
-                raise ValueError("invalid snp_range: start must be >=0 and end>start.")
-        else:
-            _start = 0
-            _end = 0
-
-        index_set = None
-        if snp_indices is not None:
-            index_set = set(int(i) for i in snp_indices)
-            if len(index_set) == 0:
-                raise ValueError("snp_indices is empty.")
-
-        site_set = None
-        if snp_sites is not None:
-            site_set = set((str(c), int(p)) for c, p in snp_sites)
-            if len(site_set) == 0:
-                raise ValueError("snp_sites is empty.")
-
-        range_chrom = None
-        range_start = None
-        range_end = None
-        if bim_range is not None:
-            if len(bim_range) != 3:
-                raise ValueError("bim_range must be (chrom, start_pos, end_pos).")
-            range_chrom = str(bim_range[0])
-            range_start = int(bim_range[1])
-            range_end = int(bim_range[2])
-            if range_start > range_end:
-                raise ValueError("bim_range start > end.")
-
         reader = HmpChunkReader(
             src_path,
             float(maf),
@@ -2657,38 +2388,12 @@ def load_genotype_chunks(
             float(het),
             preserve_alt_orientation=bool(preserve_alt_orientation),
         )
-        row0 = 0
         while True:
             out = reader.next_chunk(chunk_size)
             if out is None:
                 break
             geno, sites = out
-            geno_np = np.asarray(geno, dtype=np.float32)
-            sites_list = list(sites)
-            n_rows = int(geno_np.shape[0])
-            if mode_flags > 0:
-                keep_idx: list[int] = []
-                for i, s in enumerate(sites_list):
-                    ridx = row0 + i
-                    keep = True
-                    if snp_range is not None:
-                        keep = (_start <= ridx < _end)
-                    elif index_set is not None:
-                        keep = (ridx in index_set)
-                    elif (range_chrom is not None) and (range_start is not None) and (range_end is not None):
-                        keep = (str(s.chrom) == range_chrom) and (int(s.pos) >= range_start) and (int(s.pos) <= range_end)
-                    elif site_set is not None:
-                        keep = ((str(s.chrom), int(s.pos)) in site_set)
-                    if keep:
-                        keep_idx.append(i)
-                row0 += n_rows
-                if len(keep_idx) == 0:
-                    continue
-                geno_np = np.asarray(geno_np[keep_idx, :], dtype=np.float32)
-                sites_list = [sites_list[i] for i in keep_idx]
-            else:
-                row0 += n_rows
-            yield geno_np, sites_list
+            yield np.asarray(geno, dtype=np.float32), list(sites)
         return
 
     if kind in ("txt", "npy", "bin"):
@@ -2758,8 +2463,8 @@ def inspect_genotype_file(
         - For PLINK BED: exact count from BED/BIM metadata.
         - For PLINK 2 PGEN: exact count from the PGEN header; PVAR rows are
           validated as they are consumed.
-        - For VCF     : count from cached PLINK BIM after conversion.
-        - For HMP     : count from cached PLINK BIM when cache path is available;
+        - For VCF     : count from cached PGEN header after conversion.
+        - For HMP     : count from cached PGEN header when cache path is available;
                         otherwise direct HMP row count.
         - For TXT     : matrix row count from cached NPY metadata.
         - For NPY/BIN : matrix row count from matrix header metadata.
@@ -2782,9 +2487,6 @@ def inspect_genotype_file(
             prefix,
             src_path,
             snps_only=bool(snps_only),
-            maf=float(maf),
-            missing_rate=float(missing_rate),
-            het=float(het),
         )
         try:
             return _read_plink_fam_sample_ids(cache_prefix), _count_plink_bim_rows(
@@ -2806,9 +2508,6 @@ def inspect_genotype_file(
                 prefix,
                 src_path,
                 snps_only=bool(snps_only),
-                maf=float(maf),
-                missing_rate=float(missing_rate),
-                het=float(het),
             )
             return _read_plink_fam_sample_ids(cache_prefix), _count_plink_bim_rows(
                 cache_prefix,

@@ -703,7 +703,6 @@ pub(crate) fn sample_indices_are_identity(indices: &[usize]) -> bool {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SampleSubsetPlan {
-    n_samples_full: usize,
     selected: Option<Vec<usize>>,
     excluded: Option<Vec<usize>>,
     identity: bool,
@@ -723,14 +722,12 @@ impl SampleSubsetPlan {
                 let selected = indices.to_vec();
                 let excluded = precompute_excluded_sample_indices(n_samples_full, indices);
                 Self {
-                    n_samples_full,
                     selected: Some(selected),
                     excluded,
                     identity: false,
                 }
             }
             _ => Self {
-                n_samples_full,
                 selected: None,
                 excluded: None,
                 identity: true,
@@ -741,14 +738,6 @@ impl SampleSubsetPlan {
     #[inline]
     pub(crate) fn is_identity(&self) -> bool {
         self.identity
-    }
-
-    #[inline]
-    pub(crate) fn n_selected(&self) -> usize {
-        self.selected
-            .as_ref()
-            .map(|indices| indices.len())
-            .unwrap_or(self.n_samples_full)
     }
 
     #[inline]
@@ -10082,7 +10071,7 @@ impl BedChunkReaderFromMeta {
                 .map(|v| v.ceil().max(1.0_f64) as usize)
             })
             .unwrap_or(128usize);
-        let matrix = WindowedBedMatrix::open_lm_lmm(&norm_prefix, window_mb)
+        let matrix = WindowedBedMatrix::open(&norm_prefix, window_mb)
             .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
         let decode_threads = core::parse_positive_env_usize(&[
             "JX_MLM_RUST_THREADS",
@@ -11278,6 +11267,7 @@ mod tests {
             source_stats[0].alternate_allele_frequency().unwrap()
         );
 
+        drop(source);
         fs::remove_dir_all(dir).expect("remove temporary PGEN directory");
     }
 

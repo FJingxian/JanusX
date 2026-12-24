@@ -1,10 +1,8 @@
 //! Unified genotype-loading abstraction.
 //!
-//! Two back-ends implement [`GenotypeMatrix`]:
-//! * [`BedMmapMatrix`] — the BED file is memory-mapped; genotype rows are
-//!   zero-copy slices into the mmap, indexed by source SNP position.
-//! * [`PackedBedMatrix`] — the filtered BED payload is owned in-memory
-//!   (`Arc<[u8]>`), packed contiguously across kept SNPs.
+//! GenotypeSource selects disk or resident BED/PGEN data. WindowedBedMatrix
+//! exposes it through GenotypeMatrix, while PackedBedSourceReader provides
+//! explicit block and sparse reads into caller-owned buffers.
 //!
 //! [`GlobalStats`] carries per-marker statistics (MAF / miss / flip) computed
 //! once at load time.  Together with a [`GenotypeMatrix`] they form a
@@ -21,9 +19,7 @@ use pyo3::prelude::*;
 use rayon::prelude::*;
 
 use crate::bedmath::{decode_mean_imputed_additive_packed_block_rows_f32, packed_byte_lut};
-use crate::decode::{decode_centered_block_packed_model_f32, PackedGeneticModel};
 use crate::gfcore;
-use crate::gstats::{compute_bed_filter_meta, BedFilterMetaMode};
 
 const BED_HEADER_LEN: usize = 3;
 
@@ -684,22 +680,7 @@ fn next_resident_owner_token() -> u64 {
 fn resolve_resident_source(prefix: &str) -> (bool, String, String) {
     let is_pgen = crate::pgen::path_uses_pgen(prefix);
     let kind = if is_pgen { "pgen" } else { "bed" };
-    let mut trimmed = prefix.trim().to_string();
-    let lower = trimmed.to_ascii_lowercase();
-    for suffix in [
-        ".pvar.zst",
-        ".pgen",
-        ".pvar",
-        ".psam",
-        ".bed",
-        ".bim",
-        ".fam",
-    ] {
-        if lower.ends_with(suffix) {
-            trimmed.truncate(trimmed.len().saturating_sub(suffix.len()));
-            break;
-        }
-    }
+    let trimmed = normalize_plink_prefix(prefix);
     let path = Path::new(&trimmed);
     let canon_prefix = if let Some(name) = path.file_name() {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
@@ -2010,7 +1991,7 @@ fn read_bed_source_block_values<T: crate::pgen::PgenDosageValue>(
 
 #[cfg(test)]
 mod packed_source_tests {
-    use super::{choose_lm_lmm_bed_pread, PackedBedSourceReader, WindowedBedMatrix};
+    use super::{PackedBedSourceReader, WindowedBedMatrix};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2042,6 +2023,7 @@ mod packed_source_tests {
         assert_eq!(reader.read_source_block(4, 1, &mut short).unwrap(), 0);
         assert!(reader.read_source_block(5, 1, &mut short).is_err());
 
+        drop(reader);
         fs::remove_dir_all(dir).expect("remove temporary BED directory");
     }
 
@@ -2160,20 +2142,12 @@ mod packed_source_tests {
             [0.0, 1.0, 2.0, -9.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         );
 
+        drop((reader, exclude_reader, stats_reader, float_reader, double_reader));
         fs::remove_dir_all(dir).expect("remove temporary BED directory");
     }
 
     #[test]
-    fn lm_lmm_pread_switch_defaults_on_and_accepts_explicit_disable() {
-        assert!(choose_lm_lmm_bed_pread(None));
-        assert!(choose_lm_lmm_bed_pread(Some("1")));
-        assert!(choose_lm_lmm_bed_pread(Some(" true ")));
-        assert!(!choose_lm_lmm_bed_pread(Some("0")));
-        assert!(!choose_lm_lmm_bed_pread(Some(" off ")));
-    }
-
-    #[test]
-    fn pread_window_returns_the_same_raw_rows_as_mmap_window() {
+    fn windowed_bed_matrix_returns_expected_dense_and_sparse_rows() {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock before unix epoch")
@@ -2192,27 +2166,14 @@ mod packed_source_tests {
         )
         .expect("write FAM fixture");
 
-        let mut mmap =
-            WindowedBedMatrix::open(prefix.to_str().unwrap(), 1).expect("open mmap BED window");
-        let mut pread = WindowedBedMatrix::open_pread(prefix.to_str().unwrap(), 1)
-            .expect("open positioned-read BED window");
-        assert_eq!(
-            mmap.read_source_range(1, 4).unwrap(),
-            pread.read_source_range(1, 4).unwrap()
-        );
-        let mut mmap_rows = Vec::new();
-        let mut pread_rows = Vec::new();
-        let mmap_block = mmap
-            .prepare_source_rows(&[0, 2, 3], &mut mmap_rows)
-            .unwrap()
-            .to_vec();
-        let pread_block = pread
-            .prepare_source_rows(&[0, 2, 3], &mut pread_rows)
-            .unwrap()
-            .to_vec();
-        assert_eq!(pread_rows, mmap_rows);
-        assert_eq!(pread_block, mmap_block);
+        let mut matrix = WindowedBedMatrix::open(prefix.to_str().unwrap(), 1).unwrap();
+        assert_eq!(matrix.read_source_range(1, 4).unwrap(), &[0x72, 0xB4, 0xA5]);
+        let mut rel = Vec::new();
+        let block = matrix.prepare_source_rows(&[0, 2, 3], &mut rel).unwrap();
+        let rows: Vec<u8> = rel.iter().map(|&idx| block[idx]).collect();
+        assert_eq!(rows, [0x31, 0xB4, 0xA5]);
 
+        drop(matrix);
         fs::remove_dir_all(dir).expect("remove temporary BED directory");
     }
 
@@ -2258,6 +2219,7 @@ mod packed_source_tests {
         matrix.clear_source_fingerprint_for_test();
         assert_eq!(matrix.source_fingerprint(), None);
 
+        drop((matrix, dup));
         fs::remove_dir_all(dir).expect("remove temporary BED directory");
     }
 
@@ -2288,18 +2250,8 @@ mod packed_source_tests {
 }
 
 // ---------------------------------------------------------------------------
-// WindowedBedMatrix — bounded mmap or positioned-read blocks for BED scans
+// File identity for disk-backed matrices
 // ---------------------------------------------------------------------------
-
-/// Retained for unit-test compatibility; sequential BED scans always use
-/// positioned reads (`pread`).
-#[allow(dead_code)]
-pub(crate) fn choose_lm_lmm_bed_pread(value: Option<&str>) -> bool {
-    !matches!(
-        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("0" | "false" | "no" | "off")
-    )
-}
 
 #[allow(dead_code)]
 #[cfg(windows)]
@@ -2414,18 +2366,6 @@ pub struct WindowedBedMatrix {
 
 #[allow(dead_code)]
 impl WindowedBedMatrix {
-    pub fn open(prefix: &str, mmap_window_mb: usize) -> Result<Self, String> {
-        Self::open_inner(prefix, mmap_window_mb)
-    }
-
-    pub fn open_pread(prefix: &str, window_mb: usize) -> Result<Self, String> {
-        Self::open_inner(prefix, window_mb)
-    }
-
-    pub fn open_lm_lmm(prefix: &str, window_mb: usize) -> Result<Self, String> {
-        Self::open_inner(prefix, window_mb)
-    }
-
     /// Returns `Some` for *any* resident entry (`ResidentPacked` or
     /// `ResidentPgen`), delegating to `GenotypeSource::resident_entry`. Note:
     /// differs from `PackedBedSourceReader::resident_packed_bed`, which returns
@@ -2435,7 +2375,7 @@ impl WindowedBedMatrix {
         self.inner.resident_entry()
     }
 
-    fn open_inner(prefix: &str, mmap_window_mb: usize) -> Result<Self, String> {
+    pub fn open(prefix: &str, mmap_window_mb: usize) -> Result<Self, String> {
         if mmap_window_mb == 0 {
             return Err("mmap_window_mb must be > 0".to_string());
         }
@@ -2577,56 +2517,6 @@ impl GenotypeMatrix for WindowedBedMatrix {
 }
 
 // ---------------------------------------------------------------------------
-// PackedBedMatrix
-// ---------------------------------------------------------------------------
-
-#[allow(dead_code)]
-pub struct PackedBedMatrix {
-    payload: Arc<[u8]>,
-    n_samples_full: usize,
-    bytes_per_snp: usize,
-}
-
-#[allow(dead_code)]
-impl PackedBedMatrix {
-    pub fn from_packed(payload: Arc<[u8]>, n_samples_full: usize) -> Result<Self, String> {
-        let bytes_per_snp = n_samples_full.div_ceil(4);
-        if payload.len() % bytes_per_snp != 0 {
-            return Err("packed payload length is not a multiple of bytes_per_snp".to_string());
-        }
-        Ok(Self {
-            payload,
-            n_samples_full,
-            bytes_per_snp,
-        })
-    }
-
-    pub fn n_markers_contiguous(&self) -> usize {
-        self.payload.len() / self.bytes_per_snp
-    }
-}
-
-impl GenotypeMatrix for PackedBedMatrix {
-    fn n_samples_full(&self) -> usize {
-        self.n_samples_full
-    }
-    fn bytes_per_snp(&self) -> usize {
-        self.bytes_per_snp
-    }
-
-    fn packed_flat(&self) -> &[u8] {
-        &self.payload
-    }
-
-    /// For PackedBedMatrix, the payload IS the contiguous kept-marker data,
-    /// so local_idx directly indexes into the payload.
-    fn source_row_bytes(&self, local_idx: usize) -> &[u8] {
-        let start = local_idx.saturating_mul(self.bytes_per_snp);
-        &self.payload[start..start.saturating_add(self.bytes_per_snp)]
-    }
-}
-
-// ---------------------------------------------------------------------------
 // UnifiedInput
 // ---------------------------------------------------------------------------
 
@@ -2722,42 +2612,6 @@ impl<G: GenotypeMatrix> UnifiedInput<G> {
 }
 
 // ---------------------------------------------------------------------------
-// Construction
-// ---------------------------------------------------------------------------
-
-#[allow(dead_code)]
-pub fn compute_global_stats_mmap(
-    prefix: &str,
-    maf_threshold: f32,
-    max_missing_rate: f32,
-    het_threshold: f32,
-    snps_only: bool,
-    sample_indices: Option<&[usize]>,
-    threads: usize,
-) -> Result<GlobalStats, String> {
-    let meta = compute_bed_filter_meta(
-        prefix,
-        maf_threshold,
-        max_missing_rate,
-        het_threshold,
-        snps_only,
-        sample_indices,
-        BedFilterMetaMode::FullDecodeMeta,
-        threads,
-    )?;
-    Ok(GlobalStats {
-        maf: meta.maf,
-        miss: meta.miss,
-        row_flip: meta.row_flip,
-        row_source_indices: meta.row_source_indices,
-        site_keep: meta.site_keep,
-        n_samples_full: meta.n_samples_full,
-        n_markers_total: meta.n_markers_total,
-        bytes_per_snp: meta.bytes_per_snp,
-    })
-}
-
-// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -2801,49 +2655,6 @@ pub(crate) fn canonicalize_plink_source(path_or_prefix: &str) -> String {
         }
     }
     trimmed.to_string()
-}
-
-// ---------------------------------------------------------------------------
-// Centered decode (zero-mean, used by LMM / FastLMM / FvLMM)
-// ---------------------------------------------------------------------------
-
-/// Centered block decode for any GenotypeMatrix backend.
-/// Uses the shared `crate::decode` packed centered-decode path internally.
-#[allow(dead_code)]
-pub fn decode_centered_block_unified<G: GenotypeMatrix>(
-    matrix: &G,
-    stats: &GlobalStats,
-    row_start: usize,
-    gm: PackedGeneticModel,
-    out: &mut [f32],
-    sample_idx: &[usize],
-    sample_identity: bool,
-) -> Result<(), String> {
-    let n = if sample_identity {
-        stats.n_samples_full
-    } else {
-        sample_idx.len()
-    };
-    let rows_here = out.len().saturating_div(n.max(1));
-    if rows_here == 0 {
-        return Ok(());
-    }
-    decode_centered_block_packed_model_f32(
-        matrix.packed_flat(),
-        stats.bytes_per_snp,
-        stats.row_flip_slice(row_start, rows_here),
-        stats.row_maf_slice(row_start, rows_here),
-        Some(stats.row_source_slice(row_start, rows_here)),
-        row_start,
-        rows_here,
-        n,
-        gm,
-        sample_identity,
-        None,
-        None,
-        out,
-    );
-    Ok(())
 }
 
 #[cfg(test)]

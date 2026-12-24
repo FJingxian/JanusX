@@ -14,8 +14,7 @@ use crate::bedmath::{packed_byte_lut, packed_pair_lut};
 use crate::gfcore;
 use crate::gfreader::{
     count_packed_row_counts as count_packed_row_counts_simd,
-    count_packed_row_counts_selected_with_excluded, evaluate_packed_row_keep_and_flip,
-    packed_row_stats_from_counts, SampleSubsetPlan,
+    count_packed_row_counts_selected_with_excluded, SampleSubsetPlan,
 };
 use crate::gload::PackedBedSourceReader;
 use crate::math_ld::{
@@ -72,27 +71,6 @@ struct GstatsBlockResult {
     het_ct: Option<Vec<u64>>,
 }
 
-/// Marker-level metadata reused by downstream GWAS loaders after
-/// bitwise filtering on the raw BED rows.
-#[derive(Clone, Debug)]
-pub(crate) struct BedFilterMeta {
-    pub maf: Vec<f32>,
-    pub miss: Vec<f32>,
-    pub het: Vec<f32>,
-    pub row_flip: Vec<bool>,
-    pub row_source_indices: Vec<usize>,
-    pub site_keep: Vec<bool>,
-    pub n_samples_full: usize,
-    pub n_markers_total: usize,
-    pub bytes_per_snp: usize,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BedFilterMetaMode {
-    FullDecodeMeta,
-    SiteStatsOnly,
-}
-
 #[inline]
 fn normalize_chr_token(s: &str) -> String {
     let t = s.trim();
@@ -101,11 +79,6 @@ fn normalize_chr_token(s: &str) -> String {
     } else {
         t.to_string()
     }
-}
-
-#[inline]
-fn is_simple_snp_allele(allele: &str) -> bool {
-    matches!(allele, "A" | "C" | "G" | "T" | "a" | "c" | "g" | "t")
 }
 
 #[inline]
@@ -197,175 +170,10 @@ fn finalize_individual_rates(
     (miss_rate, het_rate)
 }
 
-fn compute_bed_filter_meta_core(
-    packed_src: &[u8],
-    n_samples_full: usize,
-    n_markers_total: usize,
-    bytes_per_snp: usize,
-    maf_threshold: f32,
-    max_missing_rate: f32,
-    het_threshold: f32,
-    sites_all: Option<&[gfcore::SiteInfo]>,
-    sample_indices: Option<&[usize]>,
-    mode: BedFilterMetaMode,
-    threads: usize,
-) -> Result<BedFilterMeta, String> {
-    let subset_plan = SampleSubsetPlan::from_optional_indices(n_samples_full, sample_indices);
-    let stats_identity = subset_plan.is_identity();
-    let stats_n = subset_plan.n_selected();
-    let apply_het = het_threshold > 0.0;
-    let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
-
-    if matches!(mode, BedFilterMetaMode::SiteStatsOnly)
-        && !snps_only_for_light_mode(sites_all)
-        && maf_threshold <= 0.0
-        && max_missing_rate >= 1.0
-        && !apply_het
-    {
-        let mut maf = vec![0.0_f32; n_markers_total];
-        let mut miss = vec![0.0_f32; n_markers_total];
-        let mut het = vec![0.0_f32; n_markers_total];
-        let mut run = || {
-            maf.par_iter_mut()
-                .zip(miss.par_iter_mut())
-                .zip(het.par_iter_mut())
-                .enumerate()
-                .for_each(|(i, ((maf_dst, miss_dst), het_dst))| {
-                    let row = &packed_src[i * bytes_per_snp..(i + 1) * bytes_per_snp];
-                    let (missing, het_count, hom_alt) = if stats_identity {
-                        count_packed_row_counts_simd(row, n_samples_full)
-                    } else {
-                        count_packed_row_counts_selected_with_excluded(
-                            row,
-                            n_samples_full,
-                            subset_plan.selected().unwrap(),
-                            subset_plan.excluded(),
-                        )
-                    };
-                    let (maf_v, miss_v, het_v) =
-                        packed_site_rates(stats_n, missing, het_count, hom_alt);
-                    *maf_dst = maf_v;
-                    *miss_dst = miss_v;
-                    *het_dst = het_v;
-                });
-        };
-        if let Some(ref tp) = pool {
-            tp.install(run);
-        } else {
-            run();
-        }
-        return Ok(BedFilterMeta {
-            maf,
-            miss,
-            het,
-            row_flip: Vec::new(),
-            row_source_indices: Vec::new(),
-            site_keep: Vec::new(),
-            n_samples_full,
-            n_markers_total,
-            bytes_per_snp,
-        });
-    }
-
-    let keep_flip_stats: Vec<(bool, bool, f32, f32, f32)> = {
-        let run = || -> Vec<(bool, bool, f32, f32, f32)> {
-            packed_src
-                .par_chunks(bytes_per_snp)
-                .enumerate()
-                .map(|(i, row)| {
-                    let (missing, het, hom_alt) = if stats_identity {
-                        count_packed_row_counts_simd(row, n_samples_full)
-                    } else {
-                        count_packed_row_counts_selected_with_excluded(
-                            row,
-                            n_samples_full,
-                            subset_plan.selected().unwrap(),
-                            subset_plan.excluded(),
-                        )
-                    };
-                    let non_missing = stats_n.saturating_sub(missing);
-                    let alt_sum = het.saturating_add(hom_alt.saturating_mul(2));
-                    let het_count = if apply_het { het } else { 0 };
-                    let (miss, maf, _std) =
-                        packed_row_stats_from_counts(stats_n, non_missing, alt_sum);
-                    let (_, _, het_v) = packed_site_rates(stats_n, missing, het, hom_alt);
-                    let (pass_num, flip) = evaluate_packed_row_keep_and_flip(
-                        stats_n,
-                        non_missing,
-                        alt_sum,
-                        het_count,
-                        maf_threshold,
-                        max_missing_rate,
-                        apply_het,
-                        het_threshold,
-                    );
-                    let pass_snp = if let Some(sites) = sites_all {
-                        is_simple_snp_allele(&sites[i].ref_allele)
-                            && is_simple_snp_allele(&sites[i].alt_allele)
-                    } else {
-                        true
-                    };
-                    (
-                        pass_num && pass_snp,
-                        (pass_num && pass_snp) && flip,
-                        miss,
-                        maf,
-                        het_v,
-                    )
-                })
-                .collect()
-        };
-        if let Some(ref tp) = pool {
-            tp.install(run)
-        } else {
-            run()
-        }
-    };
-
-    let site_keep: Vec<bool> = keep_flip_stats
-        .iter()
-        .map(|(keep, _, _, _, _)| *keep)
-        .collect();
-    let kept_n = site_keep.iter().filter(|&&keep| keep).count();
-
-    let mut maf = Vec::with_capacity(kept_n);
-    let mut miss = Vec::with_capacity(kept_n);
-    let mut het = Vec::with_capacity(kept_n);
-    let mut row_flip = Vec::with_capacity(kept_n);
-    let mut row_source_indices = Vec::with_capacity(kept_n);
-    for (row_idx, &(keep, flip, miss_v, maf_v, het_v)) in keep_flip_stats.iter().enumerate() {
-        if keep {
-            maf.push(maf_v);
-            miss.push(miss_v);
-            het.push(het_v);
-            row_flip.push(flip);
-            row_source_indices.push(row_idx);
-        }
-    }
-
-    Ok(BedFilterMeta {
-        maf,
-        miss,
-        het,
-        row_flip,
-        row_source_indices,
-        site_keep,
-        n_samples_full,
-        n_markers_total,
-        bytes_per_snp,
-    })
-}
-
-pub(crate) fn compute_bed_filter_meta(
+fn compute_site_stats_unified_from_prefix(
     prefix: &str,
-    maf_threshold: f32,
-    max_missing_rate: f32,
-    het_threshold: f32,
-    snps_only: bool,
-    sample_indices: Option<&[usize]>,
-    mode: BedFilterMetaMode,
     threads: usize,
-) -> Result<BedFilterMeta, String> {
+) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, usize, usize), String> {
     let bed_prefix = crate::gload::canonicalize_plink_source(prefix);
     let n_samples_full = gfcore::read_fam(&bed_prefix)?.len();
     if n_samples_full == 0 {
@@ -377,43 +185,14 @@ pub(crate) fn compute_bed_filter_meta(
         return Err(format!("{bed_prefix}: no variant rows found"));
     }
     let bytes_per_snp = reader.bytes_per_snp();
-    let sites_all = if snps_only {
-        Some(gfcore::read_bim(&bed_prefix).map_err(|e| e.to_string())?)
-    } else {
-        None
-    };
-    let is_light_site_stats = matches!(mode, BedFilterMetaMode::SiteStatsOnly)
-        && !snps_only_for_light_mode(sites_all.as_deref())
-        && maf_threshold <= 0.0
-        && max_missing_rate >= 1.0
-        && het_threshold <= 0.0;
-
+    let pool = get_cached_pool(threads).map_err(|e| e.to_string())?;
     let block_rows = ((16usize * 1024 * 1024) / bytes_per_snp.max(1))
         .clamp(1, 65_536)
         .min(n_markers_total.max(1));
     let mut packed_block = vec![0u8; block_rows.saturating_mul(bytes_per_snp)];
-    let mut maf = Vec::with_capacity(if is_light_site_stats {
-        n_markers_total
-    } else {
-        0
-    });
-    let mut miss = Vec::with_capacity(if is_light_site_stats {
-        n_markers_total
-    } else {
-        0
-    });
-    let mut het = Vec::with_capacity(if is_light_site_stats {
-        n_markers_total
-    } else {
-        0
-    });
-    let mut row_flip = Vec::new();
-    let mut row_source_indices = Vec::new();
-    let mut site_keep = if is_light_site_stats {
-        Vec::new()
-    } else {
-        Vec::with_capacity(n_markers_total)
-    };
+    let mut maf = vec![0.0_f32; n_markers_total];
+    let mut miss = vec![0.0_f32; n_markers_total];
+    let mut het = vec![0.0_f32; n_markers_total];
 
     for row_start in (0..n_markers_total).step_by(block_rows) {
         let rows_here = block_rows.min(n_markers_total - row_start);
@@ -424,107 +203,46 @@ pub(crate) fn compute_bed_filter_meta(
                 "{bed_prefix}.bed: source block length mismatch at row {row_start}: got {got}, expected {rows_here}"
             ));
         }
-        let sites_slice = sites_all
-            .as_deref()
-            .map(|sites| &sites[row_start..row_start + rows_here]);
-        let block_meta = compute_bed_filter_meta_core(
-            &packed_block[..byte_len],
-            n_samples_full,
-            rows_here,
-            bytes_per_snp,
-            maf_threshold,
-            max_missing_rate,
-            het_threshold,
-            sites_slice,
-            sample_indices,
-            mode,
-            threads,
-        )?;
-        maf.extend(block_meta.maf);
-        miss.extend(block_meta.miss);
-        het.extend(block_meta.het);
-        if !is_light_site_stats {
-            row_flip.extend(block_meta.row_flip);
-            row_source_indices.extend(
-                block_meta
-                    .row_source_indices
-                    .into_iter()
-                    .map(|idx| row_start + idx),
-            );
-            site_keep.extend(block_meta.site_keep);
+        let rows = row_start..row_start + rows_here;
+        let mut run = || {
+            maf[rows.clone()]
+                .par_iter_mut()
+                .zip(miss[rows.clone()].par_iter_mut())
+                .zip(het[rows.clone()].par_iter_mut())
+                .zip(packed_block[..byte_len].par_chunks_exact(bytes_per_snp))
+                .for_each(|(((maf_dst, miss_dst), het_dst), row)| {
+                    let (missing, het_count, hom_alt) =
+                        count_packed_row_counts_simd(row, n_samples_full);
+                    (*maf_dst, *miss_dst, *het_dst) =
+                        packed_site_rates(n_samples_full, missing, het_count, hom_alt);
+                });
+        };
+        if let Some(ref tp) = pool {
+            tp.install(run);
+        } else {
+            run();
         }
     }
-
-    if !is_light_site_stats && row_source_indices.is_empty() {
-        return Err("No SNPs left after filtering".to_string());
-    }
-
-    Ok(BedFilterMeta {
-        maf,
-        miss,
-        het,
-        row_flip,
-        row_source_indices,
-        site_keep,
-        n_samples_full,
-        n_markers_total,
-        bytes_per_snp,
-    })
+    Ok((maf, miss, het, n_samples_full, n_markers_total))
 }
 
-#[inline]
-fn snps_only_for_light_mode(sites_all: Option<&[gfcore::SiteInfo]>) -> bool {
-    sites_all.is_some()
-}
-
-fn compute_site_stats_unified_from_prefix(
-    prefix: &str,
-    threads: usize,
-) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, usize, usize), String> {
-    let meta = compute_bed_filter_meta(
-        prefix,
-        0.0,
-        1.0,
-        0.0,
-        false,
-        None,
-        BedFilterMetaMode::SiteStatsOnly,
-        threads,
-    )?;
-    Ok((
-        meta.maf,
-        meta.miss,
-        meta.het,
-        meta.n_samples_full,
-        meta.n_markers_total,
-    ))
-}
-
-fn compute_joint_site_only_via_meta(
+fn compute_joint_site_only_from_prefix(
     prefix: &str,
     request: GstatsRequest,
     threads: usize,
 ) -> Result<(GstatsCombinedOutput, usize, usize), String> {
-    let meta = compute_bed_filter_meta(
-        prefix,
-        0.0,
-        1.0,
-        0.0,
-        false,
-        None,
-        BedFilterMetaMode::SiteStatsOnly,
-        threads,
-    )?;
+    let (maf, miss, het, n_samples_full, n_markers_total) =
+        compute_site_stats_unified_from_prefix(prefix, threads)?;
     Ok((
         GstatsCombinedOutput {
-            site_maf: request.site_maf.then_some(meta.maf),
-            site_miss: request.site_miss.then_some(meta.miss),
-            site_het: request.site_het.then_some(meta.het),
+            site_maf: request.site_maf.then_some(maf),
+            site_miss: request.site_miss.then_some(miss),
+            site_het: request.site_het.then_some(het),
             individual_miss: None,
             individual_het: None,
         },
-        meta.n_samples_full,
-        meta.n_markers_total,
+        n_samples_full,
+        n_markers_total,
     ))
 }
 
@@ -1897,7 +1615,7 @@ pub fn gstats_bed_joint_stats<'py>(
                     && site_indices.is_none()
                     && !request.needs_individual()
                 {
-                    compute_joint_site_only_via_meta(&bed_prefix, request, threads)
+                    compute_joint_site_only_from_prefix(&bed_prefix, request, threads)
                 } else {
                     compute_packed_stats_core(
                         &prefix,
@@ -2151,6 +1869,19 @@ mod selection_tests {
         assert_eq!(compact, vec![6_u8, 14_u8]);
         assert_eq!(contiguous_site_range(&[1, 2]), Some((1, 3)));
         assert_eq!(contiguous_site_range(&[0, 2]), None);
+    }
+
+    #[test]
+    fn pgen_site_only_preserves_order_across_reader_blocks() {
+        let mut rows = vec![0_u8; 65_535];
+        rows.extend_from_slice(&[0x55, 0xaa, 0xe4]);
+        let dataset = TempPgenDataset::new(rows, 4, 65_538);
+        let (maf, miss, het, n, m) =
+            compute_site_stats_unified_from_prefix(&dataset.pgen_path(), 2).unwrap();
+        assert_eq!((n, m), (4, 65_538));
+        assert_eq!(&maf[65_534..], &[0.0, 0.0, 0.5, 0.5]);
+        assert_eq!(&miss[65_534..], &[0.0, 1.0, 0.0, 0.25]);
+        assert_eq!(&het[65_534..], &[0.0, 0.0, 1.0, 1.0 / 3.0]);
     }
 
     #[test]

@@ -1283,10 +1283,10 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
         formatter_class=cli_help_formatter(),
         epilog=minimal_help_epilog(
             [
-                "jx imp -vcf target.vcf.gz -o phased -fmt vcf",
-                "jx imp -pfile target -ref reference -fmt pfile -o imputed",
-                "jx imp -hmp target.hmp.gz -fmt pfile -o phased",
-                "jx imp -bfile target -ref reference.vcf.gz -o imputed",
+                "jx imp -vcf target.vcf.gz -cpute -o phased -fmt vcf",
+                "jx imp -pfile target -ref reference -gpute -fmt pfile -o imputed",
+                "jx imp -hmp target.hmp.gz -cpute -fmt pfile -o phased",
+                "jx imp -bfile target -ref reference.vcf.gz -cpute -o imputed",
                 "jx imp -h -dev",
             ]
         ),
@@ -1297,6 +1297,25 @@ def build_parser(argv: Sequence[str] | None = None) -> CliArgumentParser:
         action="store_true",
         default=False,
         help=argparse.SUPPRESS,
+    )
+
+    engine_group = parser.add_argument_group(
+        "Engine Arguments (Required: Select exactly one)"
+    )
+    engine_choice = engine_group.add_mutually_exclusive_group(required=True)
+    engine_choice.add_argument(
+        "-cpute",
+        "--cpute",
+        action="store_true",
+        default=False,
+        help="Run Beagle-aligned CPU phasing and imputation engine.",
+    )
+    engine_choice.add_argument(
+        "-gpute",
+        "--gpute",
+        action="store_true",
+        default=False,
+        help="Run GPU-native phasing and imputation engine (Metal/CUDA).",
     )
 
     genotype = parser.add_argument_group(
@@ -1606,6 +1625,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.threads = max(1, int(detect_effective_threads()))
     if args.threads <= 0:
         parser.error("-t/--thread must be positive")
+    use_gpu_engine = bool(getattr(args, "gpute", False))
+    if use_gpu_engine:
+        probe = getattr(jxrs, "bed2bit_gpu_backend_info", None)
+        if not callable(probe):
+            parser.error("-gpute requires a JanusX extension with GPU backend detection")
+        gpu_info = str(probe()).strip()
+        if not gpu_info.lower().startswith(("metal:", "cuda:")):
+            parser.error(
+                "-gpute requires an available Metal or CUDA GPU backend; "
+                "use -cpute for the Beagle-aligned CPU engine."
+            )
     try:
         target_kind, target = _selected_target(args)
         reference = _resolve_reference_arg(args.reference)
@@ -1659,7 +1689,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if bool(args.only_phase)
         else "Phasing&Imputing"
     )
+    engine_label = "GPU (-gpute)" if use_gpu_engine else "CPU (-cpute)"
     general_config_rows: list[tuple[str, object]] = [
+        ("Engine", engine_label),
         ("Genotype file", target_display),
         ("Input format", input_format),
         ("Reference", reference_label),
@@ -1776,6 +1808,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_status = "SUCCESS"
     run_error: str | None = None
     exit_code = 0
+    _gpu_env_keys = ("JX_IMP_GPU", "JX_IMP_PHASE_GPU", "JX_IMP_IMPUTE_GPU")
+    _saved_gpu_env = {k: os.environ.get(k) for k in _gpu_env_keys}
+    _target_gpu_flag = "1" if use_gpu_engine else "0"
+    for _k in _gpu_env_keys:
+        os.environ[_k] = _target_gpu_flag
 
     try:
         cache_progress_total: int | None = None
@@ -2156,6 +2193,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             task.diagnostic_section("Execution Summary", exec_rows)
 
+            # The last window may still have pending writes. Only the final
+            # summary confirms that the output pipeline has finished.
+            progress_cb(
+                "complete", "", int(summary["total_target_windows"]), 0,
+                int(summary["variants_written"]), int(summary["samples_written"]),
+            )
             task.result(
                 status="SUCCESS",
                 task=mode_label,
@@ -2179,6 +2222,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             run_error = str(exc)
             exit_code = 1
     finally:
+        for _k, _v in _saved_gpu_env.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
         _sample_rss_bytes()
         reporter.finish(
             status=run_status,

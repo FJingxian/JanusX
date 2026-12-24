@@ -10,6 +10,8 @@ mod algwas;
 mod bayes;
 #[path = "stats/bayesr.rs"]
 mod bayesr;
+#[path = "stats/bayesr_vi.rs"]
+mod bayesr_vi;
 #[path = "stats/bsa.rs"]
 mod bsa;
 #[path = "stats/bstats.rs"]
@@ -197,6 +199,7 @@ use bayes::{
     bayesc_packed, bayesc_stream_bed,
 };
 use bayesr::{bayesr as bayesr_fn, bayesr_packed, bayesr_stream_bed};
+use bayesr_vi::{bayesr_vi as bayesr_vi_fn, bayesr_vi_packed, bayesr_vi_stream_bed};
 use bed2bit_gpu::{
     bed2bit_gpu_backend_info, bed2bit_gpu_list_devices, begin_native_warning_capture_scope,
     drain_native_warnings, drain_native_warnings_for_scope, end_native_warning_capture_and_drain,
@@ -1032,6 +1035,9 @@ fn janusx(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bayesr_fn, m)?)?;
     m.add_function(wrap_pyfunction!(bayesr_packed, m)?)?;
     m.add_function(wrap_pyfunction!(bayesr_stream_bed, m)?)?;
+    m.add_function(wrap_pyfunction!(bayesr_vi_fn, m)?)?;
+    m.add_function(wrap_pyfunction!(bayesr_vi_packed, m)?)?;
+    m.add_function(wrap_pyfunction!(bayesr_vi_stream_bed, m)?)?;
     m.add_function(wrap_pyfunction!(admx_rsvd_stream_sample, m)?)?;
     m.add_function(wrap_pyfunction!(py_rsvd_packed_subset, m)?)?;
     m.add_function(wrap_pyfunction!(admx_set_threads, m)?)?;

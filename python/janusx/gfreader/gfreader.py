@@ -1,10 +1,12 @@
-from typing import Any, Union
+from contextlib import contextmanager
+from typing import Any, Callable, Union
 import errno
 import gzip
 import hashlib
 import json
 import os
 import re
+import threading
 import warnings
 import shutil
 import sys
@@ -78,6 +80,16 @@ from janusx.script._common.cache_lock import cache_generation_lock
 
 _GENO_CACHE_ENV = "JANUSX_CACHE_DIR"
 _WARNED_CACHE_FALLBACK_KEYS: set[str] = set()
+_CACHE_LOCK_STATE = threading.local()
+
+
+def _reset_cache_lock_state_after_fork() -> None:
+    global _CACHE_LOCK_STATE
+    _CACHE_LOCK_STATE = threading.local()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_cache_lock_state_after_fork)
 
 
 def _validate_additive_model(model: str) -> None:
@@ -403,21 +415,56 @@ def _warn_cache_once(key: str, msg: str) -> None:
     warnings.warn(msg, RuntimeWarning, stacklevel=2)
 
 
-def _link_or_copy(src: str, dst: str) -> None:
-    if os.path.exists(dst):
-        return
-    os.makedirs(os.path.dirname(dst) or ".", mode=0o755, exist_ok=True)
+def _staged_entry_matches(src: str, dst: str) -> bool:
+    """Verify an existing staged symlink, hardlink, or copy matches `src`."""
     try:
-        os.symlink(src, dst)
+        if os.path.islink(dst):
+            return os.path.exists(dst) and os.path.realpath(dst) == os.path.realpath(src)
+        if not os.path.isfile(dst):
+            return False
+        if os.path.samefile(src, dst):
+            return True
+        src_st = os.stat(src)
+        dst_st = os.stat(dst)
+        return (
+            int(dst_st.st_size) == int(src_st.st_size)
+            and int(dst_st.st_mtime_ns) == int(src_st.st_mtime_ns)
+        )
+    except OSError:
+        return False
+
+
+def _link_or_copy(src: str, dst: str, *, replace: bool = False) -> None:
+    if os.path.lexists(dst) and (not replace) and _staged_entry_matches(src, dst):
         return
-    except Exception:
-        pass
+    dst_dir = os.path.dirname(dst) or "."
+    os.makedirs(dst_dir, mode=0o755, exist_ok=True)
+    tmp_dst = os.path.join(
+        dst_dir,
+        f".{os.path.basename(dst)}.tmp.{os.getpid()}.{threading.get_ident()}.{os.urandom(4).hex()}",
+    )
     try:
-        os.link(src, dst)
-        return
-    except Exception:
-        pass
-    shutil.copy2(src, dst)
+        created = False
+        try:
+            os.symlink(src, tmp_dst)
+            created = True
+        except Exception:
+            pass
+        if not created:
+            try:
+                os.link(src, tmp_dst)
+                created = True
+            except Exception:
+                pass
+        if not created:
+            shutil.copy2(src, tmp_dst)
+        os.replace(tmp_dst, dst)
+    finally:
+        if os.path.lexists(tmp_dst):
+            try:
+                os.unlink(tmp_dst)
+            except OSError:
+                pass
 
 
 _GENOTYPE_CACHE_VERSION = 2
@@ -444,9 +491,10 @@ def _source_cache_key(
     preserve_phase: bool,
     cache_format: str,
 ) -> str:
+    abs_src = os.path.abspath(str(source_path))
     real_src = os.path.realpath(str(source_path))
     payload = (
-        f"v{_GENOTYPE_CACHE_VERSION}|{real_src}|{str(source_label).upper()}|"
+        f"v{_GENOTYPE_CACHE_VERSION}|{abs_src}|{real_src}|{str(source_label).upper()}|"
         f"{str(cache_format).lower()}|snp{int(bool(snps_only))}|"
         f"phase{int(bool(preserve_phase))}"
     )
@@ -555,6 +603,7 @@ def _build_source_cache_meta(
     st = os.stat(source_path)
     return {
         "version": _GENOTYPE_CACHE_VERSION,
+        "source_abspath": os.path.abspath(str(source_path)),
         "source_realpath": os.path.realpath(str(source_path)),
         "source_format": str(source_label).upper(),
         "source_size": int(st.st_size),
@@ -785,13 +834,39 @@ def _cli_source_cache_prefix(
     return f"{_cache_prefix(prefix, cache_dir=cache_dir)}{mode_tag}.{key}"
 
 
+def _cache_lock_key(cache_prefix: str) -> str:
+    low = str(cache_prefix).lower()
+    if low.endswith(".pgen"):
+        base = str(cache_prefix)[:-5]
+    elif low.endswith(".bed"):
+        base = str(cache_prefix)[:-4]
+    else:
+        base = str(cache_prefix)
+    return os.path.abspath(base)
+
+
+@contextmanager
 def _cache_lock(lock_key: str, timeout_s: float = 7200.0, poll_s: float = 0.2):
-    return cache_generation_lock(
-        lock_key,
+    norm_key = _cache_lock_key(lock_key)
+    cur_pid = os.getpid()
+    if getattr(_CACHE_LOCK_STATE, "pid", None) != cur_pid:
+        _CACHE_LOCK_STATE.pid = cur_pid
+        _CACHE_LOCK_STATE.held = set()
+    held = _CACHE_LOCK_STATE.held
+    if norm_key in held:
+        yield
+        return
+    with cache_generation_lock(
+        norm_key,
         timeout_s=timeout_s,
         poll_s=poll_s,
         label="genotype cache",
-    )
+    ):
+        held.add(norm_key)
+        try:
+            yield
+        finally:
+            held.discard(norm_key)
 
 
 
@@ -1228,19 +1303,24 @@ def _ensure_plink_cache_from_source_at(
     source_upper = _canonical_cache_source_label(source_label, source_path)
     use_pgen = source_upper in {"VCF", "HMP"}
     preserve_phase = source_upper == "VCF"
-    expected_meta = _build_source_cache_meta(
-        source_path,
-        source_label=source_upper,
-        snps_only=bool(snps_only),
-        preserve_phase=preserve_phase,
-        cache_format=("pgen" if use_pgen else "bed"),
-    )
+    cache_format = "pgen" if use_pgen else "bed"
     meta_path = _cache_meta_path(cache_prefix)
+
+    def _current_meta() -> dict[str, Any]:
+        return _build_source_cache_meta(
+            source_path,
+            source_label=source_upper,
+            snps_only=bool(snps_only),
+            preserve_phase=preserve_phase,
+            cache_format=cache_format,
+        )
+
     if use_pgen:
         pgen_path = f"{cache_prefix}.pgen"
         pvar_candidates = (f"{cache_prefix}.pvar.zst", f"{cache_prefix}.pvar")
         psam_path = f"{cache_prefix}.psam"
         with _cache_lock(cache_prefix):
+            expected_meta = _current_meta()
             any_pgen_file = (
                 os.path.exists(pgen_path)
                 or os.path.exists(psam_path)
@@ -1266,22 +1346,31 @@ def _ensure_plink_cache_from_source_at(
                     warnings.warn(rebuild_reason, RuntimeWarning, stacklevel=2)
                     _remove_plink_cache_files(pgen_path)
 
-            _convert_genotypes_pgen_cache(
-                source_path,
-                cache_prefix,
-                threads=eff_threads,
-                snps_only=bool(snps_only),
-                preserve_phase=preserve_phase,
-            )
-            if not _is_pgen_prefix(pgen_path):
-                raise RuntimeError(
-                    f"PGEN cache not created: {cache_prefix}.pgen/.pvar[.zst]/.psam"
+            for _attempt in range(2):
+                pre_meta = _current_meta()
+                _convert_genotypes_pgen_cache(
+                    source_path,
+                    cache_prefix,
+                    threads=eff_threads,
+                    snps_only=bool(snps_only),
+                    preserve_phase=preserve_phase,
                 )
-            _write_cache_meta_atomic(meta_path, expected_meta)
-            return pgen_path
+                if not _is_pgen_prefix(pgen_path):
+                    raise RuntimeError(
+                        f"PGEN cache not created: {cache_prefix}.pgen/.pvar[.zst]/.psam"
+                    )
+                post_meta = _current_meta()
+                if post_meta == pre_meta:
+                    _write_cache_meta_atomic(meta_path, post_meta)
+                    return pgen_path
+                _remove_plink_cache_files(pgen_path)
+            raise RuntimeError(
+                f"{source_label} source '{source_path}' changed during genotype cache conversion"
+            )
 
     cache_files = [f"{cache_prefix}.bed", f"{cache_prefix}.bim", f"{cache_prefix}.fam"]
     with _cache_lock(cache_prefix):
+        expected_meta = _current_meta()
         cache_present = any(os.path.exists(p) for p in cache_files) or os.path.exists(meta_path)
         if cache_present:
             rebuild_reason = None
@@ -1302,38 +1391,46 @@ def _ensure_plink_cache_from_source_at(
                 warnings.warn(rebuild_reason, RuntimeWarning, stacklevel=2)
                 _remove_plink_cache_files(f"{cache_prefix}.bed")
 
-        try:
-            convert_genotypes(
-                source_path,
-                cache_prefix,
-                out_fmt="plink",
-                threads=eff_threads,
-                snps_only=bool(snps_only),
-            )
-        except Exception as ex:
-            ex_msg = str(ex).lower()
-            source_low = str(source_path).lower()
-            txt_src = source_low.endswith((".txt", ".tsv", ".csv", ".npy", ".bin"))
-            looks_like_txt_unsupported = (
-                "plink prefix not found or missing .bed/.bim/.fam" in ex_msg
-                and txt_src
-            )
-            if (source_upper in {"TXT", "NPY", "BIN"}) and looks_like_txt_unsupported:
-                delim = "," if source_low.endswith(".csv") else None
-                _convert_txt_to_plink_streaming(
-                    source_path=source_path,
-                    out_prefix=cache_prefix,
+        for _attempt in range(2):
+            pre_meta = _current_meta()
+            try:
+                convert_genotypes(
+                    source_path,
+                    cache_prefix,
+                    out_fmt="plink",
+                    threads=eff_threads,
                     snps_only=bool(snps_only),
-                    delimiter=delim,
                 )
-            else:
-                raise
-        if not _is_bed_prefix(cache_prefix):
-            raise RuntimeError(
-                f"PLINK cache not created: {cache_prefix}.bed/.bim/.fam"
-            )
-        _write_cache_meta_atomic(meta_path, expected_meta)
-        return cache_prefix
+            except Exception as ex:
+                ex_msg = str(ex).lower()
+                source_low = str(source_path).lower()
+                txt_src = source_low.endswith((".txt", ".tsv", ".csv", ".npy", ".bin"))
+                looks_like_txt_unsupported = (
+                    "plink prefix not found or missing .bed/.bim/.fam" in ex_msg
+                    and txt_src
+                )
+                if (source_upper in {"TXT", "NPY", "BIN"}) and looks_like_txt_unsupported:
+                    delim = "," if source_low.endswith(".csv") else None
+                    _convert_txt_to_plink_streaming(
+                        source_path=source_path,
+                        out_prefix=cache_prefix,
+                        snps_only=bool(snps_only),
+                        delimiter=delim,
+                    )
+                else:
+                    raise
+            if not _is_bed_prefix(cache_prefix):
+                raise RuntimeError(
+                    f"PLINK cache not created: {cache_prefix}.bed/.bim/.fam"
+                )
+            post_meta = _current_meta()
+            if post_meta == pre_meta:
+                _write_cache_meta_atomic(meta_path, post_meta)
+                return cache_prefix
+            _remove_plink_cache_files(f"{cache_prefix}.bed")
+        raise RuntimeError(
+            f"{source_label} source '{source_path}' changed during genotype cache conversion"
+        )
 
 
 def _convert_txt_to_plink_streaming(
@@ -1576,21 +1673,95 @@ def prepare_cli_input_cache(
     return path_or_prefix
 
 
-def _remove_plink_cache_files(cache_prefix: str) -> None:
+def _plink_cache_base_and_exts(cache_prefix: str) -> tuple[str, tuple[str, ...]]:
     low = str(cache_prefix).lower()
     if low.endswith(".pgen"):
-        base = str(cache_prefix)[:-5]
-        exts: tuple[str, ...] = ("pgen", "pvar", "pvar.zst", "psam", "jxcache.json")
-    elif low.endswith(".bed"):
-        base = str(cache_prefix)[:-4]
-        exts = ("bed", "bim", "fam", "jxcache.json")
-    else:
-        base = _strip_known_suffix(str(cache_prefix))
-        exts = ("bed", "bim", "fam", "pgen", "pvar", "pvar.zst", "psam", "jxcache.json")
+        return str(cache_prefix)[:-5], ("pgen", "pvar", "pvar.zst", "psam", "jxcache.json")
+    if low.endswith(".bed"):
+        return str(cache_prefix)[:-4], ("bed", "bim", "fam", "jxcache.json")
+    return (
+        _strip_known_suffix(str(cache_prefix)),
+        ("bed", "bim", "fam", "pgen", "pvar", "pvar.zst", "psam", "jxcache.json"),
+    )
+
+
+def _cache_artifact_signature(
+    cache_prefix: str,
+) -> tuple[tuple[str, bool, int, int, int], ...]:
+    base, exts = _plink_cache_base_and_exts(cache_prefix)
+    sig: list[tuple[str, bool, int, int, int]] = []
     for ext in exts:
         path = f"{base}.{ext}"
-        if os.path.exists(path):
-            os.remove(path)
+        try:
+            st = os.stat(path)
+            sig.append((ext, True, int(st.st_size), int(st.st_mtime_ns), int(st.st_ino)))
+        except OSError:
+            sig.append((ext, False, 0, 0, 0))
+    return tuple(sig)
+
+
+def _remove_plink_cache_files(cache_prefix: str) -> None:
+    base, exts = _plink_cache_base_and_exts(cache_prefix)
+    for ext in exts:
+        path = f"{base}.{ext}"
+        if os.path.lexists(path):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+
+
+def _rebuild_broken_plink_cache(
+    cache_prefix: str,
+    prefix: str,
+    source_path: str,
+    *,
+    source_label: str,
+    snps_only: bool,
+    observed_signature: tuple[tuple[str, bool, int, int, int], ...],
+    error: Exception,
+    rebuild_fn: Callable[[], str],
+) -> str:
+    """
+    Serialize broken-cache validation, deletion, and rebuild under the same
+    `_cache_lock` critical section. If another worker already rebuilt a valid
+    cache while this worker waited for the lock, reuse it instead of deleting it.
+    """
+    source_upper = _canonical_cache_source_label(source_label, source_path)
+    use_pgen = source_upper in {"VCF", "HMP"}
+    preserve_phase = source_upper == "VCF"
+    cache_format = "pgen" if use_pgen else "bed"
+    meta_path = _cache_meta_path(cache_prefix)
+    with _cache_lock(cache_prefix):
+        expected_meta = _build_source_cache_meta(
+            source_path,
+            source_label=source_upper,
+            snps_only=bool(snps_only),
+            preserve_phase=preserve_phase,
+            cache_format=cache_format,
+        )
+        current_sig = _cache_artifact_signature(cache_prefix)
+        complete = (
+            _is_pgen_prefix(cache_prefix)
+            if use_pgen
+            else _is_bed_prefix(cache_prefix)
+        )
+        if (
+            current_sig != observed_signature
+            and complete
+            and _read_cache_meta(meta_path) == expected_meta
+        ):
+            return cache_prefix
+        warnings.warn(
+            (
+                f"Detected broken PLINK cache for '{prefix}': {error}. "
+                "Removing cache files and rebuilding."
+            ),
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        _remove_plink_cache_files(cache_prefix)
+        return rebuild_fn()
 
 
 def _is_likely_broken_plink_cache_error(exc: Exception) -> bool:
@@ -1614,10 +1785,52 @@ def _is_likely_broken_plink_cache_error(exc: Exception) -> bool:
     return any(k in msg for k in keys)
 
 
+_TXT_STAGE_SIDECAR_SUFFIXES: tuple[str, ...] = (
+    ".bin.id",
+    ".id",
+    ".fam",
+    ".bsite",
+    ".bin.site",
+    ".site",
+    ".site.tsv",
+    ".site.txt",
+    ".site.csv",
+    ".sites.tsv",
+    ".sites.txt",
+    ".sites.csv",
+    ".bim",
+)
+
+
+def _collect_txt_stage_sidecars(src_path: str, staged_prefix: str) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    src_prefix = _strip_known_suffix(src_path)
+    src_cache_prefix = _cache_prefix(src_prefix)
+    desired: dict[str, str] = {}
+    meta_entries: list[dict[str, Any]] = []
+    for suf in _TXT_STAGE_SIDECAR_SUFFIXES:
+        dst = f"{staged_prefix}{suf}"
+        for cand in (f"{src_prefix}{suf}", f"{src_cache_prefix}{suf}"):
+            if os.path.isfile(cand):
+                abs_cand = os.path.abspath(cand)
+                st = os.stat(abs_cand)
+                desired[dst] = abs_cand
+                meta_entries.append(
+                    {
+                        "suffix": suf,
+                        "realpath": os.path.realpath(abs_cand),
+                        "size": int(st.st_size),
+                        "mtime_ns": int(st.st_mtime_ns),
+                    }
+                )
+                break
+    return desired, meta_entries
+
+
 def _prepare_txtlike_input_for_cache(kind: str, prefix: str, src_path: Union[str, None]) -> str:
     """
-    For txt/npy inputs on read-only genotype directories, stage lightweight links
-    into JANUSX_CACHE_DIR and read from there so Rust-side cache files are writable.
+    For txt/npy/bin inputs on read-only genotype directories, stage lightweight
+    links/copies into an isolated per-source directory under JANUSX_CACHE_DIR so
+    Rust-side cache files are writable without cross-reading same-named inputs.
     """
     txt_input = src_path if src_path is not None else prefix
     cache_dir = _cache_dir_from_env()
@@ -1629,12 +1842,79 @@ def _prepare_txtlike_input_for_cache(kind: str, prefix: str, src_path: Union[str
     if src_path is None:
         return txt_input
 
-    stage_root = os.path.join(cache_dir, "txt_cache_stage")
-    os.makedirs(stage_root, mode=0o755, exist_ok=True)
+    source_label = _canonical_cache_source_label(kind.upper(), src_path)
     src = os.path.abspath(src_path)
+    stage_key = _source_cache_key(
+        src,
+        source_label=source_label,
+        snps_only=False,
+        preserve_phase=False,
+        cache_format="txt_stage",
+    )
+    stage_root = os.path.join(cache_dir, "txt_cache_stage", stage_key)
     staged = os.path.join(stage_root, os.path.basename(src_path))
+    staged_prefix = _strip_known_suffix(staged)
+    stage_meta_path = os.path.join(stage_root, ".jxcache.stage.json")
+
+    def _build_stage_state() -> tuple[dict[str, Any], dict[str, str]]:
+        meta = _build_source_cache_meta(
+            src,
+            source_label=source_label,
+            snps_only=False,
+            preserve_phase=False,
+            cache_format="txt_stage",
+        )
+        desired_sidecars, staged_sidecar_meta = _collect_txt_stage_sidecars(src, staged_prefix)
+        meta["staged_sidecars"] = staged_sidecar_meta
+        return meta, desired_sidecars
+
     try:
-        _link_or_copy(src, staged)
+        os.makedirs(stage_root, mode=0o755, exist_ok=True)
+        with _cache_lock(stage_root):
+            expected_meta, desired_sidecars = _build_stage_state()
+            cached_meta = _read_cache_meta(stage_meta_path)
+            meta_matches = cached_meta == expected_meta
+            stale_sidecars = [
+                f"{staged_prefix}{suf}"
+                for suf in _TXT_STAGE_SIDECAR_SUFFIXES
+                if os.path.lexists(f"{staged_prefix}{suf}")
+                and f"{staged_prefix}{suf}" not in desired_sidecars
+            ]
+            entries_match = (
+                _staged_entry_matches(src, staged)
+                and all(
+                    _staged_entry_matches(cand_src, dst)
+                    for dst, cand_src in desired_sidecars.items()
+                )
+                and not stale_sidecars
+            )
+            if not (meta_matches and entries_match):
+                if not meta_matches:
+                    # Source or companions changed/added/deleted: clear derived `~*`
+                    # Rust cache files in this isolated stage dir so stale caches are
+                    # never reused.
+                    for entry in os.listdir(stage_root):
+                        if entry.startswith("~"):
+                            derived_path = os.path.join(stage_root, entry)
+                            if os.path.lexists(derived_path) and not os.path.isdir(derived_path):
+                                try:
+                                    os.unlink(derived_path)
+                                except OSError:
+                                    pass
+                for stale_path in stale_sidecars:
+                    try:
+                        os.unlink(stale_path)
+                    except FileNotFoundError:
+                        pass
+                _link_or_copy(src, staged, replace=(not meta_matches))
+                for dst, cand_src in desired_sidecars.items():
+                    _link_or_copy(cand_src, dst, replace=(not meta_matches))
+                post_meta, _ = _build_stage_state()
+                if post_meta != expected_meta:
+                    raise RuntimeError(
+                        f"{source_label} source '{src_path}' changed during cache staging"
+                    )
+                _write_cache_meta_atomic(stage_meta_path, post_meta)
     except Exception as e:
         warnings.warn(
             (
@@ -1646,38 +1926,8 @@ def _prepare_txtlike_input_for_cache(kind: str, prefix: str, src_path: Union[str
         )
         return txt_input
 
-    src_prefix = _strip_known_suffix(src_path)
-    staged_prefix = _strip_known_suffix(staged)
-    sidecar_suffixes = (
-        ".bin.id",
-        ".id",
-        ".fam",
-        ".bsite",
-        ".bin.site",
-        ".site",
-        ".site.tsv",
-        ".site.txt",
-        ".site.csv",
-        ".sites.tsv",
-        ".sites.txt",
-        ".sites.csv",
-        ".bim",
-    )
-    # Also mirror possible cache-side sidecars if they already exist in source dir.
-    src_cache_prefix = _cache_prefix(src_prefix)
-    for suf in sidecar_suffixes:
-        src_cands = [f"{src_prefix}{suf}", f"{src_cache_prefix}{suf}"]
-        dst = f"{staged_prefix}{suf}"
-        for cand in src_cands:
-            if os.path.isfile(cand):
-                try:
-                    _link_or_copy(os.path.abspath(cand), dst)
-                except Exception:
-                    pass
-                break
-
     _warn_cache_once(
-        f"txt:{prefix}:{cache_dir}",
+        f"txt:{os.path.realpath(src)}:{cache_dir}",
         _genotype_cache_staged_input_message(
             os.path.dirname(primary_cache_prefix) or ".",
             stage_root,
@@ -2280,6 +2530,7 @@ def load_genotype_chunks(
             src_path,
             snps_only=bool(snps_only),
         )
+        observed_sig = _cache_artifact_signature(cache_prefix)
 
         yielded_any = False
         try:
@@ -2292,19 +2543,19 @@ def load_genotype_chunks(
             # downstream analyses.
             if yielded_any or (not _is_likely_broken_plink_cache_error(ex)):
                 raise
-            warnings.warn(
-                (
-                    f"Detected broken PLINK cache for '{prefix}': {ex}. "
-                    "Removing cache files and rebuilding."
-                ),
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            _remove_plink_cache_files(cache_prefix)
-            cache_prefix = _ensure_plink_cache(
+            cache_prefix = _rebuild_broken_plink_cache(
+                cache_prefix,
                 prefix,
                 src_path,
+                source_label="VCF",
                 snps_only=bool(snps_only),
+                observed_signature=observed_sig,
+                error=ex,
+                rebuild_fn=lambda: _ensure_plink_cache(
+                    prefix,
+                    src_path,
+                    snps_only=bool(snps_only),
+                ),
             )
             yield from _iter_plink(cache_prefix)
         return
@@ -2328,6 +2579,7 @@ def load_genotype_chunks(
                 source_label="HMP",
                 snps_only=bool(snps_only),
             )
+            observed_sig = _cache_artifact_signature(cache_prefix)
 
             try:
                 for item in _iter_plink(cache_prefix):
@@ -2336,20 +2588,20 @@ def load_genotype_chunks(
             except Exception as ex:
                 if yielded_any or (not _is_likely_broken_plink_cache_error(ex)):
                     raise
-                warnings.warn(
-                    (
-                        f"Detected broken PLINK cache for '{prefix}': {ex}. "
-                        "Removing cache files and rebuilding."
-                    ),
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-                _remove_plink_cache_files(cache_prefix)
-                cache_prefix = _ensure_plink_cache_for_cli_source(
+                cache_prefix = _rebuild_broken_plink_cache(
+                    cache_prefix,
                     prefix,
                     src_path,
                     source_label="HMP",
                     snps_only=bool(snps_only),
+                    observed_signature=observed_sig,
+                    error=ex,
+                    rebuild_fn=lambda: _ensure_plink_cache_for_cli_source(
+                        prefix,
+                        src_path,
+                        source_label="HMP",
+                        snps_only=bool(snps_only),
+                    ),
                 )
                 for item in _iter_plink(cache_prefix):
                     yielded_any = True
@@ -2488,6 +2740,7 @@ def inspect_genotype_file(
             src_path,
             snps_only=bool(snps_only),
         )
+        observed_sig = _cache_artifact_signature(cache_prefix)
         try:
             return _read_plink_fam_sample_ids(cache_prefix), _count_plink_bim_rows(
                 cache_prefix,
@@ -2495,19 +2748,19 @@ def inspect_genotype_file(
         except Exception as ex:
             if not _is_likely_broken_plink_cache_error(ex):
                 raise
-            warnings.warn(
-                (
-                    f"Detected broken PLINK cache for '{prefix}': {ex}. "
-                    "Removing cache files and rebuilding."
-                ),
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            _remove_plink_cache_files(cache_prefix)
-            cache_prefix = _ensure_plink_cache(
+            cache_prefix = _rebuild_broken_plink_cache(
+                cache_prefix,
                 prefix,
                 src_path,
+                source_label="VCF",
                 snps_only=bool(snps_only),
+                observed_signature=observed_sig,
+                error=ex,
+                rebuild_fn=lambda: _ensure_plink_cache(
+                    prefix,
+                    src_path,
+                    snps_only=bool(snps_only),
+                ),
             )
             return _read_plink_fam_sample_ids(cache_prefix), _count_plink_bim_rows(
                 cache_prefix,
@@ -2523,9 +2776,32 @@ def inspect_genotype_file(
                 source_label="HMP",
                 snps_only=bool(snps_only),
             )
-            return _read_plink_fam_sample_ids(cache_prefix), _count_plink_bim_rows(
-                cache_prefix,
-            )
+            observed_sig = _cache_artifact_signature(cache_prefix)
+            try:
+                return _read_plink_fam_sample_ids(cache_prefix), _count_plink_bim_rows(
+                    cache_prefix,
+                )
+            except Exception as ex:
+                if not _is_likely_broken_plink_cache_error(ex):
+                    raise
+                cache_prefix = _rebuild_broken_plink_cache(
+                    cache_prefix,
+                    prefix,
+                    src_path,
+                    source_label="HMP",
+                    snps_only=bool(snps_only),
+                    observed_signature=observed_sig,
+                    error=ex,
+                    rebuild_fn=lambda: _ensure_plink_cache_for_cli_source(
+                        prefix,
+                        src_path,
+                        source_label="HMP",
+                        snps_only=bool(snps_only),
+                    ),
+                )
+                return _read_plink_fam_sample_ids(cache_prefix), _count_plink_bim_rows(
+                    cache_prefix,
+                )
         except Exception as ex:
             if not _is_cache_resource_error(ex):
                 raise

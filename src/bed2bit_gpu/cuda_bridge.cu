@@ -4066,6 +4066,556 @@ struct FvlmmMergedRhsCache {
     uint32_t k_merged_pad = 0;
 };
 
+struct ImpEmTrackDesc {
+    uint64_t words_offset;
+    uint64_t ckpt_offset;
+    uint64_t scratch_offset;
+    uint32_t state_count;
+    uint32_t state_major;
+};
+
+__device__ __forceinline__ bool imp_cuda_read_mm(
+    const uint64_t* __restrict__ packed_mismatches,
+    const ImpEmTrackDesc& desc,
+    uint32_t marker,
+    uint32_t state,
+    uint32_t marker_count
+) {
+    const uint64_t flat_idx = (desc.state_major != 0u)
+        ? (static_cast<uint64_t>(state) * static_cast<uint64_t>(marker_count) + static_cast<uint64_t>(marker))
+        : (static_cast<uint64_t>(marker) * static_cast<uint64_t>(desc.state_count) + static_cast<uint64_t>(state));
+    const uint64_t word = packed_mismatches[desc.words_offset + (flat_idx >> 6)];
+    return ((word >> (flat_idx & 63ull)) & 1ull) != 0ull;
+}
+
+__device__ __forceinline__ float imp_cuda_block_reduce_sum_f32(float val, float4* smem4) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wid = tid >> 5;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xffffffffu, val, offset);
+    }
+    if (lane == 0u) {
+        smem4[wid].x = val;
+    }
+    __syncthreads();
+    if (wid == 0u) {
+        float v = (lane < 4u) ? smem4[lane].x : 0.0f;
+        #pragma unroll
+        for (int offset = 2; offset > 0; offset >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, offset);
+        }
+        if (lane == 0u) {
+            smem4[0].x = v;
+        }
+    }
+    __syncthreads();
+    const float res = smem4[0].x;
+    __syncthreads();
+    return res;
+}
+
+__device__ __forceinline__ float4 imp_cuda_block_reduce_sum_f32x4(float4 val, float4* smem4) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wid = tid >> 5;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val.x += __shfl_down_sync(0xffffffffu, val.x, offset);
+        val.y += __shfl_down_sync(0xffffffffu, val.y, offset);
+        val.z += __shfl_down_sync(0xffffffffu, val.z, offset);
+        val.w += __shfl_down_sync(0xffffffffu, val.w, offset);
+    }
+    if (lane == 0u) {
+        smem4[wid] = val;
+    }
+    __syncthreads();
+    if (wid == 0u) {
+        float4 v = (lane < 4u) ? smem4[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        #pragma unroll
+        for (int offset = 2; offset > 0; offset >>= 1) {
+            v.x += __shfl_down_sync(0xffffffffu, v.x, offset);
+            v.y += __shfl_down_sync(0xffffffffu, v.y, offset);
+            v.z += __shfl_down_sync(0xffffffffu, v.z, offset);
+            v.w += __shfl_down_sync(0xffffffffu, v.w, offset);
+        }
+        if (lane == 0u) {
+            smem4[0] = v;
+        }
+    }
+    __syncthreads();
+    const float4 res = smem4[0];
+    __syncthreads();
+    return res;
+}
+
+__global__ void imp_em_hmm_batch_f32_kernel(
+    const uint64_t* __restrict__ packed_mismatches,
+    const ImpEmTrackDesc* __restrict__ tracks,
+    const float* __restrict__ recomb_prob,
+    const float* __restrict__ genetic_dist_cm,
+    float* __restrict__ ckpt_fwd,
+    float* __restrict__ ckpt_sum,
+    float* __restrict__ scratch_fwd,
+    double* __restrict__ out_stats_f64,
+    uint32_t track_count,
+    uint32_t marker_count,
+    uint32_t n_blocks,
+    float error_prob,
+    float match_prob
+) {
+    const uint32_t track_id = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    if (track_id >= track_count) return;
+    const ImpEmTrackDesc desc = tracks[track_id];
+    const uint32_t S = desc.state_count;
+    const uint32_t M = marker_count;
+    if (S < 2u || S > 1024u || M == 0u) return;
+
+    __shared__ float scratch_sum[128];
+    __shared__ float4 red_buf4[4];
+
+    const float inv_s = 1.0f / static_cast<float>(S);
+    const float h_factor = static_cast<float>(S) / static_cast<float>(S - 1u);
+
+    float f[8];
+    #pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        const uint32_t s = tid + k * 128u;
+        if (s >= S) break;
+        f[k] = inv_s;
+    }
+    float prev_sum = 1.0f;
+
+    // Pass 1: Forward sweep saving 128-marker checkpoints.
+    for (uint32_t b = 0u; b < n_blocks; ++b) {
+        const uint32_t start = b * 128u;
+        const uint32_t len = (M - start < 128u) ? (M - start) : 128u;
+        const uint64_t ckpt_base = desc.ckpt_offset + static_cast<uint64_t>(b) * static_cast<uint64_t>(S);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const uint32_t s = tid + k * 128u;
+            if (s >= S) break;
+            ckpt_fwd[ckpt_base + static_cast<uint64_t>(s)] = f[k];
+        }
+        if (tid == 0u) {
+            ckpt_sum[static_cast<uint64_t>(track_id) * static_cast<uint64_t>(n_blocks) + static_cast<uint64_t>(b)] = prev_sum;
+        }
+        if (b + 1u < n_blocks) {
+            for (uint32_t local = 0u; local < len; ++local) {
+                const uint32_t m = start + local;
+                const float ps = recomb_prob[m];
+                const float shift = ps * inv_s;
+                const float scale = (1.0f - ps) / prev_sum;
+                float f_sum = 0.0f;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    const uint32_t s = tid + k * 128u;
+                    if (s >= S) break;
+                    const bool mm = imp_cuda_read_mm(packed_mismatches, desc, m, s, M);
+                    const float em = mm ? error_prob : match_prob;
+                    const float nf = em * (scale * f[k] + shift);
+                    f[k] = nf;
+                    f_sum += nf;
+                }
+                prev_sum = imp_cuda_block_reduce_sum_f32(f_sum, red_buf4);
+            }
+        }
+    }
+    // Ensure final checkpoint writes (ckpt_fwd / ckpt_sum) are visible before Pass 2 reads them.
+    __syncthreads();
+
+    // Pass 2: Reverse blockwise forward-to-scratch + fused backward & statistics.
+    float bwd[8];
+    #pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        const uint32_t s = tid + k * 128u;
+        if (s >= S) break;
+        bwd[k] = 1.0f;
+    }
+    double mismatch_acc = 0.0;
+    double switch_dist_acc = 0.0;
+    double switch_prob_acc = 0.0;
+
+    for (int b = static_cast<int>(n_blocks) - 1; b >= 0; --b) {
+        const uint32_t ub = static_cast<uint32_t>(b);
+        const uint32_t start = ub * 128u;
+        const uint32_t len = (M - start < 128u) ? (M - start) : 128u;
+        const uint64_t ckpt_base = desc.ckpt_offset + static_cast<uint64_t>(ub) * static_cast<uint64_t>(S);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const uint32_t s = tid + k * 128u;
+            if (s >= S) break;
+            f[k] = ckpt_fwd[ckpt_base + static_cast<uint64_t>(s)];
+        }
+        prev_sum = ckpt_sum[static_cast<uint64_t>(track_id) * static_cast<uint64_t>(n_blocks) + static_cast<uint64_t>(ub)];
+
+        // 2a: Recompute block forward states into scratch_fwd / scratch_sum.
+        for (uint32_t local = 0u; local < len; ++local) {
+            const uint64_t sc_base = desc.scratch_offset + static_cast<uint64_t>(local) * static_cast<uint64_t>(S);
+            #pragma unroll
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                const uint32_t s = tid + k * 128u;
+                if (s >= S) break;
+                scratch_fwd[sc_base + static_cast<uint64_t>(s)] = f[k];
+            }
+            if (tid == 0u) {
+                scratch_sum[local] = prev_sum;
+            }
+            if (local + 1u < len) {
+                const uint32_t m = start + local;
+                const float ps = recomb_prob[m];
+                const float shift = ps * inv_s;
+                const float scale = (1.0f - ps) / prev_sum;
+                float f_sum = 0.0f;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    const uint32_t s = tid + k * 128u;
+                    if (s >= S) break;
+                    const bool mm = imp_cuda_read_mm(packed_mismatches, desc, m, s, M);
+                    const float em = mm ? error_prob : match_prob;
+                    const float nf = em * (scale * f[k] + shift);
+                    f[k] = nf;
+                    f_sum += nf;
+                }
+                prev_sum = imp_cuda_block_reduce_sum_f32(f_sum, red_buf4);
+            }
+        }
+        __syncthreads();
+
+        // 2b: Backward sweep + fused EM moment statistics.
+        for (int l = static_cast<int>(len) - 1; l >= 0; --l) {
+            const uint32_t ul = static_cast<uint32_t>(l);
+            const uint32_t m = start + ul;
+            const float ps = recomb_prob[m];
+            const float shift = ps * inv_s;
+            const float old_sum = scratch_sum[ul];
+            const float inv_old_sum = 1.0f / old_sum;
+            const float scale = (1.0f - ps) * inv_old_sum;
+            const uint64_t sc_base = desc.scratch_offset + static_cast<uint64_t>(ul) * static_cast<uint64_t>(S);
+
+            float sw_sum = 0.0f;
+            float s_sum = 0.0f;
+            float d_sum = 0.0f;
+            float b_sum = 0.0f;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                const uint32_t s = tid + k * 128u;
+                if (s >= S) break;
+                const float old_f = scratch_fwd[sc_base + static_cast<uint64_t>(s)];
+                const bool mm = imp_cuda_read_mm(packed_mismatches, desc, m, s, M);
+                const float em = mm ? error_prob : match_prob;
+                const float bw = bwd[k];
+                const float bwd_em = bw * em;
+                const float new_f = em * (scale * old_f + shift);
+                const float prob = new_f * bw;
+                const float ratio = old_f * inv_old_sum;
+                const float one_minus_ratio = (ratio < 1.0f) ? (1.0f - ratio) : 0.0f;
+                const float sw_num = bwd_em * shift * one_minus_ratio;
+                bwd[k] = bwd_em;
+                sw_sum += sw_num;
+                s_sum += prob;
+                if (mm) d_sum += prob;
+                b_sum += bwd_em;
+            }
+            const float4 totals = imp_cuda_block_reduce_sum_f32x4(
+                make_float4(sw_sum, s_sum, d_sum, b_sum),
+                red_buf4
+            );
+            if (tid == 0u) {
+                const float mismatch_prob = totals.z / totals.y;
+                const float switch_prob = h_factor * (totals.x / totals.y);
+                mismatch_acc += static_cast<double>(mismatch_prob);
+                if (switch_prob > 0.0f) {
+                    switch_dist_acc += static_cast<double>(genetic_dist_cm[m]);
+                    switch_prob_acc += static_cast<double>(switch_prob);
+                }
+            }
+            if (m > 0u) {
+                const float b_scale = (1.0f - ps) / totals.w;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    const uint32_t s = tid + k * 128u;
+                    if (s >= S) break;
+                    bwd[k] = b_scale * bwd[k] + shift;
+                }
+            }
+        }
+        // Ensure all threads finish reading scratch_sum before next block overwrites it.
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        out_stats_f64[static_cast<uint64_t>(track_id) * 3ull + 0ull] = mismatch_acc;
+        out_stats_f64[static_cast<uint64_t>(track_id) * 3ull + 1ull] = switch_dist_acc;
+        out_stats_f64[static_cast<uint64_t>(track_id) * 3ull + 2ull] = switch_prob_acc;
+    }
+}
+
+// Overlap-Tile parallel EM-HMM kernel (TILE_CORE=256, dynamic TILE_HALO, SUB_LEN=32)
+// with non-negative switch numerator (Option C: eliminates 1 - J/P cancellation).
+__global__ void imp_em_hmm_tiled_batch_f32_kernel(
+    const uint64_t* __restrict__ packed_mismatches,
+    const ImpEmTrackDesc* __restrict__ tracks,
+    const float* __restrict__ recomb_prob,
+    const float* __restrict__ genetic_dist_cm,
+    float* __restrict__ ckpt_fwd,
+    float* __restrict__ ckpt_sum,
+    float* __restrict__ scratch_fwd,
+    double* __restrict__ out_tile_stats_f64,
+    uint32_t track_count,
+    uint32_t marker_count,
+    uint32_t n_tiles,
+    uint32_t tile_halo,
+    float error_prob,
+    float match_prob
+) {
+    const uint32_t track_id = blockIdx.x;
+    const uint32_t tile_id = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    if (track_id >= track_count || tile_id >= n_tiles) return;
+    const ImpEmTrackDesc desc = tracks[track_id];
+    const uint32_t S = desc.state_count;
+    const uint32_t M = marker_count;
+    if (S < 2u || S > 1024u || M == 0u) return;
+
+    const uint32_t core_start = tile_id * 256u;
+    if (core_start >= M) return;
+    const uint32_t core_end = (M < core_start + 256u) ? M : (core_start + 256u);
+    const uint32_t core_len = core_end - core_start;
+    const uint32_t halo_left_start = (core_start > tile_halo) ? (core_start - tile_halo) : 0u;
+    const uint32_t halo_right_end = (M < core_end + tile_halo) ? M : (core_end + tile_halo);
+    const uint32_t n_sub = (core_len + 31u) / 32u;
+
+    const uint64_t tile_ckpt_base = desc.ckpt_offset + static_cast<uint64_t>(tile_id) * 8ull * static_cast<uint64_t>(S);
+    const uint64_t tile_scratch_base = desc.scratch_offset + static_cast<uint64_t>(tile_id) * 32ull * static_cast<uint64_t>(S);
+    const uint64_t tile_sum_base = (static_cast<uint64_t>(track_id) * static_cast<uint64_t>(n_tiles) + static_cast<uint64_t>(tile_id)) * 8ull;
+
+    __shared__ float scratch_sum[32];
+    __shared__ float4 red_buf4[4];
+
+    const float inv_s = 1.0f / static_cast<float>(S);
+    const float h_factor = static_cast<float>(S) / static_cast<float>(S - 1u);
+
+    float f[8];
+    #pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        const uint32_t s = tid + k * 128u;
+        if (s >= S) break;
+        f[k] = inv_s;
+    }
+    float prev_sum = 1.0f;
+
+    // 1. Left halo forward warmup.
+    for (uint32_t m = halo_left_start; m < core_start; ++m) {
+        const float ps = recomb_prob[m];
+        const float shift = ps * inv_s;
+        const float scale = (1.0f - ps) / prev_sum;
+        float f_sum = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const uint32_t s = tid + k * 128u;
+            if (s >= S) break;
+            const bool mm = imp_cuda_read_mm(packed_mismatches, desc, m, s, M);
+            const float em = mm ? error_prob : match_prob;
+            const float nf = em * (scale * f[k] + shift);
+            f[k] = nf;
+            f_sum += nf;
+        }
+        prev_sum = imp_cuda_block_reduce_sum_f32(f_sum, red_buf4);
+    }
+
+    // 2. Core forward sweep saving <= 8 sub-block checkpoints (SUB_LEN = 32).
+    for (uint32_t sub = 0u; sub < n_sub; ++sub) {
+        const uint32_t sub_start = core_start + sub * 32u;
+        const uint32_t sub_len = (core_end - sub_start < 32u) ? (core_end - sub_start) : 32u;
+        const uint64_t ckpt_base = tile_ckpt_base + static_cast<uint64_t>(sub) * static_cast<uint64_t>(S);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const uint32_t s = tid + k * 128u;
+            if (s >= S) break;
+            ckpt_fwd[ckpt_base + static_cast<uint64_t>(s)] = f[k];
+        }
+        if (tid == 0u) {
+            ckpt_sum[tile_sum_base + static_cast<uint64_t>(sub)] = prev_sum;
+        }
+        if (sub + 1u < n_sub) {
+            for (uint32_t local = 0u; local < sub_len; ++local) {
+                const uint32_t m = sub_start + local;
+                const float ps = recomb_prob[m];
+                const float shift = ps * inv_s;
+                const float scale = (1.0f - ps) / prev_sum;
+                float f_sum = 0.0f;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    const uint32_t s = tid + k * 128u;
+                    if (s >= S) break;
+                    const bool mm = imp_cuda_read_mm(packed_mismatches, desc, m, s, M);
+                    const float em = mm ? error_prob : match_prob;
+                    const float nf = em * (scale * f[k] + shift);
+                    f[k] = nf;
+                    f_sum += nf;
+                }
+                prev_sum = imp_cuda_block_reduce_sum_f32(f_sum, red_buf4);
+            }
+        }
+    }
+    __syncthreads();
+
+    // 3. Right halo backward warmup.
+    float bwd[8];
+    #pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        const uint32_t s = tid + k * 128u;
+        if (s >= S) break;
+        bwd[k] = 1.0f;
+    }
+    if (core_end < halo_right_end) {
+        for (int m_i = static_cast<int>(halo_right_end) - 1; m_i >= static_cast<int>(core_end); --m_i) {
+            const uint32_t m = static_cast<uint32_t>(m_i);
+            const float ps = recomb_prob[m];
+            const float shift = ps * inv_s;
+            float b_sum = 0.0f;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                const uint32_t s = tid + k * 128u;
+                if (s >= S) break;
+                const bool mm = imp_cuda_read_mm(packed_mismatches, desc, m, s, M);
+                const float em = mm ? error_prob : match_prob;
+                const float bwd_em = bwd[k] * em;
+                bwd[k] = bwd_em;
+                b_sum += bwd_em;
+            }
+            const float total_bwd = imp_cuda_block_reduce_sum_f32(b_sum, red_buf4);
+            const float b_scale = (1.0f - ps) / total_bwd;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                const uint32_t s = tid + k * 128u;
+                if (s >= S) break;
+                bwd[k] = b_scale * bwd[k] + shift;
+            }
+        }
+    }
+
+    // 4. Reverse sub-block forward-to-scratch + fused backward & Option-C statistics.
+    double mismatch_acc = 0.0;
+    double switch_dist_acc = 0.0;
+    double switch_prob_acc = 0.0;
+
+    for (int sub_i = static_cast<int>(n_sub) - 1; sub_i >= 0; --sub_i) {
+        const uint32_t sub = static_cast<uint32_t>(sub_i);
+        const uint32_t sub_start = core_start + sub * 32u;
+        const uint32_t sub_len = (core_end - sub_start < 32u) ? (core_end - sub_start) : 32u;
+        const uint64_t ckpt_base = tile_ckpt_base + static_cast<uint64_t>(sub) * static_cast<uint64_t>(S);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const uint32_t s = tid + k * 128u;
+            if (s >= S) break;
+            f[k] = ckpt_fwd[ckpt_base + static_cast<uint64_t>(s)];
+        }
+        prev_sum = ckpt_sum[tile_sum_base + static_cast<uint64_t>(sub)];
+
+        for (uint32_t local = 0u; local < sub_len; ++local) {
+            const uint64_t sc_base = tile_scratch_base + static_cast<uint64_t>(local) * static_cast<uint64_t>(S);
+            #pragma unroll
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                const uint32_t s = tid + k * 128u;
+                if (s >= S) break;
+                scratch_fwd[sc_base + static_cast<uint64_t>(s)] = f[k];
+            }
+            if (tid == 0u) {
+                scratch_sum[local] = prev_sum;
+            }
+            if (local + 1u < sub_len) {
+                const uint32_t m = sub_start + local;
+                const float ps = recomb_prob[m];
+                const float shift = ps * inv_s;
+                const float scale = (1.0f - ps) / prev_sum;
+                float f_sum = 0.0f;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    const uint32_t s = tid + k * 128u;
+                    if (s >= S) break;
+                    const bool mm = imp_cuda_read_mm(packed_mismatches, desc, m, s, M);
+                    const float em = mm ? error_prob : match_prob;
+                    const float nf = em * (scale * f[k] + shift);
+                    f[k] = nf;
+                    f_sum += nf;
+                }
+                prev_sum = imp_cuda_block_reduce_sum_f32(f_sum, red_buf4);
+            }
+        }
+        __syncthreads();
+
+        for (int l = static_cast<int>(sub_len) - 1; l >= 0; --l) {
+            const uint32_t ul = static_cast<uint32_t>(l);
+            const uint32_t m = sub_start + ul;
+            const float ps = recomb_prob[m];
+            const float shift = ps * inv_s;
+            const float old_sum = scratch_sum[ul];
+            const float inv_old_sum = 1.0f / old_sum;
+            const float scale = (1.0f - ps) * inv_old_sum;
+            const uint64_t sc_base = tile_scratch_base + static_cast<uint64_t>(ul) * static_cast<uint64_t>(S);
+
+            float sw_sum = 0.0f;
+            float s_sum = 0.0f;
+            float d_sum = 0.0f;
+            float b_sum = 0.0f;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                const uint32_t s = tid + k * 128u;
+                if (s >= S) break;
+                const float old_f = scratch_fwd[sc_base + static_cast<uint64_t>(s)];
+                const bool mm = imp_cuda_read_mm(packed_mismatches, desc, m, s, M);
+                const float em = mm ? error_prob : match_prob;
+                const float bw = bwd[k];
+                const float bwd_em = bw * em;
+                const float new_f = em * (scale * old_f + shift);
+                const float prob = new_f * bw;
+                const float ratio = old_f * inv_old_sum;
+                const float one_minus_ratio = (ratio < 1.0f) ? (1.0f - ratio) : 0.0f;
+                const float sw_num = bwd_em * shift * one_minus_ratio;
+                bwd[k] = bwd_em;
+                sw_sum += sw_num;
+                s_sum += prob;
+                if (mm) d_sum += prob;
+                b_sum += bwd_em;
+            }
+            const float4 totals = imp_cuda_block_reduce_sum_f32x4(
+                make_float4(sw_sum, s_sum, d_sum, b_sum),
+                red_buf4
+            );
+            if (tid == 0u) {
+                const float mismatch_prob = totals.z / totals.y;
+                const float switch_prob = h_factor * (totals.x / totals.y);
+                mismatch_acc += static_cast<double>(mismatch_prob);
+                if (switch_prob > 0.0f) {
+                    switch_dist_acc += static_cast<double>(genetic_dist_cm[m]);
+                    switch_prob_acc += static_cast<double>(switch_prob);
+                }
+            }
+            if (m > core_start) {
+                const float b_scale = (1.0f - ps) / totals.w;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    const uint32_t s = tid + k * 128u;
+                    if (s >= S) break;
+                    bwd[k] = b_scale * bwd[k] + shift;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        const uint64_t out_base = (static_cast<uint64_t>(track_id) * static_cast<uint64_t>(n_tiles) + static_cast<uint64_t>(tile_id)) * 3ull;
+        out_tile_stats_f64[out_base + 0ull] = mismatch_acc;
+        out_tile_stats_f64[out_base + 1ull] = switch_dist_acc;
+        out_tile_stats_f64[out_base + 2ull] = switch_prob_acc;
+    }
+}
+
 struct JxCudaBed2BitCtx {
     int device_id = 0;
     cudaStream_t stream = nullptr;
@@ -4103,6 +4653,22 @@ struct JxCudaBed2BitCtx {
     void* buf_fvlmm_y_rot = nullptr;
     size_t cap_fvlmm_y_rot = 0;
     FvlmmMergedRhsCache fvlmm_merged_rhs;
+    void* buf_imp_em_packed = nullptr;
+    size_t cap_imp_em_packed = 0;
+    void* buf_imp_em_tracks = nullptr;
+    size_t cap_imp_em_tracks = 0;
+    void* buf_imp_em_recomb = nullptr;
+    size_t cap_imp_em_recomb = 0;
+    void* buf_imp_em_dist = nullptr;
+    size_t cap_imp_em_dist = 0;
+    void* buf_imp_em_ckpt_fwd = nullptr;
+    size_t cap_imp_em_ckpt_fwd = 0;
+    void* buf_imp_em_ckpt_sum = nullptr;
+    size_t cap_imp_em_ckpt_sum = 0;
+    void* buf_imp_em_scratch_fwd = nullptr;
+    size_t cap_imp_em_scratch_fwd = 0;
+    void* buf_imp_em_out = nullptr;
+    size_t cap_imp_em_out = 0;
 
     // One-shot Reduce -> Refine device cache metadata for max6 bitset blocks.
     bool max6_cache_valid = false;
@@ -4142,7 +4708,15 @@ struct JxCudaBed2BitCtx {
             + static_cast<uint64_t>(cap_grm_out)
             + static_cast<uint64_t>(cap_fvlmm_panel_z)
             + static_cast<uint64_t>(cap_fvlmm_y_rot)
-            + static_cast<uint64_t>(fvlmm_merged_rhs.cap);
+            + static_cast<uint64_t>(fvlmm_merged_rhs.cap)
+            + static_cast<uint64_t>(cap_imp_em_packed)
+            + static_cast<uint64_t>(cap_imp_em_tracks)
+            + static_cast<uint64_t>(cap_imp_em_recomb)
+            + static_cast<uint64_t>(cap_imp_em_dist)
+            + static_cast<uint64_t>(cap_imp_em_ckpt_fwd)
+            + static_cast<uint64_t>(cap_imp_em_ckpt_sum)
+            + static_cast<uint64_t>(cap_imp_em_scratch_fwd)
+            + static_cast<uint64_t>(cap_imp_em_out);
     }
 
     bool drain_if_dirty_locked(char* err_buf, size_t err_cap) {
@@ -4897,6 +5471,14 @@ void jx_cuda_bed2bit_destroy(JxCudaBed2BitCtx* ctx) {
     if (ctx->buf_fvlmm_panel_z) cudaFree(ctx->buf_fvlmm_panel_z);
     if (ctx->buf_fvlmm_y_rot) cudaFree(ctx->buf_fvlmm_y_rot);
     if (ctx->fvlmm_merged_rhs.buf) cudaFree(ctx->fvlmm_merged_rhs.buf);
+    if (ctx->buf_imp_em_packed) cudaFree(ctx->buf_imp_em_packed);
+    if (ctx->buf_imp_em_tracks) cudaFree(ctx->buf_imp_em_tracks);
+    if (ctx->buf_imp_em_recomb) cudaFree(ctx->buf_imp_em_recomb);
+    if (ctx->buf_imp_em_dist) cudaFree(ctx->buf_imp_em_dist);
+    if (ctx->buf_imp_em_ckpt_fwd) cudaFree(ctx->buf_imp_em_ckpt_fwd);
+    if (ctx->buf_imp_em_ckpt_sum) cudaFree(ctx->buf_imp_em_ckpt_sum);
+    if (ctx->buf_imp_em_scratch_fwd) cudaFree(ctx->buf_imp_em_scratch_fwd);
+    if (ctx->buf_imp_em_out) cudaFree(ctx->buf_imp_em_out);
     if (ctx->cublas) {
         const CublasApi& cublas = load_cublas_api();
         if (cublas.destroy) cublas.destroy(ctx->cublas);
@@ -10411,6 +10993,282 @@ int jx_cuda_bed2bit_grm_int_score_batch(
             g->prof_qpairs_ms += static_cast<double>(ms23);
             g->prof_d2h_ms += static_cast<double>(ms34);
         }
+    }
+    return 0;
+}
+
+int jx_cuda_bed2bit_imp_em_hmm_batch(
+    JxCudaBed2BitCtx* ctx,
+    const uint64_t* packed_mismatches,
+    size_t packed_words_len,
+    const ImpEmTrackDesc* tracks,
+    uint32_t track_count,
+    const float* recomb_prob,
+    const float* genetic_dist_cm,
+    uint32_t marker_count,
+    float error_prob,
+    float match_prob,
+    double* out_stats_f64,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx) {
+        write_err(err_buf, err_cap, "Null CUDA context for imp_em_hmm_batch");
+        return -1;
+    }
+    if (track_count == 0u) {
+        return 0;
+    }
+    if (!packed_mismatches || !tracks || !recomb_prob || !genetic_dist_cm || !out_stats_f64 ||
+        marker_count == 0u || packed_words_len == 0u) {
+        write_err(err_buf, err_cap, "Invalid arguments to cuda imp_em_hmm_batch");
+        return -2;
+    }
+    if (!(error_prob > 0.0f) || !(match_prob > 0.0f)) {
+        write_err(err_buf, err_cap, "Non-positive emission probabilities in cuda imp_em_hmm_batch");
+        return -2;
+    }
+
+    const uint32_t n_blocks = (marker_count + 127u) / 128u;
+    const uint32_t block_len = (marker_count < 128u) ? marker_count : 128u;
+    uint64_t total_ckpt_floats = 0ull;
+    uint64_t total_scratch_floats = 0ull;
+    std::vector<ImpEmTrackDesc> staged_tracks(track_count);
+    for (uint32_t t = 0u; t < track_count; ++t) {
+        const uint32_t s = tracks[t].state_count;
+        if (s < 2u || s > 1024u) {
+            write_err(err_buf, err_cap, "cuda imp_em_hmm_batch track state_count out of [2, 1024]");
+            return -2;
+        }
+        const uint64_t bits_needed = static_cast<uint64_t>(s) * static_cast<uint64_t>(marker_count);
+        const uint64_t words_needed = (bits_needed + 63ull) >> 6;
+        if (tracks[t].words_offset > packed_words_len ||
+            words_needed > packed_words_len - tracks[t].words_offset) {
+            write_err(err_buf, err_cap, "cuda imp_em_hmm_batch packed_mismatches bounds exceeded");
+            return -2;
+        }
+        staged_tracks[t].words_offset = tracks[t].words_offset;
+        staged_tracks[t].ckpt_offset = total_ckpt_floats;
+        staged_tracks[t].scratch_offset = total_scratch_floats;
+        staged_tracks[t].state_count = s;
+        staged_tracks[t].state_major = tracks[t].state_major ? 1u : 0u;
+        total_ckpt_floats += static_cast<uint64_t>(n_blocks) * static_cast<uint64_t>(s);
+        total_scratch_floats += static_cast<uint64_t>(block_len) * static_cast<uint64_t>(s);
+    }
+
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) {
+        return -3;
+    }
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) {
+        return -7;
+    }
+
+    const size_t packed_bytes = packed_words_len * sizeof(uint64_t);
+    const size_t tracks_bytes = static_cast<size_t>(track_count) * sizeof(ImpEmTrackDesc);
+    const size_t marker_bytes = static_cast<size_t>(marker_count) * sizeof(float);
+    const size_t ckpt_fwd_bytes = static_cast<size_t>(total_ckpt_floats) * sizeof(float);
+    const size_t ckpt_sum_bytes =
+        static_cast<size_t>(track_count) * static_cast<size_t>(n_blocks) * sizeof(float);
+    const size_t scratch_fwd_bytes = static_cast<size_t>(total_scratch_floats) * sizeof(float);
+    const size_t out_bytes = static_cast<size_t>(track_count) * 3u * sizeof(double);
+
+    if (!ensure_device_buffer(ctx->buf_imp_em_packed, ctx->cap_imp_em_packed, packed_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_em_tracks, ctx->cap_imp_em_tracks, tracks_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_em_recomb, ctx->cap_imp_em_recomb, marker_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_em_dist, ctx->cap_imp_em_dist, marker_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_em_ckpt_fwd, ctx->cap_imp_em_ckpt_fwd, ckpt_fwd_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_em_ckpt_sum, ctx->cap_imp_em_ckpt_sum, ckpt_sum_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_em_scratch_fwd, ctx->cap_imp_em_scratch_fwd, scratch_fwd_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_em_out, ctx->cap_imp_em_out, out_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+
+    if (!check_cuda(cudaMemcpyAsync(ctx->buf_imp_em_packed, packed_mismatches, packed_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_em packed", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_em_tracks, staged_tracks.data(), tracks_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_em tracks", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_em_recomb, recomb_prob, marker_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_em recomb", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_em_dist, genetic_dist_cm, marker_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_em dist", err_buf, err_cap)) {
+        ctx->stream_dirty = true;
+        return -5;
+    }
+
+    imp_em_hmm_batch_f32_kernel<<<track_count, 128, 0, ctx->stream>>>(
+        static_cast<const uint64_t*>(ctx->buf_imp_em_packed),
+        static_cast<const ImpEmTrackDesc*>(ctx->buf_imp_em_tracks),
+        static_cast<const float*>(ctx->buf_imp_em_recomb),
+        static_cast<const float*>(ctx->buf_imp_em_dist),
+        static_cast<float*>(ctx->buf_imp_em_ckpt_fwd),
+        static_cast<float*>(ctx->buf_imp_em_ckpt_sum),
+        static_cast<float*>(ctx->buf_imp_em_scratch_fwd),
+        static_cast<double*>(ctx->buf_imp_em_out),
+        track_count,
+        marker_count,
+        n_blocks,
+        error_prob,
+        match_prob
+    );
+    if (!check_cuda(cudaGetLastError(), "launch imp_em_hmm_batch_f32_kernel", err_buf, err_cap)) {
+        ctx->stream_dirty = true;
+        return -6;
+    }
+    if (!check_cuda(cudaMemcpyAsync(out_stats_f64, ctx->buf_imp_em_out, out_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H imp_em out", err_buf, err_cap)) {
+        ctx->stream_dirty = true;
+        return -7;
+    }
+    if (!check_cuda(cudaStreamSynchronize(ctx->stream), "sync imp_em_hmm_batch", err_buf, err_cap)) {
+        ctx->stream_dirty = true;
+        return -8;
+    }
+    return 0;
+}
+
+int jx_cuda_bed2bit_imp_em_hmm_tiled_batch(
+    JxCudaBed2BitCtx* ctx,
+    const uint64_t* packed_mismatches,
+    size_t packed_words_len,
+    const ImpEmTrackDesc* tracks,
+    uint32_t track_count,
+    const float* recomb_prob,
+    const float* genetic_dist_cm,
+    uint32_t marker_count,
+    uint32_t tile_halo,
+    float error_prob,
+    float match_prob,
+    double* out_stats_f64,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx) {
+        write_err(err_buf, err_cap, "Null CUDA context for imp_em_hmm_tiled_batch");
+        return -1;
+    }
+    if (track_count == 0u) {
+        return 0;
+    }
+    if (!packed_mismatches || !tracks || !recomb_prob || !genetic_dist_cm || !out_stats_f64 ||
+        marker_count == 0u || packed_words_len == 0u) {
+        write_err(err_buf, err_cap, "Invalid arguments to cuda imp_em_hmm_tiled_batch");
+        return -2;
+    }
+    if (tile_halo > 512u) {
+        write_err(err_buf, err_cap, "tile_halo exceeds maximum 512 in cuda imp_em_hmm_tiled_batch");
+        return -2;
+    }
+    if (!(error_prob > 0.0f) || !(match_prob > 0.0f)) {
+        write_err(err_buf, err_cap, "Non-positive emission probabilities in cuda imp_em_hmm_tiled_batch");
+        return -2;
+    }
+
+    const uint32_t n_tiles = (marker_count + 255u) / 256u;
+    if (n_tiles > ctx->max_grid_y) {
+        write_err(err_buf, err_cap, "cuda imp_em_hmm_tiled_batch n_tiles exceeds max_grid_y");
+        return -2;
+    }
+    uint64_t total_ckpt_floats = 0ull;
+    uint64_t total_scratch_floats = 0ull;
+    std::vector<ImpEmTrackDesc> staged_tracks(track_count);
+    for (uint32_t t = 0u; t < track_count; ++t) {
+        const uint32_t s = tracks[t].state_count;
+        if (s < 2u || s > 1024u) {
+            write_err(err_buf, err_cap, "cuda imp_em_hmm_tiled_batch track state_count out of [2, 1024]");
+            return -2;
+        }
+        const uint64_t bits_needed = static_cast<uint64_t>(s) * static_cast<uint64_t>(marker_count);
+        const uint64_t words_needed = (bits_needed + 63ull) >> 6;
+        if (tracks[t].words_offset > packed_words_len ||
+            words_needed > packed_words_len - tracks[t].words_offset) {
+            write_err(err_buf, err_cap, "cuda imp_em_hmm_tiled_batch packed_mismatches bounds exceeded");
+            return -2;
+        }
+        staged_tracks[t].words_offset = tracks[t].words_offset;
+        staged_tracks[t].ckpt_offset = total_ckpt_floats;
+        staged_tracks[t].scratch_offset = total_scratch_floats;
+        staged_tracks[t].state_count = s;
+        staged_tracks[t].state_major = tracks[t].state_major ? 1u : 0u;
+        total_ckpt_floats += static_cast<uint64_t>(n_tiles) * 8ull * static_cast<uint64_t>(s);
+        total_scratch_floats += static_cast<uint64_t>(n_tiles) * 32ull * static_cast<uint64_t>(s);
+    }
+
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) {
+        return -3;
+    }
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) {
+        return -7;
+    }
+
+    const size_t packed_bytes = packed_words_len * sizeof(uint64_t);
+    const size_t tracks_bytes = static_cast<size_t>(track_count) * sizeof(ImpEmTrackDesc);
+    const size_t marker_bytes = static_cast<size_t>(marker_count) * sizeof(float);
+    const size_t ckpt_fwd_bytes = static_cast<size_t>(total_ckpt_floats) * sizeof(float);
+    const size_t ckpt_sum_bytes =
+        static_cast<size_t>(track_count) * static_cast<size_t>(n_tiles) * 8u * sizeof(float);
+    const size_t scratch_fwd_bytes = static_cast<size_t>(total_scratch_floats) * sizeof(float);
+    const size_t out_tile_elems = static_cast<size_t>(track_count) * static_cast<size_t>(n_tiles) * 3u;
+    const size_t out_bytes = out_tile_elems * sizeof(double);
+
+    if (!ensure_device_buffer(ctx->buf_imp_em_packed, ctx->cap_imp_em_packed, packed_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_em_tracks, ctx->cap_imp_em_tracks, tracks_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_em_recomb, ctx->cap_imp_em_recomb, marker_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_em_dist, ctx->cap_imp_em_dist, marker_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_em_ckpt_fwd, ctx->cap_imp_em_ckpt_fwd, ckpt_fwd_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_em_ckpt_sum, ctx->cap_imp_em_ckpt_sum, ckpt_sum_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_em_scratch_fwd, ctx->cap_imp_em_scratch_fwd, scratch_fwd_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_em_out, ctx->cap_imp_em_out, out_bytes, err_buf, err_cap)) {
+        return -4;
+    }
+
+    if (!check_cuda(cudaMemcpyAsync(ctx->buf_imp_em_packed, packed_mismatches, packed_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_em tiled packed", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_em_tracks, staged_tracks.data(), tracks_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_em tiled tracks", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_em_recomb, recomb_prob, marker_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_em tiled recomb", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_em_dist, genetic_dist_cm, marker_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_em tiled dist", err_buf, err_cap)) {
+        ctx->stream_dirty = true;
+        return -5;
+    }
+
+    const dim3 grid(track_count, n_tiles, 1u);
+    imp_em_hmm_tiled_batch_f32_kernel<<<grid, 128, 0, ctx->stream>>>(
+        static_cast<const uint64_t*>(ctx->buf_imp_em_packed),
+        static_cast<const ImpEmTrackDesc*>(ctx->buf_imp_em_tracks),
+        static_cast<const float*>(ctx->buf_imp_em_recomb),
+        static_cast<const float*>(ctx->buf_imp_em_dist),
+        static_cast<float*>(ctx->buf_imp_em_ckpt_fwd),
+        static_cast<float*>(ctx->buf_imp_em_ckpt_sum),
+        static_cast<float*>(ctx->buf_imp_em_scratch_fwd),
+        static_cast<double*>(ctx->buf_imp_em_out),
+        track_count,
+        marker_count,
+        n_tiles,
+        tile_halo,
+        error_prob,
+        match_prob
+    );
+    if (!check_cuda(cudaGetLastError(), "launch imp_em_hmm_tiled_batch_f32_kernel", err_buf, err_cap)) {
+        ctx->stream_dirty = true;
+        return -6;
+    }
+    std::vector<double> host_tile_stats(out_tile_elems);
+    if (!check_cuda(cudaMemcpyAsync(host_tile_stats.data(), ctx->buf_imp_em_out, out_bytes, cudaMemcpyDeviceToHost, ctx->stream), "D2H imp_em tiled out", err_buf, err_cap)) {
+        ctx->stream_dirty = true;
+        return -7;
+    }
+    if (!check_cuda(cudaStreamSynchronize(ctx->stream), "sync imp_em_hmm_tiled_batch", err_buf, err_cap)) {
+        ctx->stream_dirty = true;
+        return -8;
+    }
+    for (uint32_t t = 0u; t < track_count; ++t) {
+        double m_sum = 0.0;
+        double d_sum = 0.0;
+        double s_sum = 0.0;
+        for (uint32_t tile = 0u; tile < n_tiles; ++tile) {
+            const size_t base = (static_cast<size_t>(t) * static_cast<size_t>(n_tiles) + static_cast<size_t>(tile)) * 3u;
+            m_sum += host_tile_stats[base + 0u];
+            d_sum += host_tile_stats[base + 1u];
+            s_sum += host_tile_stats[base + 2u];
+        }
+        out_stats_f64[static_cast<size_t>(t) * 3u + 0u] = m_sum;
+        out_stats_f64[static_cast<size_t>(t) * 3u + 1u] = d_sum;
+        out_stats_f64[static_cast<size_t>(t) * 3u + 2u] = s_sum;
     }
     return 0;
 }

@@ -665,7 +665,7 @@ fn sum_em_lanes_2(first: &[f32], second: &[f32]) -> [f32; 2] {
     sums
 }
 
-struct EmMismatchCache {
+pub(crate) struct EmMismatchCache {
     marker_count: usize,
     state_count: usize,
     track_count: usize,
@@ -675,7 +675,24 @@ struct EmMismatchCache {
 }
 
 impl EmMismatchCache {
-    fn build(
+    pub(crate) fn state_count(&self) -> usize {
+        self.state_count
+    }
+
+    pub(crate) fn track_count(&self) -> usize {
+        self.track_count
+    }
+
+    pub(crate) fn is_state_major(&self) -> bool {
+        self.state_major
+    }
+
+    pub(crate) fn track_words(&self, track: usize) -> &[u64] {
+        let start = track * self.words_per_track;
+        &self.packed_mismatches[start..start + self.words_per_track]
+    }
+
+    pub(crate) fn build(
         observations_by_track: &[&[Option<u16>]],
         states: &CompositePanel,
     ) -> Result<Self, String> {
@@ -747,6 +764,32 @@ impl EmMismatchCache {
                 }
             }
         }
+        Ok(cache)
+    }
+
+    /// Builds a marker-major (`flat_index = marker * state_count + state`) mismatch
+    /// bitmap for GPU EM-HMM coalesced warp/simdgroup memory reads. Uses the fast
+    /// packed biallelic builder followed by a 64x64 bit-matrix transpose.
+    pub(crate) fn build_marker_major(
+        observations_by_track: &[&[Option<u16>]],
+        states: &CompositePanel,
+    ) -> Result<Self, String> {
+        let mut cache = Self::build(observations_by_track, states)?;
+        if !cache.state_major {
+            return Ok(cache);
+        }
+        let marker_count = cache.marker_count;
+        let state_count = cache.state_count;
+        let words_per_track = cache.words_per_track;
+        let mut transposed = vec![0_u64; cache.packed_mismatches.len()];
+        for track in 0..cache.track_count {
+            let src_start = track * words_per_track;
+            let src = &cache.packed_mismatches[src_start..src_start + words_per_track];
+            let dst = &mut transposed[src_start..src_start + words_per_track];
+            transpose_state_major_to_marker_major(src, dst, state_count, marker_count);
+        }
+        cache.packed_mismatches = transposed;
+        cache.state_major = false;
         Ok(cache)
     }
 
@@ -1756,6 +1799,524 @@ fn beagle_em_parameter_stats_pair_from_cache(
         ));
     }
     Ok((stats[0], stats[1]))
+}
+
+pub(crate) const IMP_EM_GPU_MAX_STATES: usize = 1024;
+
+/// IMP GPU acceleration is opt-in (`JX_IMP_GPU=1/true/on/yes`) while under
+/// validation and tuning; unset defaults to CPU.
+pub(crate) fn imp_gpu_enabled() -> bool {
+    match std::env::var("JX_IMP_GPU") {
+        Ok(val) => {
+            let trimmed = val.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("on")
+                || trimmed.eq_ignore_ascii_case("yes")
+        }
+        Err(_) => false,
+    }
+}
+
+/// Controls whether the GPU EM-HMM path transposes state-major mismatch bitmaps
+/// into marker-major layout (`JX_IMP_GPU_LAYOUT=state_major|marker_major`).
+pub(crate) fn imp_gpu_use_marker_major() -> bool {
+    match std::env::var("JX_IMP_GPU_LAYOUT") {
+        Ok(val) => !val.trim().eq_ignore_ascii_case("state_major"),
+        Err(_) => true,
+    }
+}
+
+/// Route-B GPU-native Overlap-Tile parallel EM-HMM mode (`JX_IMP_GPU_MODE=exact|tiled`).
+/// Defaults to `exact` (Option-C, zero halo truncation bias) when `JX_IMP_GPU=1`;
+/// set `JX_IMP_GPU_MODE=tiled` to enable Overlap-Tile mode.
+pub(crate) fn imp_gpu_tiled_enabled() -> bool {
+    match std::env::var("JX_IMP_GPU_MODE") {
+        Ok(val) => val.trim().eq_ignore_ascii_case("tiled"),
+        Err(_) => false,
+    }
+}
+
+pub(crate) const IMP_GPU_DEFAULT_TILE_HALO: u32 = 64;
+pub(crate) const IMP_GPU_MIN_TILE_HALO: u32 = 16;
+pub(crate) const IMP_GPU_MAX_TILE_HALO: u32 = 256;
+
+pub(crate) fn parse_imp_gpu_tile_halo(raw: Option<&str>) -> u32 {
+    match raw.and_then(|val| val.trim().parse::<u32>().ok()) {
+        Some(parsed) => parsed.clamp(IMP_GPU_MIN_TILE_HALO, IMP_GPU_MAX_TILE_HALO),
+        None => IMP_GPU_DEFAULT_TILE_HALO,
+    }
+}
+
+/// Overlap-Tile halo width (in markers on each side of the 256-marker core)
+/// for Route-B GPU EM-HMM (`JX_IMP_GPU_TILE_HALO`, default 64, clamped to 16..=256).
+pub(crate) fn imp_gpu_tile_halo() -> u32 {
+    let env_val = std::env::var("JX_IMP_GPU_TILE_HALO").ok();
+    parse_imp_gpu_tile_halo(env_val.as_deref())
+}
+
+pub(crate) fn imp_em_switch_diag_enabled() -> bool {
+    std::env::var("JANUSX_IMP_EM_SWITCH_DIAG").is_ok_and(|v| v.trim() == "1")
+}
+
+#[inline]
+fn write_bit_chunk(words: &mut [u64], bit_start: usize, bits: u64, count: usize) {
+    debug_assert!(count > 0 && count <= 64);
+    let word_index = bit_start >> 6;
+    let bit_offset = bit_start & 63;
+    words[word_index] |= bits << bit_offset;
+    if bit_offset + count > 64 {
+        words[word_index + 1] |= bits >> (64 - bit_offset);
+    }
+}
+
+#[inline]
+fn transpose_bit_matrix_64x64(a: &mut [u64; 64]) {
+    for (j, mask) in [
+        (32usize, 0x0000_0000_FFFF_FFFF_u64),
+        (16, 0x0000_FFFF_0000_FFFF_u64),
+        (8, 0x00FF_00FF_00FF_00FF_u64),
+        (4, 0x0F0F_0F0F_0F0F_0F0F_u64),
+        (2, 0x3333_3333_3333_3333_u64),
+        (1, 0x5555_5555_5555_5555_u64),
+    ] {
+        let mut k = 0usize;
+        while k < 64 {
+            for i in 0..j {
+                let t = ((a[k + i] >> j) ^ a[k + i + j]) & mask;
+                a[k + i + j] ^= t;
+                a[k + i] ^= t << j;
+            }
+            k += j * 2;
+        }
+    }
+}
+
+fn transpose_state_major_to_marker_major(
+    src: &[u64],
+    dst: &mut [u64],
+    state_count: usize,
+    marker_count: usize,
+) {
+    let mut s0 = 0usize;
+    while s0 < state_count {
+        let sh = (state_count - s0).min(64);
+        let mut m0 = 0usize;
+        while m0 < marker_count {
+            let mw = (marker_count - m0).min(64);
+            let mut tile = [0_u64; 64];
+            for r in 0..sh {
+                tile[r] = read_bit_chunk(src, (s0 + r) * marker_count + m0, mw);
+            }
+            transpose_bit_matrix_64x64(&mut tile);
+            for c in 0..mw {
+                write_bit_chunk(dst, (m0 + c) * state_count + s0, tile[c], sh);
+            }
+            m0 += 64;
+        }
+        s0 += 64;
+    }
+}
+
+pub(crate) struct EmGpuTrackRef<'a> {
+    pub(crate) packed_words: &'a [u64],
+    pub(crate) state_count: usize,
+    pub(crate) state_major: bool,
+}
+
+pub(crate) fn imp_em_gpu_track_bytes(
+    marker_count: usize,
+    state_count: usize,
+    packed_words_len: usize,
+) -> u64 {
+    let n_blocks = marker_count.div_ceil(128) as u64;
+    let block_len = marker_count.min(128) as u64;
+    let s = state_count as u64;
+    (packed_words_len as u64)
+        .saturating_mul(8)
+        .saturating_add(n_blocks.saturating_mul(s).saturating_mul(4))
+        .saturating_add(n_blocks.saturating_mul(4))
+        .saturating_add(block_len.saturating_mul(s).saturating_mul(4))
+        .saturating_add(64)
+}
+
+pub(crate) fn imp_em_gpu_tiled_track_bytes(
+    marker_count: usize,
+    state_count: usize,
+    packed_words_len: usize,
+) -> u64 {
+    let n_tiles = marker_count.div_ceil(256) as u64;
+    let s = state_count as u64;
+    (packed_words_len as u64)
+        .saturating_mul(8)
+        .saturating_add(n_tiles.saturating_mul(8).saturating_mul(s).saturating_mul(4))
+        .saturating_add(n_tiles.saturating_mul(8).saturating_mul(4))
+        .saturating_add(n_tiles.saturating_mul(32).saturating_mul(s).saturating_mul(4))
+        .saturating_add(n_tiles.saturating_mul(24))
+        .saturating_add(64)
+}
+
+/// Runs batched Beagle EM-HMM parameter estimation on GPU (Metal or CUDA) with
+/// strict VRAM-budgeted sub-batching. Returns `None` if GPU is disabled,
+/// unavailable, over VRAM budget, unsupported for any track, or encounters a
+/// runtime/numerical error so the caller can silently fall back to CPU.
+pub(crate) fn try_beagle_em_parameter_stats_batch_gpu(
+    tracks: &[EmGpuTrackRef<'_>],
+    marker_count: usize,
+    config: &HMMConfig,
+    transitions: &EmTransitionData,
+) -> Option<Vec<HMMParameterStats>> {
+    if !imp_gpu_enabled() {
+        return None;
+    }
+    try_beagle_em_parameter_stats_batch_gpu_inner(
+        tracks,
+        marker_count,
+        config,
+        transitions,
+        false,
+        0,
+    )
+}
+
+/// Runs Route-B Overlap-Tile parallel EM-HMM (TILE_CORE=256, dynamic TILE_HALO
+/// defaulting to 64 via `JX_IMP_GPU_TILE_HALO`, Option-C non-negative switch
+/// numerator) on Metal or CUDA with strict VRAM-budgeted sub-batching.
+pub(crate) fn try_beagle_em_parameter_stats_batch_gpu_tiled(
+    tracks: &[EmGpuTrackRef<'_>],
+    marker_count: usize,
+    config: &HMMConfig,
+    transitions: &EmTransitionData,
+) -> Option<Vec<HMMParameterStats>> {
+    if !imp_gpu_enabled() {
+        return None;
+    }
+    try_beagle_em_parameter_stats_batch_gpu_inner(
+        tracks,
+        marker_count,
+        config,
+        transitions,
+        true,
+        imp_gpu_tile_halo(),
+    )
+}
+
+fn try_beagle_em_parameter_stats_batch_gpu_inner(
+    tracks: &[EmGpuTrackRef<'_>],
+    marker_count: usize,
+    config: &HMMConfig,
+    transitions: &EmTransitionData,
+    tiled: bool,
+    tile_halo: u32,
+) -> Option<Vec<HMMParameterStats>> {
+    if marker_count == 0 {
+        return None;
+    }
+    if tracks.is_empty() {
+        return Some(Vec::new());
+    }
+    if transitions.recombination_probability.len() != marker_count
+        || transitions.genetic_distance_cm.len() != marker_count
+    {
+        return None;
+    }
+    let error_probability = config.err as f32;
+    let match_probability = 1.0_f32 - error_probability;
+    if !(error_probability > 0.0 && match_probability > 0.0)
+        || !error_probability.is_finite()
+        || !match_probability.is_finite()
+    {
+        return None;
+    }
+    for tr in tracks {
+        if tr.state_count < 2 || tr.state_count > IMP_EM_GPU_MAX_STATES {
+            return None;
+        }
+        let needed_words = tr.state_count.checked_mul(marker_count)?.div_ceil(64);
+        if tr.packed_words.len() < needed_words {
+            return None;
+        }
+    }
+    let ctx = crate::bed2bit_gpu::Bed2BitGpuContext::global().ok()?;
+
+    let marker_overhead_bytes = (marker_count as u64).saturating_mul(8);
+    let budget_bytes = ctx.gpu_budget_bytes() / 2;
+    if budget_bytes <= marker_overhead_bytes {
+        return None;
+    }
+
+    let mut all_stats = Vec::with_capacity(tracks.len());
+    let mut idx = 0usize;
+    let mut packed_concat: Vec<u64> = Vec::new();
+    let mut descs: Vec<crate::bed2bit_gpu::ImpEmTrackDesc> = Vec::new();
+
+    while idx < tracks.len() {
+        packed_concat.clear();
+        descs.clear();
+        let mut batch_bytes = marker_overhead_bytes;
+
+        while idx < tracks.len() {
+            let tr = &tracks[idx];
+            let track_bytes = if tiled {
+                imp_em_gpu_tiled_track_bytes(marker_count, tr.state_count, tr.packed_words.len())
+            } else {
+                imp_em_gpu_track_bytes(marker_count, tr.state_count, tr.packed_words.len())
+            };
+            if batch_bytes.saturating_add(track_bytes) > budget_bytes {
+                if descs.is_empty() {
+                    // Single track exceeds available GPU budget: refuse GPU and fall back to CPU.
+                    return None;
+                }
+                break;
+            }
+            let words_offset = packed_concat.len() as u64;
+            packed_concat.extend_from_slice(tr.packed_words);
+            descs.push(crate::bed2bit_gpu::ImpEmTrackDesc {
+                words_offset,
+                ckpt_offset: 0,
+                scratch_offset: 0,
+                state_count: tr.state_count as u32,
+                state_major: u32::from(tr.state_major),
+            });
+            batch_bytes = batch_bytes.saturating_add(track_bytes);
+            idx += 1;
+        }
+
+        let batch_out = if tiled {
+            ctx.imp_em_hmm_tiled_batch_f32(
+                &packed_concat,
+                &descs,
+                &transitions.recombination_probability,
+                &transitions.genetic_distance_cm,
+                tile_halo,
+                error_probability,
+                match_probability,
+            )?
+        } else {
+            ctx.imp_em_hmm_batch_f32(
+                &packed_concat,
+                &descs,
+                &transitions.recombination_probability,
+                &transitions.genetic_distance_cm,
+                error_probability,
+                match_probability,
+            )?
+        };
+        let raw_stats = batch_out.ok()?;
+        if raw_stats.len() != descs.len() {
+            return None;
+        }
+        for [m_sum, d_sum, s_sum] in raw_stats {
+            if !m_sum.is_finite() || !d_sum.is_finite() || !s_sum.is_finite() {
+                return None;
+            }
+            all_stats.push(HMMParameterStats {
+                mismatch_marker_count: marker_count,
+                mismatch_probability_sum: m_sum,
+                switch_distance_cm_sum: d_sum,
+                switch_probability_sum: s_sum,
+            });
+        }
+    }
+    Some(all_stats)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EmSwitchDiagSummary {
+    pub(crate) total_markers: usize,
+    pub(crate) cpu_zero_count: usize,
+    pub(crate) cpu_tiny_count: usize,
+    pub(crate) tree_zero_count: usize,
+    pub(crate) tree_tiny_count: usize,
+    pub(crate) sign_mismatch_count: usize,
+    pub(crate) tree_only_pos_count: usize,
+    pub(crate) cpu_only_pos_count: usize,
+    pub(crate) sign_mismatch_dist_cm_signed: f64,
+    pub(crate) cpu_switch_dist_cm_sum: f64,
+    pub(crate) tree_switch_dist_cm_sum: f64,
+}
+
+impl EmSwitchDiagSummary {
+    pub(crate) fn add_assign(&mut self, other: Self, weight: usize) {
+        self.total_markers += other.total_markers * weight;
+        self.cpu_zero_count += other.cpu_zero_count * weight;
+        self.cpu_tiny_count += other.cpu_tiny_count * weight;
+        self.tree_zero_count += other.tree_zero_count * weight;
+        self.tree_tiny_count += other.tree_tiny_count * weight;
+        self.sign_mismatch_count += other.sign_mismatch_count * weight;
+        self.tree_only_pos_count += other.tree_only_pos_count * weight;
+        self.cpu_only_pos_count += other.cpu_only_pos_count * weight;
+        self.sign_mismatch_dist_cm_signed += other.sign_mismatch_dist_cm_signed * (weight as f64);
+        self.cpu_switch_dist_cm_sum += other.cpu_switch_dist_cm_sum * (weight as f64);
+        self.tree_switch_dist_cm_sum += other.tree_switch_dist_cm_sum * (weight as f64);
+    }
+}
+
+#[inline]
+fn tree_reduce_128_f32(vals: &[f32]) -> f32 {
+    let mut lane_sums = [0.0_f32; 128];
+    for (s, &v) in vals.iter().enumerate() {
+        lane_sums[s & 127] += v;
+    }
+    let mut warp_sums = [0.0_f32; 4];
+    for w in 0..4 {
+        let mut acc = [0.0_f32; 32];
+        acc.copy_from_slice(&lane_sums[w * 32..(w + 1) * 32]);
+        for stride in [16usize, 8, 4, 2, 1] {
+            for i in 0..stride {
+                acc[i] += acc[i + stride];
+            }
+        }
+        warp_sums[w] = acc[0];
+    }
+    (warp_sums[0] + warp_sums[2]) + (warp_sums[1] + warp_sums[3])
+}
+
+/// Diagnostic-only (`JANUSX_IMP_EM_SWITCH_DIAG=1`): compares per-marker
+/// `switch_prob > 0.0` classification between sequential CPU FP32 reduction and
+/// 128-thread 4-warp tree FP32 reduction on the exact same mismatch track.
+pub(crate) fn diagnose_em_switch_boundary_track(
+    track: &EmGpuTrackRef<'_>,
+    marker_count: usize,
+    config: &HMMConfig,
+    transitions: &EmTransitionData,
+) -> EmSwitchDiagSummary {
+    let s_count = track.state_count;
+    if s_count < 2 || marker_count == 0 {
+        return EmSwitchDiagSummary::default();
+    }
+    let err = config.err as f32;
+    let mat = 1.0_f32 - err;
+    let inv_s = 1.0_f32 / (s_count as f32);
+    let h_factor = (s_count as f32) / ((s_count - 1) as f32);
+
+    let read_mm = |m: usize, s: usize| -> bool {
+        let flat = if track.state_major {
+            s * marker_count + m
+        } else {
+            m * s_count + s
+        };
+        ((track.packed_words[flat >> 6] >> (flat & 63)) & 1) != 0
+    };
+
+    let mut f_cpu = vec![inv_s; s_count];
+    let mut f_tree = vec![inv_s; s_count];
+    let mut sum_cpu = 1.0_f32;
+    let mut sum_tree = 1.0_f32;
+    let mut fwd_cpu = vec![0.0_f32; marker_count * s_count];
+    let mut fwd_tree = vec![0.0_f32; marker_count * s_count];
+    let mut fsum_cpu = vec![0.0_f32; marker_count];
+    let mut fsum_tree = vec![0.0_f32; marker_count];
+
+    for m in 0..marker_count {
+        fwd_cpu[m * s_count..(m + 1) * s_count].copy_from_slice(&f_cpu);
+        fwd_tree[m * s_count..(m + 1) * s_count].copy_from_slice(&f_tree);
+        fsum_cpu[m] = sum_cpu;
+        fsum_tree[m] = sum_tree;
+        if m + 1 < marker_count {
+            let ps = transitions.recombination_probability[m];
+            let shift = ps * inv_s;
+            let sc_cpu = (1.0_f32 - ps) / sum_cpu;
+            let sc_tree = (1.0_f32 - ps) / sum_tree;
+            let mut next_sum_cpu = 0.0_f32;
+            for s in 0..s_count {
+                let em = if read_mm(m, s) { err } else { mat };
+                let v_c = em * (sc_cpu * f_cpu[s] + shift);
+                f_cpu[s] = v_c;
+                next_sum_cpu += v_c;
+                f_tree[s] = em * (sc_tree * f_tree[s] + shift);
+            }
+            sum_cpu = next_sum_cpu;
+            sum_tree = tree_reduce_128_f32(&f_tree);
+        }
+    }
+
+    let mut b_cpu = vec![1.0_f32; s_count];
+    let mut b_tree = vec![1.0_f32; s_count];
+    let mut j_buf = vec![0.0_f32; s_count];
+    let mut p_buf = vec![0.0_f32; s_count];
+    let mut diag = EmSwitchDiagSummary {
+        total_markers: marker_count,
+        ..EmSwitchDiagSummary::default()
+    };
+
+    for m in (0..marker_count).rev() {
+        let ps = transitions.recombination_probability[m];
+        let shift = ps * inv_s;
+        let sc_cpu = (1.0_f32 - ps) / fsum_cpu[m];
+        let nsc_cpu = ((1.0_f32 - ps) + shift) / fsum_cpu[m];
+        let sc_tree = (1.0_f32 - ps) / fsum_tree[m];
+        let nsc_tree = ((1.0_f32 - ps) + shift) / fsum_tree[m];
+
+        let mut j_cpu = 0.0_f32;
+        let mut s_cpu = 0.0_f32;
+        let mut bw_sum_cpu = 0.0_f32;
+        for s in 0..s_count {
+            let em = if read_mm(m, s) { err } else { mat };
+            let of_c = fwd_cpu[m * s_count + s];
+            let bw_c = b_cpu[s];
+            let bwe_c = bw_c * em;
+            j_cpu += bwe_c * nsc_cpu * of_c;
+            let nf_c = em * (sc_cpu * of_c + shift);
+            s_cpu += nf_c * bw_c;
+            b_cpu[s] = bwe_c;
+            bw_sum_cpu += bwe_c;
+
+            let of_t = fwd_tree[m * s_count + s];
+            let bw_t = b_tree[s];
+            let bwe_t = bw_t * em;
+            j_buf[s] = bwe_t * nsc_tree * of_t;
+            let nf_t = em * (sc_tree * of_t + shift);
+            p_buf[s] = nf_t * bw_t;
+            b_tree[s] = bwe_t;
+        }
+        let j_tree = tree_reduce_128_f32(&j_buf);
+        let s_tree = tree_reduce_128_f32(&p_buf);
+        let bw_sum_tree = tree_reduce_128_f32(&b_tree);
+
+        let sw_cpu = h_factor * (1.0_f32 - j_cpu / s_cpu);
+        let sw_tree = h_factor * (1.0_f32 - j_tree / s_tree);
+        let dist_cm = f64::from(transitions.genetic_distance_cm[m]);
+
+        if sw_cpu <= 0.0 {
+            diag.cpu_zero_count += 1;
+        } else {
+            if sw_cpu <= 1e-7 {
+                diag.cpu_tiny_count += 1;
+            }
+            diag.cpu_switch_dist_cm_sum += dist_cm;
+        }
+        if sw_tree <= 0.0 {
+            diag.tree_zero_count += 1;
+        } else {
+            if sw_tree <= 1e-7 {
+                diag.tree_tiny_count += 1;
+            }
+            diag.tree_switch_dist_cm_sum += dist_cm;
+        }
+        let cpu_pos = sw_cpu > 0.0;
+        let tree_pos = sw_tree > 0.0;
+        if cpu_pos != tree_pos {
+            diag.sign_mismatch_count += 1;
+            if tree_pos {
+                diag.tree_only_pos_count += 1;
+                diag.sign_mismatch_dist_cm_signed += dist_cm;
+            } else {
+                diag.cpu_only_pos_count += 1;
+                diag.sign_mismatch_dist_cm_signed -= dist_cm;
+            }
+        }
+
+        if m > 0 {
+            let bsc_cpu = (1.0_f32 - ps) / bw_sum_cpu;
+            let bsc_tree = (1.0_f32 - ps) / bw_sum_tree;
+            for s in 0..s_count {
+                b_cpu[s] = bsc_cpu * b_cpu[s] + shift;
+                b_tree[s] = bsc_tree * b_tree[s] + shift;
+            }
+        }
+    }
+    diag
 }
 
 pub(crate) fn forward_backward_with_state_callback<F>(
@@ -6926,5 +7487,674 @@ mod tests {
         .unwrap();
         assert_eq!(ckpt_ws0.checkpoint_values.capacity(), 0);
         assert_eq!(ckpt_ws1.checkpoint_values.capacity(), 0);
+    }
+
+    #[test]
+    fn gpu_em_hmm_batch_matches_cpu_both_layouts() {
+        let strict = super::imp_gpu_enabled()
+            || std::env::var("JX_IMP_GPU_STRICT_TEST").is_ok_and(|v| v.trim() == "1");
+        let gpu_ctx = crate::bed2bit_gpu::Bed2BitGpuContext::global();
+        if let Err(err) = gpu_ctx {
+            if strict {
+                panic!("strict IMP GPU test enabled, but Bed2BitGpuContext::global() failed: {err}");
+            }
+            return;
+        }
+        let marker_count = 300usize;
+        let cm_positions = (0..marker_count)
+            .map(|m| (m as f64) * 0.015)
+            .collect::<Vec<_>>();
+        let config = HMMConfig {
+            ne: 10_000,
+            recombination_intensity: 0.04,
+            err: 0.002,
+            em: true,
+            burnin: 3,
+            iterations: 12,
+            initial_lr: 1.0,
+            phase_states: 280,
+            haplotype_count: 512,
+        };
+        let transitions = super::prepare_em_transition_data(&cm_positions, &config).unwrap();
+
+        // Build synthetic tracks across multiple state counts (including > 128), both
+        // panel layouts, and the GPU-dedicated marker-major cache builder.
+        let cases: &[(usize, bool, bool)] = &[
+            (16, true, false),
+            (137, true, false),
+            (260, false, false),
+            (260, true, true),
+        ];
+        let mut caches = Vec::new();
+        let mut cpu_expected = Vec::new();
+
+        for (case_idx, &(state_count, panel_state_major, force_marker_major)) in
+            cases.iter().enumerate()
+        {
+            let mut haps = if panel_state_major {
+                PackedHaplotypes::empty_state_major(state_count, marker_count, 1).unwrap()
+            } else {
+                PackedHaplotypes::empty(state_count, marker_count, 1).unwrap()
+            };
+            for m in 0..marker_count {
+                for s in 0..state_count {
+                    let hash = ((m * 131 + s * 977 + case_idx * 31) ^ (m >> 2)) % 7;
+                    haps.set_allele(m, s, Some(u16::from(hash == 0))).unwrap();
+                }
+            }
+            haps.mark_complete();
+            let panel = CompositePanel {
+                haplotypes: haps,
+                source_samples: vec![0; state_count],
+                marker_indices: (0..marker_count).collect(),
+                allele_counts: vec![2; marker_count],
+            };
+            let obs0 = (0..marker_count)
+                .map(|m| Some(u16::from((m + case_idx) % 5 == 0)))
+                .collect::<Vec<_>>();
+            let obs1 = (0..marker_count)
+                .map(|m| Some(u16::from((m * 3 + case_idx) % 7 == 0)))
+                .collect::<Vec<_>>();
+            let cache = if force_marker_major {
+                super::EmMismatchCache::build_marker_major(&[&obs0, &obs1], &panel).unwrap()
+            } else {
+                super::EmMismatchCache::build(&[&obs0, &obs1], &panel).unwrap()
+            };
+            let expected_state_major = if force_marker_major { false } else { panel_state_major };
+            assert_eq!(cache.is_state_major(), expected_state_major);
+            let cpu0 = super::beagle_em_parameter_stats_from_cache(
+                marker_count,
+                &panel,
+                &config,
+                &transitions,
+                &cache,
+                0,
+            )
+            .unwrap();
+            let cpu1 = super::beagle_em_parameter_stats_from_cache(
+                marker_count,
+                &panel,
+                &config,
+                &transitions,
+                &cache,
+                1,
+            )
+            .unwrap();
+            cpu_expected.push(cpu0);
+            cpu_expected.push(cpu1);
+            caches.push(cache);
+        }
+
+        let mut track_refs = Vec::new();
+        for cache in &caches {
+            for t in 0..cache.track_count() {
+                track_refs.push(super::EmGpuTrackRef {
+                    packed_words: cache.track_words(t),
+                    state_count: cache.state_count(),
+                    state_major: cache.is_state_major(),
+                });
+            }
+        }
+        let Some(gpu_stats) = super::try_beagle_em_parameter_stats_batch_gpu_inner(
+            &track_refs,
+            marker_count,
+            &config,
+            &transitions,
+            false,
+            0,
+        ) else {
+            if strict {
+                panic!("strict IMP GPU test enabled, but try_beagle_em_parameter_stats_batch_gpu_inner fell back to CPU");
+            }
+            return;
+        };
+        assert_eq!(gpu_stats.len(), cpu_expected.len());
+        for (i, (gpu, cpu)) in gpu_stats.iter().zip(cpu_expected.iter()).enumerate() {
+            assert_eq!(gpu.mismatch_marker_count, cpu.mismatch_marker_count);
+            let check_rel = |name: &str, g: f64, c: f64| {
+                let denom = c.abs().max(1e-12);
+                let rel = (g - c).abs() / denom;
+                assert!(
+                    rel < 1e-5,
+                    "track {i} {name} mismatch: gpu={g} cpu={c} rel={rel}"
+                );
+            };
+            check_rel("mismatch_probability_sum", gpu.mismatch_probability_sum, cpu.mismatch_probability_sum);
+            check_rel("switch_distance_cm_sum", gpu.switch_distance_cm_sum, cpu.switch_distance_cm_sum);
+            check_rel("switch_probability_sum", gpu.switch_probability_sum, cpu.switch_probability_sum);
+        }
+    }
+
+    #[test]
+    fn em_mismatch_cache_marker_major_transpose_matches_build() {
+        for &(state_count, marker_count) in &[(1, 1), (16, 63), (64, 64), (65, 130), (137, 257)] {
+            let mut haps = PackedHaplotypes::empty_state_major(state_count, marker_count, 1).unwrap();
+            for m in 0..marker_count {
+                for s in 0..state_count {
+                    let bit = ((m * 37 + s * 101 + (m ^ s)) % 5 == 0) as u16;
+                    haps.set_allele(m, s, Some(bit)).unwrap();
+                }
+            }
+            haps.mark_complete();
+            let panel = CompositePanel {
+                haplotypes: haps,
+                source_samples: vec![0; state_count],
+                marker_indices: (0..marker_count).collect(),
+                allele_counts: vec![2; marker_count],
+            };
+            let obs0 = (0..marker_count)
+                .map(|m| Some(((m * 3 + 1) % 4 == 0) as u16))
+                .collect::<Vec<_>>();
+            let obs1 = (0..marker_count)
+                .map(|m| if m % 17 == 0 { None } else { Some(((m + 2) % 3 == 0) as u16) })
+                .collect::<Vec<_>>();
+            let sm = super::EmMismatchCache::build(&[&obs0, &obs1], &panel).unwrap();
+            let mm = super::EmMismatchCache::build_marker_major(&[&obs0, &obs1], &panel).unwrap();
+            assert!(sm.is_state_major());
+            assert!(!mm.is_state_major());
+            for track in 0..2 {
+                for m in 0..marker_count {
+                    for s in 0..state_count {
+                        assert_eq!(
+                            sm.is_mismatch(track, m, s),
+                            mm.is_mismatch(track, m, s),
+                            "bit mismatch at S={state_count} M={marker_count} track={track} m={m} s={s}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_em_hmm_tiled_matches_cpu_accuracy() {
+        let strict = super::imp_gpu_enabled()
+            || std::env::var("JX_IMP_GPU_STRICT_TEST").is_ok_and(|v| v.trim() == "1");
+        if let Err(err) = crate::bed2bit_gpu::Bed2BitGpuContext::global() {
+            if strict {
+                panic!("strict IMP GPU tiled test enabled, but Bed2BitGpuContext::global() failed: {err}");
+            }
+            return;
+        }
+        let marker_count = 600usize;
+        let cm_positions = (0..marker_count)
+            .map(|m| (m as f64) * 0.015)
+            .collect::<Vec<_>>();
+        let config = HMMConfig {
+            ne: 10_000,
+            recombination_intensity: 0.04,
+            err: 0.002,
+            em: true,
+            burnin: 3,
+            iterations: 12,
+            initial_lr: 1.0,
+            phase_states: 280,
+            haplotype_count: 512,
+        };
+        let transitions = super::prepare_em_transition_data(&cm_positions, &config).unwrap();
+        let state_count = 260usize;
+        let mut haps = PackedHaplotypes::empty_state_major(state_count, marker_count, 1).unwrap();
+        for m in 0..marker_count {
+            for s in 0..state_count {
+                let hash = ((m * 131 + s * 977) ^ (m >> 2)) % 7;
+                haps.set_allele(m, s, Some(u16::from(hash == 0))).unwrap();
+            }
+        }
+        haps.mark_complete();
+        let panel = CompositePanel {
+            haplotypes: haps,
+            source_samples: vec![0; state_count],
+            marker_indices: (0..marker_count).collect(),
+            allele_counts: vec![2; marker_count],
+        };
+        let obs0 = (0..marker_count)
+            .map(|m| Some(u16::from(m % 5 == 0)))
+            .collect::<Vec<_>>();
+        let obs1 = (0..marker_count)
+            .map(|m| Some(u16::from((m * 3) % 7 == 0)))
+            .collect::<Vec<_>>();
+        let cache = super::EmMismatchCache::build_marker_major(&[&obs0, &obs1], &panel).unwrap();
+        let cpu0 = super::beagle_em_parameter_stats_from_cache(
+            marker_count,
+            &panel,
+            &config,
+            &transitions,
+            &cache,
+            0,
+        )
+        .unwrap();
+        let cpu1 = super::beagle_em_parameter_stats_from_cache(
+            marker_count,
+            &panel,
+            &config,
+            &transitions,
+            &cache,
+            1,
+        )
+        .unwrap();
+        let track_refs = [
+            super::EmGpuTrackRef {
+                packed_words: cache.track_words(0),
+                state_count: cache.state_count(),
+                state_major: cache.is_state_major(),
+            },
+            super::EmGpuTrackRef {
+                packed_words: cache.track_words(1),
+                state_count: cache.state_count(),
+                state_major: cache.is_state_major(),
+            },
+        ];
+        let Some(gpu_stats) = super::try_beagle_em_parameter_stats_batch_gpu_inner(
+            &track_refs,
+            marker_count,
+            &config,
+            &transitions,
+            true,
+            super::IMP_GPU_DEFAULT_TILE_HALO,
+        ) else {
+            if strict {
+                panic!("strict IMP GPU tiled test enabled, but tiled kernel fell back to CPU");
+            }
+            return;
+        };
+        assert_eq!(gpu_stats.len(), 2);
+        for (i, (gpu, cpu)) in gpu_stats.iter().zip([cpu0, cpu1].iter()).enumerate() {
+            assert_eq!(gpu.mismatch_marker_count, cpu.mismatch_marker_count);
+            let rel_m = (gpu.mismatch_probability_sum - cpu.mismatch_probability_sum).abs()
+                / cpu.mismatch_probability_sum.abs().max(1e-12);
+            let rel_s = (gpu.switch_probability_sum - cpu.switch_probability_sum).abs()
+                / cpu.switch_probability_sum.abs().max(1e-12);
+            assert!(rel_m < 2e-3, "tiled track {i} mismatch rel={rel_m}");
+            assert!(rel_s < 2e-3, "tiled track {i} switch_prob rel={rel_s}");
+            assert!(gpu.switch_distance_cm_sum > 0.0 && gpu.switch_distance_cm_sum.is_finite());
+        }
+    }
+
+    /// Exact FP64 forward-backward reference (Option-C non-negative switch numerator)
+    /// used to verify GPU EM-HMM accuracy without CPU FP32 `1 - J/P` cancellation artifacts.
+    fn reference_em_parameter_stats_f64(
+        marker_count: usize,
+        config: &HMMConfig,
+        transitions: &super::EmTransitionData,
+        cache: &super::EmMismatchCache,
+        track_index: usize,
+    ) -> super::HMMParameterStats {
+        let s = cache.state_count();
+        let inv_s = 1.0 / (s as f64);
+        let h_factor = (s as f64) / ((s - 1) as f64);
+        let err = f64::from(config.err as f32);
+        let match_prob = 1.0 - err;
+
+        let mut prev_fwd_all = vec![0.0_f64; marker_count * s];
+        let mut prev_sum_all = vec![0.0_f64; marker_count];
+        let mut f = vec![inv_s; s];
+        let mut prev_sum = 1.0_f64;
+        for m in 0..marker_count {
+            prev_fwd_all[m * s..(m + 1) * s].copy_from_slice(&f);
+            prev_sum_all[m] = prev_sum;
+            let ps = f64::from(transitions.recombination_probability[m]);
+            let shift = ps * inv_s;
+            let scale = (1.0 - ps) / prev_sum;
+            let mut f_sum = 0.0_f64;
+            for state in 0..s {
+                let em = if cache.is_mismatch(track_index, m, state) {
+                    err
+                } else {
+                    match_prob
+                };
+                let nf = em * (scale * f[state] + shift);
+                f[state] = nf;
+                f_sum += nf;
+            }
+            prev_sum = f_sum;
+        }
+
+        let mut bwd = vec![1.0_f64; s];
+        let mut mismatch_sum = 0.0_f64;
+        let mut switch_dist_sum = 0.0_f64;
+        let mut switch_prob_sum = 0.0_f64;
+        for m in (0..marker_count).rev() {
+            let ps = f64::from(transitions.recombination_probability[m]);
+            let shift = ps * inv_s;
+            let old_sum = prev_sum_all[m];
+            let inv_old_sum = 1.0 / old_sum;
+            let scale = (1.0 - ps) * inv_old_sum;
+            let prev_f = &prev_fwd_all[m * s..(m + 1) * s];
+
+            let mut sw_sum = 0.0_f64;
+            let mut s_sum = 0.0_f64;
+            let mut d_sum = 0.0_f64;
+            let mut b_sum = 0.0_f64;
+            for state in 0..s {
+                let mm = cache.is_mismatch(track_index, m, state);
+                let em = if mm { err } else { match_prob };
+                let bw = bwd[state];
+                let bwd_em = bw * em;
+                let new_f = em * (scale * prev_f[state] + shift);
+                let prob = new_f * bw;
+                let one_minus_ratio = (1.0 - prev_f[state] * inv_old_sum).max(0.0);
+                sw_sum += bwd_em * shift * one_minus_ratio;
+                s_sum += prob;
+                if mm {
+                    d_sum += prob;
+                }
+                b_sum += bwd_em;
+                bwd[state] = bwd_em;
+            }
+            mismatch_sum += d_sum / s_sum;
+            let switch_prob = h_factor * (sw_sum / s_sum);
+            if switch_prob > 0.0 {
+                switch_dist_sum += f64::from(transitions.genetic_distance_cm[m]);
+                switch_prob_sum += switch_prob;
+            }
+            if m > 0 {
+                let b_scale = (1.0 - ps) / b_sum;
+                for val in &mut bwd {
+                    *val = b_scale * *val + shift;
+                }
+            }
+        }
+        super::HMMParameterStats {
+            mismatch_probability_sum: mismatch_sum,
+            mismatch_marker_count: marker_count,
+            switch_distance_cm_sum: switch_dist_sum,
+            switch_probability_sum: switch_prob_sum,
+        }
+    }
+
+    #[test]
+    fn gpu_em_hmm_tiled_boundary_stress_matches_cpu() {
+        let strict = super::imp_gpu_enabled()
+            || std::env::var("JX_IMP_GPU_STRICT_TEST").is_ok_and(|v| v.trim() == "1");
+        if let Err(err) = crate::bed2bit_gpu::Bed2BitGpuContext::global() {
+            if strict {
+                panic!(
+                    "strict IMP GPU tiled stress test enabled, but Bed2BitGpuContext::global() failed: {err}"
+                );
+            }
+            return;
+        }
+
+        let check_case = |label: &str,
+                          state_count: usize,
+                          marker_count: usize,
+                          cm_step: f64,
+                          err_rate: f64,
+                          tile_halo: u32,
+                          mosaic_ld: bool| {
+            let cm_positions = (0..marker_count)
+                .map(|m| (m as f64) * cm_step)
+                .collect::<Vec<_>>();
+            let config = HMMConfig {
+                ne: 10_000,
+                recombination_intensity: 0.04,
+                err: err_rate,
+                em: true,
+                burnin: 3,
+                iterations: 12,
+                initial_lr: 1.0,
+                phase_states: state_count,
+                haplotype_count: 512,
+            };
+            let transitions = super::prepare_em_transition_data(&cm_positions, &config).unwrap();
+            let mut haps =
+                PackedHaplotypes::empty_state_major(state_count, marker_count, 1).unwrap();
+            for m in 0..marker_count {
+                for s in 0..state_count {
+                    let hash = ((m * 131 + s * 977) ^ (m >> 2)) % 7;
+                    haps.set_allele(m, s, Some(u16::from(hash == 0))).unwrap();
+                }
+            }
+            haps.mark_complete();
+            let panel = CompositePanel {
+                haplotypes: haps,
+                source_samples: vec![0; state_count],
+                marker_indices: (0..marker_count).collect(),
+                allele_counts: vec![2; marker_count],
+            };
+            let obs = if mosaic_ld {
+                let src_a = 1 % state_count;
+                let src_b = (state_count / 2).max(1) % state_count;
+                (0..marker_count)
+                    .map(|m| {
+                        let src = if m < 280 { src_a } else { src_b };
+                        let a = panel.haplotypes.allele(m, src).unwrap_or(0);
+                        let flipped = if m % 97 == 13 { a ^ 1 } else { a };
+                        Some(flipped)
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                (0..marker_count)
+                    .map(|m| Some(u16::from((m * 3 + 1) % 7 == 0)))
+                    .collect::<Vec<_>>()
+            };
+            let cache = super::EmMismatchCache::build_marker_major(&[&obs], &panel).unwrap();
+            let cpu = super::beagle_em_parameter_stats_from_cache(
+                marker_count,
+                &panel,
+                &config,
+                &transitions,
+                &cache,
+                0,
+            )
+            .unwrap();
+            let ref_f64 =
+                reference_em_parameter_stats_f64(marker_count, &config, &transitions, &cache, 0);
+            let track_refs = [super::EmGpuTrackRef {
+                packed_words: cache.track_words(0),
+                state_count: cache.state_count(),
+                state_major: cache.is_state_major(),
+            }];
+            let Some(gpu_stats) = super::try_beagle_em_parameter_stats_batch_gpu_inner(
+                &track_refs,
+                marker_count,
+                &config,
+                &transitions,
+                true,
+                tile_halo,
+            ) else {
+                if strict {
+                    panic!("strict IMP GPU tiled stress test ({label}) fell back to CPU");
+                }
+                return;
+            };
+            assert_eq!(gpu_stats.len(), 1);
+            let gpu = &gpu_stats[0];
+            assert_eq!(gpu.mismatch_marker_count, ref_f64.mismatch_marker_count);
+            // Assert all three stats strictly against exact FP64 truth.
+            let rel_m_f64 = (gpu.mismatch_probability_sum - ref_f64.mismatch_probability_sum).abs()
+                / ref_f64.mismatch_probability_sum.abs().max(1e-12);
+            let rel_s_f64 = (gpu.switch_probability_sum - ref_f64.switch_probability_sum).abs()
+                / ref_f64.switch_probability_sum.abs().max(1e-12);
+            let rel_d_f64 = (gpu.switch_distance_cm_sum - ref_f64.switch_distance_cm_sum).abs()
+                / ref_f64.switch_distance_cm_sum.abs().max(1e-12);
+            assert!(
+                rel_m_f64 < 2e-3,
+                "{label}: mismatch vs f64 rel={rel_m_f64} (gpu={} f64={})",
+                gpu.mismatch_probability_sum,
+                ref_f64.mismatch_probability_sum
+            );
+            assert!(
+                rel_s_f64 < 2e-3,
+                "{label}: switch_prob vs f64 rel={rel_s_f64} (gpu={} f64={})",
+                gpu.switch_probability_sum,
+                ref_f64.switch_probability_sum
+            );
+            assert!(
+                rel_d_f64 < 2e-3,
+                "{label}: switch_dist vs f64 rel={rel_d_f64} (gpu={} f64={})",
+                gpu.switch_distance_cm_sum,
+                ref_f64.switch_distance_cm_sum
+            );
+            // Also keep mismatch & switch_prob strictly checked against CPU FP32 Beagle path.
+            let rel_m_cpu = (gpu.mismatch_probability_sum - cpu.mismatch_probability_sum).abs()
+                / cpu.mismatch_probability_sum.abs().max(1e-12);
+            let rel_s_cpu = (gpu.switch_probability_sum - cpu.switch_probability_sum).abs()
+                / cpu.switch_probability_sum.abs().max(1e-12);
+            assert!(
+                rel_m_cpu < 2e-3,
+                "{label}: mismatch vs cpu rel={rel_m_cpu} (gpu={} cpu={})",
+                gpu.mismatch_probability_sum,
+                cpu.mismatch_probability_sum
+            );
+            assert!(
+                rel_s_cpu < 2e-3,
+                "{label}: switch_prob vs cpu rel={rel_s_cpu} (gpu={} cpu={})",
+                gpu.switch_probability_sum,
+                cpu.switch_probability_sum
+            );
+        };
+
+        // 1. Varied state counts (single SIMD group, half threadgroup, 4-register multi-chunk)
+        check_case("S=8_halo64", 8, 600, 0.015, 0.002, 64, false);
+        check_case("S=64_halo64", 64, 600, 0.015, 0.002, 64, false);
+        check_case("S=512_halo64", 512, 600, 0.015, 0.002, 64, false);
+        // 2. Low error rate (steep emission likelihoods)
+        check_case("low_err_1e-4_halo64", 128, 600, 0.015, 1e-4, 64, false);
+        // 3. Low recombination / long LD mosaic crossing the tile boundary at m=256
+        check_case("long_ld_mosaic_halo64", 128, 600, 0.002, 0.002, 64, true);
+        // 4. Low recombination / high-entropy panel verified at HALO=96
+        check_case("low_recomb_halo96", 128, 600, 0.002, 0.002, 96, false);
+    }
+
+    #[test]
+    fn parse_imp_gpu_tile_halo_clamps_and_defaults() {
+        assert_eq!(super::parse_imp_gpu_tile_halo(None), 64);
+        assert_eq!(super::parse_imp_gpu_tile_halo(Some("")), 64);
+        assert_eq!(super::parse_imp_gpu_tile_halo(Some("abc")), 64);
+        assert_eq!(super::parse_imp_gpu_tile_halo(Some("-8")), 64);
+        assert_eq!(super::parse_imp_gpu_tile_halo(Some("0")), 16);
+        assert_eq!(super::parse_imp_gpu_tile_halo(Some("8")), 16);
+        assert_eq!(super::parse_imp_gpu_tile_halo(Some(" 32 ")), 32);
+        assert_eq!(super::parse_imp_gpu_tile_halo(Some("64")), 64);
+        assert_eq!(super::parse_imp_gpu_tile_halo(Some("96")), 96);
+        assert_eq!(super::parse_imp_gpu_tile_halo(Some("256")), 256);
+        assert_eq!(super::parse_imp_gpu_tile_halo(Some("512")), 256);
+    }
+
+    #[test]
+    fn gpu_em_hmm_tiled_shared_ibs_converges_with_halo() {
+        let strict = super::imp_gpu_enabled()
+            || std::env::var("JX_IMP_GPU_STRICT_TEST").is_ok_and(|v| v.trim() == "1");
+        if let Err(err) = crate::bed2bit_gpu::Bed2BitGpuContext::global() {
+            if strict {
+                panic!(
+                    "strict IMP GPU tiled shared-IBS test enabled, but Bed2BitGpuContext::global() failed: {err}"
+                );
+            }
+            return;
+        }
+        let state_count = 128usize;
+        let marker_count = 600usize;
+        let cm_positions = (0..marker_count)
+            .map(|m| (m as f64) * 0.002)
+            .collect::<Vec<_>>();
+        let config = HMMConfig {
+            ne: 10_000,
+            recombination_intensity: 0.04,
+            err: 0.002,
+            em: true,
+            burnin: 3,
+            iterations: 12,
+            initial_lr: 1.0,
+            phase_states: state_count,
+            haplotype_count: 512,
+        };
+        let transitions = super::prepare_em_transition_data(&cm_positions, &config).unwrap();
+        let mut haps = PackedHaplotypes::empty_state_major(state_count, marker_count, 1).unwrap();
+        let src_a = 1usize;
+        let src_b = 64usize;
+        for m in 0..marker_count {
+            for s in 0..state_count {
+                let hash = ((m * 131 + s * 977) ^ (m >> 2)) % 7;
+                haps.set_allele(m, s, Some(u16::from(hash == 0))).unwrap();
+            }
+            // Create an 80-marker shared IBS block [216, 296) spanning tile boundary m=256.
+            if (216..296).contains(&m) {
+                let a = haps.allele(m, src_a).unwrap();
+                haps.set_allele(m, src_b, Some(a)).unwrap();
+            }
+        }
+        haps.mark_complete();
+        let panel = CompositePanel {
+            haplotypes: haps,
+            source_samples: vec![0; state_count],
+            marker_indices: (0..marker_count).collect(),
+            allele_counts: vec![2; marker_count],
+        };
+        let obs = (0..marker_count)
+            .map(|m| {
+                let src = if m < 256 { src_a } else { src_b };
+                let a = panel.haplotypes.allele(m, src).unwrap_or(0);
+                let flipped = if m % 97 == 13 { a ^ 1 } else { a };
+                Some(flipped)
+            })
+            .collect::<Vec<_>>();
+        let cache = super::EmMismatchCache::build_marker_major(&[&obs], &panel).unwrap();
+        let cpu = super::beagle_em_parameter_stats_from_cache(
+            marker_count,
+            &panel,
+            &config,
+            &transitions,
+            &cache,
+            0,
+        )
+        .unwrap();
+        let ref_f64 =
+            reference_em_parameter_stats_f64(marker_count, &config, &transitions, &cache, 0);
+        let track_refs = [super::EmGpuTrackRef {
+            packed_words: cache.track_words(0),
+            state_count: cache.state_count(),
+            state_major: cache.is_state_major(),
+        }];
+        let run_halo = |tile_halo: u32| -> Option<(f64, f64, f64, f64, f64)> {
+            let gpu_stats = super::try_beagle_em_parameter_stats_batch_gpu_inner(
+                &track_refs,
+                marker_count,
+                &config,
+                &transitions,
+                true,
+                tile_halo,
+            )?;
+            let gpu = &gpu_stats[0];
+            let rel_m_f64 = (gpu.mismatch_probability_sum - ref_f64.mismatch_probability_sum).abs()
+                / ref_f64.mismatch_probability_sum.abs().max(1e-12);
+            let rel_s_f64 = (gpu.switch_probability_sum - ref_f64.switch_probability_sum).abs()
+                / ref_f64.switch_probability_sum.abs().max(1e-12);
+            let rel_d_f64 = (gpu.switch_distance_cm_sum - ref_f64.switch_distance_cm_sum).abs()
+                / ref_f64.switch_distance_cm_sum.abs().max(1e-12);
+            let rel_m_cpu = (gpu.mismatch_probability_sum - cpu.mismatch_probability_sum).abs()
+                / cpu.mismatch_probability_sum.abs().max(1e-12);
+            let rel_s_cpu = (gpu.switch_probability_sum - cpu.switch_probability_sum).abs()
+                / cpu.switch_probability_sum.abs().max(1e-12);
+            Some((rel_m_f64, rel_s_f64, rel_d_f64, rel_m_cpu, rel_s_cpu))
+        };
+        let (
+            Some((m32, s32, _, _, _)),
+            Some((m64, s64, _, _, _)),
+            Some((m96, s96, d96, m96_cpu, s96_cpu)),
+        ) = (run_halo(32), run_halo(64), run_halo(96))
+        else {
+            if strict {
+                panic!("strict IMP GPU tiled shared-IBS test fell back to CPU");
+            }
+            return;
+        };
+        assert!(
+            m32 < 2e-3 && m64 < 2e-3 && m96 < 2e-3,
+            "mismatch vs f64 rel: h32={m32} h64={m64} h96={m96}"
+        );
+        assert!(
+            s96 < s64 && s64 < s32,
+            "expected monotonic switch convergence across shared IBS block: h32={s32} h64={s64} h96={s96}"
+        );
+        assert!(
+            s96 < 2e-3 && d96 < 2e-3,
+            "HALO=96 shared IBS vs f64 rel: s={s96} d={d96}"
+        );
+        assert!(
+            m96_cpu < 2e-3 && s96_cpu < 2e-3,
+            "HALO=96 shared IBS vs cpu rel: m={m96_cpu} s={s96_cpu}"
+        );
     }
 }

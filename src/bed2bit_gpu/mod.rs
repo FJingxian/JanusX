@@ -866,6 +866,16 @@ pub(crate) fn take_metal_max6_reduce_profile() -> Option<MetalMax6ReduceProfile>
     None
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ImpEmTrackDesc {
+    pub(crate) words_offset: u64,
+    pub(crate) ckpt_offset: u64,
+    pub(crate) scratch_offset: u64,
+    pub(crate) state_count: u32,
+    pub(crate) state_major: u32,
+}
+
 #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
 mod gpu_ffi {
     use super::Max6BlockSummary;
@@ -1790,6 +1800,39 @@ mod gpu_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        #[cfg(jx_metal_bed2bit)]
+        pub(super) fn jx_metal_bed2bit_imp_em_hmm_batch(
+            ctx: *mut c_void,
+            packed_mismatches: *const u64,
+            packed_words_len: usize,
+            tracks: *const super::ImpEmTrackDesc,
+            track_count: u32,
+            recomb_prob: *const f32,
+            genetic_dist_cm: *const f32,
+            marker_count: u32,
+            error_prob: f32,
+            match_prob: f32,
+            out_stats_f64: *mut f64,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        #[cfg(jx_metal_bed2bit)]
+        pub(super) fn jx_metal_bed2bit_imp_em_hmm_tiled_batch(
+            ctx: *mut c_void,
+            packed_mismatches: *const u64,
+            packed_words_len: usize,
+            tracks: *const super::ImpEmTrackDesc,
+            track_count: u32,
+            recomb_prob: *const f32,
+            genetic_dist_cm: *const f32,
+            marker_count: u32,
+            tile_halo: u32,
+            error_prob: f32,
+            match_prob: f32,
+            out_stats_f64: *mut f64,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
 
         #[cfg(jx_cuda_bed2bit)]
         pub(super) fn jx_cuda_bed2bit_device_count() -> u32;
@@ -1822,6 +1865,39 @@ mod gpu_ffi {
             out_iters: *mut u32,
             out_converged: *mut u8,
             out_rel_res: *mut f64,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        #[cfg(jx_cuda_bed2bit)]
+        pub(super) fn jx_cuda_bed2bit_imp_em_hmm_batch(
+            ctx: *mut c_void,
+            packed_mismatches: *const u64,
+            packed_words_len: usize,
+            tracks: *const super::ImpEmTrackDesc,
+            track_count: u32,
+            recomb_prob: *const f32,
+            genetic_dist_cm: *const f32,
+            marker_count: u32,
+            error_prob: f32,
+            match_prob: f32,
+            out_stats_f64: *mut f64,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        #[cfg(jx_cuda_bed2bit)]
+        pub(super) fn jx_cuda_bed2bit_imp_em_hmm_tiled_batch(
+            ctx: *mut c_void,
+            packed_mismatches: *const u64,
+            packed_words_len: usize,
+            tracks: *const super::ImpEmTrackDesc,
+            track_count: u32,
+            recomb_prob: *const f32,
+            genetic_dist_cm: *const f32,
+            marker_count: u32,
+            tile_halo: u32,
+            error_prob: f32,
+            match_prob: f32,
+            out_stats_f64: *mut f64,
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
@@ -3963,6 +4039,217 @@ impl Bed2BitGpuContext {
                 tiny,
                 step_iters,
                 &mut on_progress,
+            );
+            None
+        }
+    }
+
+    /// Executes batched Beagle EM-HMM parameter estimation on GPU (Metal or CUDA).
+    /// Returns `None` if the active backend does not implement this kernel.
+    /// Each returned `[f64; 3]` is `[mismatch_probability_sum, switch_distance_cm_sum, switch_probability_sum]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn imp_em_hmm_batch_f32(
+        &self,
+        packed_mismatches: &[u64],
+        tracks: &[ImpEmTrackDesc],
+        recomb_prob: &[f32],
+        genetic_dist_cm: &[f32],
+        error_prob: f32,
+        match_prob: f32,
+    ) -> Option<Result<Vec<[f64; 3]>, String>> {
+        #[cfg(any(jx_cuda_bed2bit, jx_metal_bed2bit))]
+        {
+            let tag = self.backend_tag();
+            if tag != "cuda" && tag != "metal" {
+                return None;
+            }
+            if tracks.is_empty() {
+                return Some(Ok(Vec::new()));
+            }
+            if recomb_prob.is_empty() || recomb_prob.len() != genetic_dist_cm.len() {
+                return Some(Err(
+                    "imp_em_hmm_batch_f32: recomb_prob and genetic_dist_cm must be non-empty and equal length"
+                        .to_string(),
+                ));
+            }
+            let track_count_u32 = match u32::try_from(tracks.len()) {
+                Ok(v) => v,
+                Err(_) => return Some(Err("imp_em_hmm_batch_f32: track_count overflows u32".to_string())),
+            };
+            let marker_count_u32 = match u32::try_from(recomb_prob.len()) {
+                Ok(v) => v,
+                Err(_) => return Some(Err("imp_em_hmm_batch_f32: marker_count overflows u32".to_string())),
+            };
+            let mut out_flat = vec![0.0_f64; tracks.len() * 3];
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = match tag {
+                #[cfg(jx_cuda_bed2bit)]
+                "cuda" => unsafe {
+                    gpu_ffi::jx_cuda_bed2bit_imp_em_hmm_batch(
+                        self.raw,
+                        packed_mismatches.as_ptr(),
+                        packed_mismatches.len(),
+                        tracks.as_ptr(),
+                        track_count_u32,
+                        recomb_prob.as_ptr(),
+                        genetic_dist_cm.as_ptr(),
+                        marker_count_u32,
+                        error_prob,
+                        match_prob,
+                        out_flat.as_mut_ptr(),
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                },
+                #[cfg(jx_metal_bed2bit)]
+                "metal" => unsafe {
+                    gpu_ffi::jx_metal_bed2bit_imp_em_hmm_batch(
+                        self.raw,
+                        packed_mismatches.as_ptr(),
+                        packed_mismatches.len(),
+                        tracks.as_ptr(),
+                        track_count_u32,
+                        recomb_prob.as_ptr(),
+                        genetic_dist_cm.as_ptr(),
+                        marker_count_u32,
+                        error_prob,
+                        match_prob,
+                        out_flat.as_mut_ptr(),
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                },
+                _ => return None,
+            };
+            if rc != 0 {
+                return Some(Err(gpu_ffi::c_err_to_string(&err_buf)));
+            }
+            let mut out = Vec::with_capacity(tracks.len());
+            for chunk in out_flat.chunks_exact(3) {
+                out.push([chunk[0], chunk[1], chunk[2]]);
+            }
+            return Some(Ok(out));
+        }
+        #[cfg(not(any(jx_cuda_bed2bit, jx_metal_bed2bit)))]
+        {
+            let _ = (
+                packed_mismatches,
+                tracks,
+                recomb_prob,
+                genetic_dist_cm,
+                error_prob,
+                match_prob,
+            );
+            None
+        }
+    }
+
+    /// Executes Overlap-Tile parallel EM-HMM (TILE_CORE=256, dynamic TILE_HALO, Option-C
+    /// non-negative switch numerator) on Metal or CUDA. Returns `None` if unsupported.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn imp_em_hmm_tiled_batch_f32(
+        &self,
+        packed_mismatches: &[u64],
+        tracks: &[ImpEmTrackDesc],
+        recomb_prob: &[f32],
+        genetic_dist_cm: &[f32],
+        tile_halo: u32,
+        error_prob: f32,
+        match_prob: f32,
+    ) -> Option<Result<Vec<[f64; 3]>, String>> {
+        #[cfg(any(jx_cuda_bed2bit, jx_metal_bed2bit))]
+        {
+            let tag = self.backend_tag();
+            if tag != "cuda" && tag != "metal" {
+                return None;
+            }
+            if tracks.is_empty() {
+                return Some(Ok(Vec::new()));
+            }
+            if recomb_prob.is_empty() || recomb_prob.len() != genetic_dist_cm.len() {
+                return Some(Err(
+                    "imp_em_hmm_tiled_batch_f32: recomb_prob and genetic_dist_cm must be non-empty and equal length"
+                        .to_string(),
+                ));
+            }
+            let track_count_u32 = match u32::try_from(tracks.len()) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Some(Err(
+                        "imp_em_hmm_tiled_batch_f32: track_count overflows u32".to_string(),
+                    ))
+                }
+            };
+            let marker_count_u32 = match u32::try_from(recomb_prob.len()) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Some(Err(
+                        "imp_em_hmm_tiled_batch_f32: marker_count overflows u32".to_string(),
+                    ))
+                }
+            };
+            let mut out_flat = vec![0.0_f64; tracks.len() * 3];
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = match tag {
+                #[cfg(jx_cuda_bed2bit)]
+                "cuda" => unsafe {
+                    gpu_ffi::jx_cuda_bed2bit_imp_em_hmm_tiled_batch(
+                        self.raw,
+                        packed_mismatches.as_ptr(),
+                        packed_mismatches.len(),
+                        tracks.as_ptr(),
+                        track_count_u32,
+                        recomb_prob.as_ptr(),
+                        genetic_dist_cm.as_ptr(),
+                        marker_count_u32,
+                        tile_halo,
+                        error_prob,
+                        match_prob,
+                        out_flat.as_mut_ptr(),
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                },
+                #[cfg(jx_metal_bed2bit)]
+                "metal" => unsafe {
+                    gpu_ffi::jx_metal_bed2bit_imp_em_hmm_tiled_batch(
+                        self.raw,
+                        packed_mismatches.as_ptr(),
+                        packed_mismatches.len(),
+                        tracks.as_ptr(),
+                        track_count_u32,
+                        recomb_prob.as_ptr(),
+                        genetic_dist_cm.as_ptr(),
+                        marker_count_u32,
+                        tile_halo,
+                        error_prob,
+                        match_prob,
+                        out_flat.as_mut_ptr(),
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                },
+                _ => return None,
+            };
+            if rc != 0 {
+                return Some(Err(gpu_ffi::c_err_to_string(&err_buf)));
+            }
+            let mut out = Vec::with_capacity(tracks.len());
+            for chunk in out_flat.chunks_exact(3) {
+                out.push([chunk[0], chunk[1], chunk[2]]);
+            }
+            return Some(Ok(out));
+        }
+        #[cfg(not(any(jx_cuda_bed2bit, jx_metal_bed2bit)))]
+        {
+            let _ = (
+                packed_mismatches,
+                tracks,
+                recomb_prob,
+                genetic_dist_cm,
+                tile_halo,
+                error_prob,
+                match_prob,
             );
             None
         }

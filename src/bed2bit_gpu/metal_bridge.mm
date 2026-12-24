@@ -505,6 +505,579 @@ static inline double metal_df_to_double(float hi, float lo) {
     return static_cast<double>(hi) + static_cast<double>(lo);
 }
 
+struct ImpEmTrackDesc {
+    uint64_t words_offset;
+    uint64_t ckpt_offset;
+    uint64_t scratch_offset;
+    uint32_t state_count;
+    uint32_t state_major;
+};
+
+// Strict IEEE-754 (fastMathEnabled = NO) MSL kernel for batched Beagle EM-HMM.
+// Runs 1 threadgroup (128 threads, up to 1024 states in registers) per track with
+// 128-marker checkpointing and Knuth TwoSum double-float (float2) statistics reduction.
+static const char* const kMetalImpEmHmmMsl = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct MetalImpEmTrackDesc {
+    ulong words_offset;
+    ulong ckpt_offset;
+    ulong scratch_offset;
+    uint state_count;
+    uint state_major;
+};
+
+struct MetalImpEmHmmParams {
+    uint track_count;
+    uint marker_count;
+    uint n_blocks;
+    uint tile_halo;
+    float error_prob;
+    float match_prob;
+    float _pad1;
+    float _pad2;
+};
+
+inline float2 imp_df_two_sum(float a, float b) {
+    float s = a + b;
+    float bb = s - a;
+    float e = (a - (s - bb)) + (b - bb);
+    return float2(s, e);
+}
+
+inline float2 imp_df_quick_two_sum(float a, float b) {
+    float s = a + b;
+    float e = b - (s - a);
+    return float2(s, e);
+}
+
+inline float2 imp_df_add_f(float2 a, float b) {
+    float2 s = imp_df_two_sum(a.x, b);
+    s.y += a.y;
+    return imp_df_quick_two_sum(s.x, s.y);
+}
+
+inline bool imp_read_mm(
+    device const ulong* packed_mismatches,
+    const MetalImpEmTrackDesc desc,
+    uint marker,
+    uint state,
+    uint marker_count
+) {
+    ulong flat_idx = (desc.state_major != 0u)
+        ? (ulong(state) * ulong(marker_count) + ulong(marker))
+        : (ulong(marker) * ulong(desc.state_count) + ulong(state));
+    ulong word = packed_mismatches[desc.words_offset + (flat_idx >> 6)];
+    return ((word >> (flat_idx & 63ul)) & 1ul) != 0ul;
+}
+
+inline float imp_tg_reduce_sum_f32(
+    float val,
+    threadgroup float4* red_buf4,
+    uint simd_lane,
+    uint simd_id,
+    uint simd_count
+) {
+    val = simd_sum(val);
+    if (simd_lane == 0u) {
+        red_buf4[simd_id].x = val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_id == 0u) {
+        float v = (simd_lane < simd_count) ? red_buf4[simd_lane].x : 0.0f;
+        v = simd_sum(v);
+        if (simd_lane == 0u) {
+            red_buf4[0].x = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float res = red_buf4[0].x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+
+inline float4 imp_tg_reduce_sum_f32x4(
+    float4 val,
+    threadgroup float4* red_buf4,
+    uint simd_lane,
+    uint simd_id,
+    uint simd_count
+) {
+    val = float4(simd_sum(val.x), simd_sum(val.y), simd_sum(val.z), simd_sum(val.w));
+    if (simd_lane == 0u) {
+        red_buf4[simd_id] = val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_id == 0u) {
+        float4 v = (simd_lane < simd_count) ? red_buf4[simd_lane] : float4(0.0f);
+        v = float4(simd_sum(v.x), simd_sum(v.y), simd_sum(v.z), simd_sum(v.w));
+        if (simd_lane == 0u) {
+            red_buf4[0] = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float4 res = red_buf4[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+
+kernel void imp_em_hmm_batch_f32(
+    device const ulong* packed_mismatches [[buffer(0)]],
+    device const MetalImpEmTrackDesc* tracks [[buffer(1)]],
+    device const float* recomb_prob [[buffer(2)]],
+    device const float* genetic_dist_cm [[buffer(3)]],
+    device float* ckpt_fwd [[buffer(4)]],
+    device float* ckpt_sum [[buffer(5)]],
+    device float* scratch_fwd [[buffer(6)]],
+    device float2* out_stats_df [[buffer(7)]],
+    constant MetalImpEmHmmParams& p [[buffer(8)]],
+    uint track_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]
+) {
+    if (track_id >= p.track_count) return;
+    const MetalImpEmTrackDesc desc = tracks[track_id];
+    const uint S = desc.state_count;
+    const uint M = p.marker_count;
+    const uint n_blocks = p.n_blocks;
+    if (S < 2u || S > 1024u || M == 0u) return;
+
+    threadgroup float scratch_sum[128];
+    threadgroup float4 red_buf4[16];
+
+    const float inv_s = 1.0f / float(S);
+    const float h_factor = float(S) / float(S - 1u);
+    const float error_prob = p.error_prob;
+    const float match_prob = p.match_prob;
+
+    float f[8];
+    for (uint k = 0u; k < 8u; ++k) {
+        uint s = tid + k * 128u;
+        if (s >= S) break;
+        f[k] = inv_s;
+    }
+    float prev_sum = 1.0f;
+
+    // Pass 1: Forward sweep saving 128-marker checkpoints.
+    for (uint b = 0u; b < n_blocks; ++b) {
+        const uint start = b * 128u;
+        const uint len = min(128u, M - start);
+        const ulong ckpt_base = desc.ckpt_offset + ulong(b) * ulong(S);
+        for (uint k = 0u; k < 8u; ++k) {
+            uint s = tid + k * 128u;
+            if (s >= S) break;
+            ckpt_fwd[ckpt_base + ulong(s)] = f[k];
+        }
+        if (tid == 0u) {
+            ckpt_sum[ulong(track_id) * ulong(n_blocks) + ulong(b)] = prev_sum;
+        }
+        if (b + 1u < n_blocks) {
+            for (uint local = 0u; local < len; ++local) {
+                const uint m = start + local;
+                const float ps = recomb_prob[m];
+                const float shift = ps * inv_s;
+                const float scale = (1.0f - ps) / prev_sum;
+                float f_sum = 0.0f;
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint s = tid + k * 128u;
+                    if (s >= S) break;
+                    bool mm = imp_read_mm(packed_mismatches, desc, m, s, M);
+                    float em = mm ? error_prob : match_prob;
+                    float nf = em * (scale * f[k] + shift);
+                    f[k] = nf;
+                    f_sum += nf;
+                }
+                prev_sum = imp_tg_reduce_sum_f32(f_sum, red_buf4, simd_lane, simd_id, simd_count);
+            }
+        }
+    }
+    // Ensure final checkpoint writes (ckpt_fwd / ckpt_sum) are visible before Pass 2 reads them.
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // Pass 2: Reverse blockwise forward-to-scratch + fused backward & statistics.
+    float bwd[8];
+    for (uint k = 0u; k < 8u; ++k) {
+        uint s = tid + k * 128u;
+        if (s >= S) break;
+        bwd[k] = 1.0f;
+    }
+    float2 mismatch_acc = float2(0.0f, 0.0f);
+    float2 switch_dist_acc = float2(0.0f, 0.0f);
+    float2 switch_prob_acc = float2(0.0f, 0.0f);
+
+    for (int b = int(n_blocks) - 1; b >= 0; --b) {
+        const uint ub = uint(b);
+        const uint start = ub * 128u;
+        const uint len = min(128u, M - start);
+        const ulong ckpt_base = desc.ckpt_offset + ulong(ub) * ulong(S);
+        for (uint k = 0u; k < 8u; ++k) {
+            uint s = tid + k * 128u;
+            if (s >= S) break;
+            f[k] = ckpt_fwd[ckpt_base + ulong(s)];
+        }
+        prev_sum = ckpt_sum[ulong(track_id) * ulong(n_blocks) + ulong(ub)];
+
+        // 2a: Recompute block forward states into scratch_fwd / scratch_sum.
+        for (uint local = 0u; local < len; ++local) {
+            const ulong sc_base = desc.scratch_offset + ulong(local) * ulong(S);
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 128u;
+                if (s >= S) break;
+                scratch_fwd[sc_base + ulong(s)] = f[k];
+            }
+            if (tid == 0u) {
+                scratch_sum[local] = prev_sum;
+            }
+            if (local + 1u < len) {
+                const uint m = start + local;
+                const float ps = recomb_prob[m];
+                const float shift = ps * inv_s;
+                const float scale = (1.0f - ps) / prev_sum;
+                float f_sum = 0.0f;
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint s = tid + k * 128u;
+                    if (s >= S) break;
+                    bool mm = imp_read_mm(packed_mismatches, desc, m, s, M);
+                    float em = mm ? error_prob : match_prob;
+                    float nf = em * (scale * f[k] + shift);
+                    f[k] = nf;
+                    f_sum += nf;
+                }
+                prev_sum = imp_tg_reduce_sum_f32(f_sum, red_buf4, simd_lane, simd_id, simd_count);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2b: Backward sweep + fused EM moment statistics.
+        for (int l = int(len) - 1; l >= 0; --l) {
+            const uint ul = uint(l);
+            const uint m = start + ul;
+            const float ps = recomb_prob[m];
+            const float shift = ps * inv_s;
+            const float old_sum = scratch_sum[ul];
+            const float inv_old_sum = 1.0f / old_sum;
+            const float scale = (1.0f - ps) * inv_old_sum;
+            const ulong sc_base = desc.scratch_offset + ulong(ul) * ulong(S);
+
+            float sw_sum = 0.0f;
+            float s_sum = 0.0f;
+            float d_sum = 0.0f;
+            float b_sum = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 128u;
+                if (s >= S) break;
+                const float old_f = scratch_fwd[sc_base + ulong(s)];
+                const bool mm = imp_read_mm(packed_mismatches, desc, m, s, M);
+                const float em = mm ? error_prob : match_prob;
+                const float bw = bwd[k];
+                const float bwd_em = bw * em;
+                const float new_f = em * (scale * old_f + shift);
+                const float prob = new_f * bw;
+                const float one_minus_ratio = max(0.0f, 1.0f - old_f * inv_old_sum);
+                const float sw_num = bwd_em * shift * one_minus_ratio;
+                bwd[k] = bwd_em;
+                sw_sum += sw_num;
+                s_sum += prob;
+                if (mm) d_sum += prob;
+                b_sum += bwd_em;
+            }
+            const float4 totals = imp_tg_reduce_sum_f32x4(
+                float4(sw_sum, s_sum, d_sum, b_sum),
+                red_buf4,
+                simd_lane,
+                simd_id,
+                simd_count
+            );
+            if (tid == 0u) {
+                const float mismatch_prob = totals.z / totals.y;
+                const float switch_prob = h_factor * (totals.x / totals.y);
+                mismatch_acc = imp_df_add_f(mismatch_acc, mismatch_prob);
+                if (switch_prob > 0.0f) {
+                    switch_dist_acc = imp_df_add_f(switch_dist_acc, genetic_dist_cm[m]);
+                    switch_prob_acc = imp_df_add_f(switch_prob_acc, switch_prob);
+                }
+            }
+            if (m > 0u) {
+                const float b_scale = (1.0f - ps) / totals.w;
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint s = tid + k * 128u;
+                    if (s >= S) break;
+                    bwd[k] = b_scale * bwd[k] + shift;
+                }
+            }
+        }
+        // Ensure all threads finish reading scratch_sum before next block overwrites it.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        out_stats_df[ulong(track_id) * 3ul + 0ul] = mismatch_acc;
+        out_stats_df[ulong(track_id) * 3ul + 1ul] = switch_dist_acc;
+        out_stats_df[ulong(track_id) * 3ul + 2ul] = switch_prob_acc;
+    }
+}
+
+// Overlap-Tile parallel EM-HMM kernel (TILE_CORE=256, dynamic TILE_HALO, SUB_LEN=32)
+// with non-negative switch numerator (Option C: eliminates 1 - J/P cancellation).
+kernel void imp_em_hmm_tiled_batch_f32(
+    device const ulong* packed_mismatches [[buffer(0)]],
+    device const MetalImpEmTrackDesc* tracks [[buffer(1)]],
+    device const float* recomb_prob [[buffer(2)]],
+    device const float* genetic_dist_cm [[buffer(3)]],
+    device float* ckpt_fwd [[buffer(4)]],
+    device float* ckpt_sum [[buffer(5)]],
+    device float* scratch_fwd [[buffer(6)]],
+    device float2* out_tile_stats_df [[buffer(7)]],
+    constant MetalImpEmHmmParams& p [[buffer(8)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]
+) {
+    const uint track_id = gid.x;
+    const uint tile_id = gid.y;
+    const uint n_tiles = p.n_blocks;
+    if (track_id >= p.track_count || tile_id >= n_tiles) return;
+    const MetalImpEmTrackDesc desc = tracks[track_id];
+    const uint S = desc.state_count;
+    const uint M = p.marker_count;
+    if (S < 2u || S > 1024u || M == 0u) return;
+
+    const uint core_start = tile_id * 256u;
+    if (core_start >= M) return;
+    const uint core_end = min(M, core_start + 256u);
+    const uint core_len = core_end - core_start;
+    const uint tile_halo = p.tile_halo;
+    const uint halo_left_start = (core_start > tile_halo) ? (core_start - tile_halo) : 0u;
+    const uint halo_right_end = min(M, core_end + tile_halo);
+    const uint n_sub = (core_len + 31u) / 32u;
+
+    const ulong tile_ckpt_base = desc.ckpt_offset + ulong(tile_id) * 8ul * ulong(S);
+    const ulong tile_scratch_base = desc.scratch_offset + ulong(tile_id) * 32ul * ulong(S);
+    const ulong tile_sum_base = (ulong(track_id) * ulong(n_tiles) + ulong(tile_id)) * 8ul;
+
+    threadgroup float scratch_sum[32];
+    threadgroup float4 red_buf4[16];
+
+    const float inv_s = 1.0f / float(S);
+    const float h_factor = float(S) / float(S - 1u);
+    const float error_prob = p.error_prob;
+    const float match_prob = p.match_prob;
+
+    float f[8];
+    for (uint k = 0u; k < 8u; ++k) {
+        uint s = tid + k * 128u;
+        if (s >= S) break;
+        f[k] = inv_s;
+    }
+    float prev_sum = 1.0f;
+
+    // 1. Left halo forward warmup.
+    for (uint m = halo_left_start; m < core_start; ++m) {
+        const float ps = recomb_prob[m];
+        const float shift = ps * inv_s;
+        const float scale = (1.0f - ps) / prev_sum;
+        float f_sum = 0.0f;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint s = tid + k * 128u;
+            if (s >= S) break;
+            bool mm = imp_read_mm(packed_mismatches, desc, m, s, M);
+            float em = mm ? error_prob : match_prob;
+            float nf = em * (scale * f[k] + shift);
+            f[k] = nf;
+            f_sum += nf;
+        }
+        prev_sum = imp_tg_reduce_sum_f32(f_sum, red_buf4, simd_lane, simd_id, simd_count);
+    }
+
+    // 2. Core forward sweep saving <= 8 sub-block checkpoints (SUB_LEN = 32).
+    for (uint sub = 0u; sub < n_sub; ++sub) {
+        const uint sub_start = core_start + sub * 32u;
+        const uint sub_len = min(32u, core_end - sub_start);
+        const ulong ckpt_base = tile_ckpt_base + ulong(sub) * ulong(S);
+        for (uint k = 0u; k < 8u; ++k) {
+            uint s = tid + k * 128u;
+            if (s >= S) break;
+            ckpt_fwd[ckpt_base + ulong(s)] = f[k];
+        }
+        if (tid == 0u) {
+            ckpt_sum[tile_sum_base + ulong(sub)] = prev_sum;
+        }
+        if (sub + 1u < n_sub) {
+            for (uint local = 0u; local < sub_len; ++local) {
+                const uint m = sub_start + local;
+                const float ps = recomb_prob[m];
+                const float shift = ps * inv_s;
+                const float scale = (1.0f - ps) / prev_sum;
+                float f_sum = 0.0f;
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint s = tid + k * 128u;
+                    if (s >= S) break;
+                    bool mm = imp_read_mm(packed_mismatches, desc, m, s, M);
+                    float em = mm ? error_prob : match_prob;
+                    float nf = em * (scale * f[k] + shift);
+                    f[k] = nf;
+                    f_sum += nf;
+                }
+                prev_sum = imp_tg_reduce_sum_f32(f_sum, red_buf4, simd_lane, simd_id, simd_count);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // 3. Right halo backward warmup.
+    float bwd[8];
+    for (uint k = 0u; k < 8u; ++k) {
+        uint s = tid + k * 128u;
+        if (s >= S) break;
+        bwd[k] = 1.0f;
+    }
+    if (core_end < halo_right_end) {
+        for (int m_i = int(halo_right_end) - 1; m_i >= int(core_end); --m_i) {
+            const uint m = uint(m_i);
+            const float ps = recomb_prob[m];
+            const float shift = ps * inv_s;
+            float b_sum = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 128u;
+                if (s >= S) break;
+                bool mm = imp_read_mm(packed_mismatches, desc, m, s, M);
+                float em = mm ? error_prob : match_prob;
+                float bwd_em = bwd[k] * em;
+                bwd[k] = bwd_em;
+                b_sum += bwd_em;
+            }
+            const float total_bwd =
+                imp_tg_reduce_sum_f32(b_sum, red_buf4, simd_lane, simd_id, simd_count);
+            const float b_scale = (1.0f - ps) / total_bwd;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 128u;
+                if (s >= S) break;
+                bwd[k] = b_scale * bwd[k] + shift;
+            }
+        }
+    }
+
+    // 4. Reverse sub-block forward-to-scratch + fused backward & Option-C statistics.
+    float2 mismatch_acc = float2(0.0f, 0.0f);
+    float2 switch_dist_acc = float2(0.0f, 0.0f);
+    float2 switch_prob_acc = float2(0.0f, 0.0f);
+
+    for (int sub_i = int(n_sub) - 1; sub_i >= 0; --sub_i) {
+        const uint sub = uint(sub_i);
+        const uint sub_start = core_start + sub * 32u;
+        const uint sub_len = min(32u, core_end - sub_start);
+        const ulong ckpt_base = tile_ckpt_base + ulong(sub) * ulong(S);
+        for (uint k = 0u; k < 8u; ++k) {
+            uint s = tid + k * 128u;
+            if (s >= S) break;
+            f[k] = ckpt_fwd[ckpt_base + ulong(s)];
+        }
+        prev_sum = ckpt_sum[tile_sum_base + ulong(sub)];
+
+        for (uint local = 0u; local < sub_len; ++local) {
+            const ulong sc_base = tile_scratch_base + ulong(local) * ulong(S);
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 128u;
+                if (s >= S) break;
+                scratch_fwd[sc_base + ulong(s)] = f[k];
+            }
+            if (tid == 0u) {
+                scratch_sum[local] = prev_sum;
+            }
+            if (local + 1u < sub_len) {
+                const uint m = sub_start + local;
+                const float ps = recomb_prob[m];
+                const float shift = ps * inv_s;
+                const float scale = (1.0f - ps) / prev_sum;
+                float f_sum = 0.0f;
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint s = tid + k * 128u;
+                    if (s >= S) break;
+                    bool mm = imp_read_mm(packed_mismatches, desc, m, s, M);
+                    float em = mm ? error_prob : match_prob;
+                    float nf = em * (scale * f[k] + shift);
+                    f[k] = nf;
+                    f_sum += nf;
+                }
+                prev_sum = imp_tg_reduce_sum_f32(f_sum, red_buf4, simd_lane, simd_id, simd_count);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int l = int(sub_len) - 1; l >= 0; --l) {
+            const uint ul = uint(l);
+            const uint m = sub_start + ul;
+            const float ps = recomb_prob[m];
+            const float shift = ps * inv_s;
+            const float old_sum = scratch_sum[ul];
+            const float inv_old_sum = 1.0f / old_sum;
+            const float scale = (1.0f - ps) * inv_old_sum;
+            const ulong sc_base = tile_scratch_base + ulong(ul) * ulong(S);
+
+            float sw_sum = 0.0f;
+            float s_sum = 0.0f;
+            float d_sum = 0.0f;
+            float b_sum = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 128u;
+                if (s >= S) break;
+                const float old_f = scratch_fwd[sc_base + ulong(s)];
+                const bool mm = imp_read_mm(packed_mismatches, desc, m, s, M);
+                const float em = mm ? error_prob : match_prob;
+                const float bw = bwd[k];
+                const float bwd_em = bw * em;
+                const float new_f = em * (scale * old_f + shift);
+                const float prob = new_f * bw;
+                const float one_minus_ratio = max(0.0f, 1.0f - old_f * inv_old_sum);
+                const float sw_num = bwd_em * shift * one_minus_ratio;
+                bwd[k] = bwd_em;
+                sw_sum += sw_num;
+                s_sum += prob;
+                if (mm) d_sum += prob;
+                b_sum += bwd_em;
+            }
+            const float4 totals = imp_tg_reduce_sum_f32x4(
+                float4(sw_sum, s_sum, d_sum, b_sum),
+                red_buf4,
+                simd_lane,
+                simd_id,
+                simd_count
+            );
+            if (tid == 0u) {
+                const float mismatch_prob = totals.z / totals.y;
+                const float switch_prob = h_factor * (totals.x / totals.y);
+                mismatch_acc = imp_df_add_f(mismatch_acc, mismatch_prob);
+                if (switch_prob > 0.0f) {
+                    switch_dist_acc = imp_df_add_f(switch_dist_acc, genetic_dist_cm[m]);
+                    switch_prob_acc = imp_df_add_f(switch_prob_acc, switch_prob);
+                }
+            }
+            if (m > core_start) {
+                const float b_scale = (1.0f - ps) / totals.w;
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint s = tid + k * 128u;
+                    if (s >= S) break;
+                    bwd[k] = b_scale * bwd[k] + shift;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        const ulong out_base = (ulong(track_id) * ulong(n_tiles) + ulong(tile_id)) * 3ul;
+        out_tile_stats_df[out_base + 0ul] = mismatch_acc;
+        out_tile_stats_df[out_base + 1ul] = switch_dist_acc;
+        out_tile_stats_df[out_base + 2ul] = switch_prob_acc;
+    }
+}
+)METAL";
+
 // Strict IEEE-754 (fastMathEnabled = NO) MSL kernels for full-iteration resident PCG.
 // Uses Knuth TwoSum + FMA TwoProd double-float (float2, ~48-bit mantissa) and 2-stage
 // deterministic block reductions (zero atomics).
@@ -1022,8 +1595,28 @@ struct JxMetalBed2BitCtx {
     id<MTLComputePipelineState> pso_pcg_step_update_xr_part = nil;
     id<MTLComputePipelineState> pso_pcg_step_finish_beta = nil;
     id<MTLComputePipelineState> pso_pcg_step_update_p = nil;
+    id<MTLComputePipelineState> pso_imp_em_hmm_batch = nil;
+    id<MTLComputePipelineState> pso_imp_em_hmm_tiled_batch = nil;
     std::string device_name;
     uint64_t max_working_set_bytes = 0;
+
+    // Reusable staging/scratch buffers for batched imp EM-HMM.
+    id<MTLBuffer> buf_imp_em_packed = nil;
+    size_t cap_imp_em_packed = 0;
+    id<MTLBuffer> buf_imp_em_tracks = nil;
+    size_t cap_imp_em_tracks = 0;
+    id<MTLBuffer> buf_imp_em_recomb = nil;
+    size_t cap_imp_em_recomb = 0;
+    id<MTLBuffer> buf_imp_em_dist = nil;
+    size_t cap_imp_em_dist = 0;
+    id<MTLBuffer> buf_imp_em_ckpt_fwd = nil;
+    size_t cap_imp_em_ckpt_fwd = 0;
+    id<MTLBuffer> buf_imp_em_ckpt_sum = nil;
+    size_t cap_imp_em_ckpt_sum = 0;
+    id<MTLBuffer> buf_imp_em_scratch_fwd = nil;
+    size_t cap_imp_em_scratch_fwd = 0;
+    id<MTLBuffer> buf_imp_em_out = nil;
+    size_t cap_imp_em_out = 0;
 
     // Reusable shared-memory staging buffers (guarded by mutex).
     mutable std::mutex staging_mu;
@@ -1123,7 +1716,15 @@ static uint64_t metal_retained_staging_bytes_locked(const JxMetalBed2BitCtx* ctx
         + static_cast<uint64_t>(ctx->cap_grm_panel)
         + static_cast<uint64_t>(ctx->cap_grm_out)
         + static_cast<uint64_t>(ctx->cap_fvlmm_panel_z)
-        + static_cast<uint64_t>(ctx->cap_fvlmm_y_rot);
+        + static_cast<uint64_t>(ctx->cap_fvlmm_y_rot)
+        + static_cast<uint64_t>(ctx->cap_imp_em_packed)
+        + static_cast<uint64_t>(ctx->cap_imp_em_tracks)
+        + static_cast<uint64_t>(ctx->cap_imp_em_recomb)
+        + static_cast<uint64_t>(ctx->cap_imp_em_dist)
+        + static_cast<uint64_t>(ctx->cap_imp_em_ckpt_fwd)
+        + static_cast<uint64_t>(ctx->cap_imp_em_ckpt_sum)
+        + static_cast<uint64_t>(ctx->cap_imp_em_scratch_fwd)
+        + static_cast<uint64_t>(ctx->cap_imp_em_out);
 }
 
 static uint64_t metal_live_budget_bytes_locked(const JxMetalBed2BitCtx* ctx) {
@@ -1951,6 +2552,16 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
                 ctx->pso_pcg_step_update_xr_part = make_pso(device, pcg_lib, "pcg_step_update_xr_part", nullptr, 0u);
                 ctx->pso_pcg_step_finish_beta = make_pso(device, pcg_lib, "pcg_step_finish_beta", nullptr, 0u);
                 ctx->pso_pcg_step_update_p = make_pso(device, pcg_lib, "pcg_step_update_p", nullptr, 0u);
+            }
+            NSError* imp_em_err = nil;
+            NSString* imp_em_src = [NSString stringWithUTF8String:kMetalImpEmHmmMsl];
+            id<MTLLibrary> imp_em_lib =
+                [device newLibraryWithSource:imp_em_src options:opts_strict error:&imp_em_err];
+            if (imp_em_lib != nil) {
+                ctx->pso_imp_em_hmm_batch =
+                    make_pso(device, imp_em_lib, "imp_em_hmm_batch_f32", nullptr, 0u);
+                ctx->pso_imp_em_hmm_tiled_batch =
+                    make_pso(device, imp_em_lib, "imp_em_hmm_tiled_batch_f32", nullptr, 0u);
             }
         }
         return ctx;
@@ -7597,6 +8208,323 @@ int jx_metal_bed2bit_pcg_resident_batch(
             out_iters[c] = p_iters[c];
             out_converged[c] = p_conv[c];
             out_rel_res[c] = metal_df_to_double(p_rel_res[2u * c], p_rel_res[2u * c + 1u]);
+        }
+        return 0;
+    }
+}
+
+int jx_metal_bed2bit_imp_em_hmm_batch(
+    JxMetalBed2BitCtx* ctx,
+    const uint64_t* packed_mismatches,
+    size_t packed_words_len,
+    const ImpEmTrackDesc* tracks,
+    uint32_t track_count,
+    const float* recomb_prob,
+    const float* genetic_dist_cm,
+    uint32_t marker_count,
+    float error_prob,
+    float match_prob,
+    double* out_stats_f64,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx) {
+        write_err(err_buf, err_cap, "Null Metal context for imp_em_hmm_batch");
+        return -1;
+    }
+    if (track_count == 0u) {
+        return 0;
+    }
+    if (!packed_mismatches || !tracks || !recomb_prob || !genetic_dist_cm || !out_stats_f64 ||
+        marker_count == 0u || packed_words_len == 0u) {
+        write_err(err_buf, err_cap, "Invalid arguments to imp_em_hmm_batch");
+        return -2;
+    }
+    if (!(error_prob > 0.0f) || !(match_prob > 0.0f)) {
+        write_err(err_buf, err_cap, "Non-positive emission probabilities in imp_em_hmm_batch");
+        return -2;
+    }
+    if (ctx->pso_imp_em_hmm_batch == nil) {
+        write_err(err_buf, err_cap, "Metal imp_em_hmm_batch pipeline unavailable");
+        return -3;
+    }
+
+    const uint32_t n_blocks = (marker_count + 127u) / 128u;
+    const uint32_t block_len = std::min<uint32_t>(128u, marker_count);
+    uint64_t total_ckpt_floats = 0ull;
+    uint64_t total_scratch_floats = 0ull;
+    std::vector<ImpEmTrackDesc> staged_tracks(track_count);
+    for (uint32_t t = 0u; t < track_count; ++t) {
+        const uint32_t s = tracks[t].state_count;
+        if (s < 2u || s > 1024u) {
+            write_err(err_buf, err_cap, "imp_em_hmm_batch track state_count out of [2, 1024]");
+            return -2;
+        }
+        const uint64_t bits_needed = static_cast<uint64_t>(s) * static_cast<uint64_t>(marker_count);
+        const uint64_t words_needed = (bits_needed + 63ull) >> 6;
+        if (tracks[t].words_offset > packed_words_len ||
+            words_needed > packed_words_len - tracks[t].words_offset) {
+            write_err(err_buf, err_cap, "imp_em_hmm_batch packed_mismatches bounds exceeded");
+            return -2;
+        }
+        staged_tracks[t].words_offset = tracks[t].words_offset;
+        staged_tracks[t].ckpt_offset = total_ckpt_floats;
+        staged_tracks[t].scratch_offset = total_scratch_floats;
+        staged_tracks[t].state_count = s;
+        staged_tracks[t].state_major = tracks[t].state_major ? 1u : 0u;
+        total_ckpt_floats += static_cast<uint64_t>(n_blocks) * static_cast<uint64_t>(s);
+        total_scratch_floats += static_cast<uint64_t>(block_len) * static_cast<uint64_t>(s);
+    }
+
+    const size_t packed_bytes = packed_words_len * sizeof(uint64_t);
+    const size_t tracks_bytes = static_cast<size_t>(track_count) * sizeof(ImpEmTrackDesc);
+    const size_t marker_bytes = static_cast<size_t>(marker_count) * sizeof(float);
+    const size_t ckpt_fwd_bytes = static_cast<size_t>(total_ckpt_floats) * sizeof(float);
+    const size_t ckpt_sum_bytes =
+        static_cast<size_t>(track_count) * static_cast<size_t>(n_blocks) * sizeof(float);
+    const size_t scratch_fwd_bytes = static_cast<size_t>(total_scratch_floats) * sizeof(float);
+    const size_t out_bytes = static_cast<size_t>(track_count) * 3u * 2u * sizeof(float);
+
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+        if (!ensure_shared_buffer(ctx->device, ctx->buf_imp_em_packed, ctx->cap_imp_em_packed, packed_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_tracks, ctx->cap_imp_em_tracks, tracks_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_recomb, ctx->cap_imp_em_recomb, marker_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_dist, ctx->cap_imp_em_dist, marker_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_ckpt_fwd, ctx->cap_imp_em_ckpt_fwd, ckpt_fwd_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_ckpt_sum, ctx->cap_imp_em_ckpt_sum, ckpt_sum_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_scratch_fwd, ctx->cap_imp_em_scratch_fwd, scratch_fwd_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_out, ctx->cap_imp_em_out, out_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+
+        std::memcpy([ctx->buf_imp_em_packed contents], packed_mismatches, packed_bytes);
+        std::memcpy([ctx->buf_imp_em_tracks contents], staged_tracks.data(), tracks_bytes);
+        std::memcpy([ctx->buf_imp_em_recomb contents], recomb_prob, marker_bytes);
+        std::memcpy([ctx->buf_imp_em_dist contents], genetic_dist_cm, marker_bytes);
+
+        struct MetalImpEmHmmParamsHost {
+            uint32_t track_count;
+            uint32_t marker_count;
+            uint32_t n_blocks;
+            uint32_t _pad0;
+            float error_prob;
+            float match_prob;
+            float _pad1;
+            float _pad2;
+        };
+        MetalImpEmHmmParamsHost params{};
+        params.track_count = track_count;
+        params.marker_count = marker_count;
+        params.n_blocks = n_blocks;
+        params.error_prob = error_prob;
+        params.match_prob = match_prob;
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for imp_em_hmm_batch");
+            return -5;
+        }
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create compute encoder for imp_em_hmm_batch");
+            return -5;
+        }
+        [enc setComputePipelineState:ctx->pso_imp_em_hmm_batch];
+        [enc setBuffer:ctx->buf_imp_em_packed offset:0 atIndex:0];
+        [enc setBuffer:ctx->buf_imp_em_tracks offset:0 atIndex:1];
+        [enc setBuffer:ctx->buf_imp_em_recomb offset:0 atIndex:2];
+        [enc setBuffer:ctx->buf_imp_em_dist offset:0 atIndex:3];
+        [enc setBuffer:ctx->buf_imp_em_ckpt_fwd offset:0 atIndex:4];
+        [enc setBuffer:ctx->buf_imp_em_ckpt_sum offset:0 atIndex:5];
+        [enc setBuffer:ctx->buf_imp_em_scratch_fwd offset:0 atIndex:6];
+        [enc setBuffer:ctx->buf_imp_em_out offset:0 atIndex:7];
+        [enc setBytes:&params length:sizeof(params) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(track_count, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            NSError* cb_err = [cb error];
+            const char* msg = cb_err ? [[cb_err localizedDescription] UTF8String] : "Metal command buffer failed";
+            write_err(err_buf, err_cap, msg ? msg : "Metal command buffer failed");
+            return -6;
+        }
+
+        const float* out_df = static_cast<const float*>([ctx->buf_imp_em_out contents]);
+        for (uint32_t t = 0u; t < track_count; ++t) {
+            const size_t base = static_cast<size_t>(t) * 6u;
+            out_stats_f64[static_cast<size_t>(t) * 3u + 0u] =
+                metal_df_to_double(out_df[base + 0u], out_df[base + 1u]);
+            out_stats_f64[static_cast<size_t>(t) * 3u + 1u] =
+                metal_df_to_double(out_df[base + 2u], out_df[base + 3u]);
+            out_stats_f64[static_cast<size_t>(t) * 3u + 2u] =
+                metal_df_to_double(out_df[base + 4u], out_df[base + 5u]);
+        }
+        return 0;
+    }
+}
+
+int jx_metal_bed2bit_imp_em_hmm_tiled_batch(
+    JxMetalBed2BitCtx* ctx,
+    const uint64_t* packed_mismatches,
+    size_t packed_words_len,
+    const ImpEmTrackDesc* tracks,
+    uint32_t track_count,
+    const float* recomb_prob,
+    const float* genetic_dist_cm,
+    uint32_t marker_count,
+    uint32_t tile_halo,
+    float error_prob,
+    float match_prob,
+    double* out_stats_f64,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx) {
+        write_err(err_buf, err_cap, "Null Metal context for imp_em_hmm_tiled_batch");
+        return -1;
+    }
+    if (track_count == 0u) {
+        return 0;
+    }
+    if (!packed_mismatches || !tracks || !recomb_prob || !genetic_dist_cm || !out_stats_f64 ||
+        marker_count == 0u || packed_words_len == 0u) {
+        write_err(err_buf, err_cap, "Invalid arguments to imp_em_hmm_tiled_batch");
+        return -2;
+    }
+    if (tile_halo > 512u) {
+        write_err(err_buf, err_cap, "tile_halo exceeds maximum 512 in imp_em_hmm_tiled_batch");
+        return -2;
+    }
+    if (!(error_prob > 0.0f) || !(match_prob > 0.0f)) {
+        write_err(err_buf, err_cap, "Non-positive emission probabilities in imp_em_hmm_tiled_batch");
+        return -2;
+    }
+    if (ctx->pso_imp_em_hmm_tiled_batch == nil) {
+        write_err(err_buf, err_cap, "Metal imp_em_hmm_tiled_batch pipeline unavailable");
+        return -3;
+    }
+
+    const uint32_t n_tiles = (marker_count + 255u) / 256u;
+    uint64_t total_ckpt_floats = 0ull;
+    uint64_t total_scratch_floats = 0ull;
+    std::vector<ImpEmTrackDesc> staged_tracks(track_count);
+    for (uint32_t t = 0u; t < track_count; ++t) {
+        const uint32_t s = tracks[t].state_count;
+        if (s < 2u || s > 1024u) {
+            write_err(err_buf, err_cap, "imp_em_hmm_tiled_batch track state_count out of [2, 1024]");
+            return -2;
+        }
+        const uint64_t bits_needed = static_cast<uint64_t>(s) * static_cast<uint64_t>(marker_count);
+        const uint64_t words_needed = (bits_needed + 63ull) >> 6;
+        if (tracks[t].words_offset > packed_words_len ||
+            words_needed > packed_words_len - tracks[t].words_offset) {
+            write_err(err_buf, err_cap, "imp_em_hmm_tiled_batch packed_mismatches bounds exceeded");
+            return -2;
+        }
+        staged_tracks[t].words_offset = tracks[t].words_offset;
+        staged_tracks[t].ckpt_offset = total_ckpt_floats;
+        staged_tracks[t].scratch_offset = total_scratch_floats;
+        staged_tracks[t].state_count = s;
+        staged_tracks[t].state_major = tracks[t].state_major ? 1u : 0u;
+        total_ckpt_floats += static_cast<uint64_t>(n_tiles) * 8ull * static_cast<uint64_t>(s);
+        total_scratch_floats += static_cast<uint64_t>(n_tiles) * 32ull * static_cast<uint64_t>(s);
+    }
+
+    const size_t packed_bytes = packed_words_len * sizeof(uint64_t);
+    const size_t tracks_bytes = static_cast<size_t>(track_count) * sizeof(ImpEmTrackDesc);
+    const size_t marker_bytes = static_cast<size_t>(marker_count) * sizeof(float);
+    const size_t ckpt_fwd_bytes = static_cast<size_t>(total_ckpt_floats) * sizeof(float);
+    const size_t ckpt_sum_bytes =
+        static_cast<size_t>(track_count) * static_cast<size_t>(n_tiles) * 8u * sizeof(float);
+    const size_t scratch_fwd_bytes = static_cast<size_t>(total_scratch_floats) * sizeof(float);
+    const size_t out_bytes =
+        static_cast<size_t>(track_count) * static_cast<size_t>(n_tiles) * 3u * 2u * sizeof(float);
+
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+        if (!ensure_shared_buffer(ctx->device, ctx->buf_imp_em_packed, ctx->cap_imp_em_packed, packed_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_tracks, ctx->cap_imp_em_tracks, tracks_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_recomb, ctx->cap_imp_em_recomb, marker_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_dist, ctx->cap_imp_em_dist, marker_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_ckpt_fwd, ctx->cap_imp_em_ckpt_fwd, ckpt_fwd_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_ckpt_sum, ctx->cap_imp_em_ckpt_sum, ckpt_sum_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_scratch_fwd, ctx->cap_imp_em_scratch_fwd, scratch_fwd_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_em_out, ctx->cap_imp_em_out, out_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+
+        std::memcpy([ctx->buf_imp_em_packed contents], packed_mismatches, packed_bytes);
+        std::memcpy([ctx->buf_imp_em_tracks contents], staged_tracks.data(), tracks_bytes);
+        std::memcpy([ctx->buf_imp_em_recomb contents], recomb_prob, marker_bytes);
+        std::memcpy([ctx->buf_imp_em_dist contents], genetic_dist_cm, marker_bytes);
+
+        struct MetalImpEmHmmParamsHost {
+            uint32_t track_count;
+            uint32_t marker_count;
+            uint32_t n_blocks;
+            uint32_t tile_halo;
+            float error_prob;
+            float match_prob;
+            float _pad1;
+            float _pad2;
+        };
+        MetalImpEmHmmParamsHost params{};
+        params.track_count = track_count;
+        params.marker_count = marker_count;
+        params.n_blocks = n_tiles;
+        params.tile_halo = tile_halo;
+        params.error_prob = error_prob;
+        params.match_prob = match_prob;
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for imp_em_hmm_tiled_batch");
+            return -5;
+        }
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create compute encoder for imp_em_hmm_tiled_batch");
+            return -5;
+        }
+        [enc setComputePipelineState:ctx->pso_imp_em_hmm_tiled_batch];
+        [enc setBuffer:ctx->buf_imp_em_packed offset:0 atIndex:0];
+        [enc setBuffer:ctx->buf_imp_em_tracks offset:0 atIndex:1];
+        [enc setBuffer:ctx->buf_imp_em_recomb offset:0 atIndex:2];
+        [enc setBuffer:ctx->buf_imp_em_dist offset:0 atIndex:3];
+        [enc setBuffer:ctx->buf_imp_em_ckpt_fwd offset:0 atIndex:4];
+        [enc setBuffer:ctx->buf_imp_em_ckpt_sum offset:0 atIndex:5];
+        [enc setBuffer:ctx->buf_imp_em_scratch_fwd offset:0 atIndex:6];
+        [enc setBuffer:ctx->buf_imp_em_out offset:0 atIndex:7];
+        [enc setBytes:&params length:sizeof(params) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(track_count, n_tiles, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            NSError* cb_err = [cb error];
+            const char* msg = cb_err ? [[cb_err localizedDescription] UTF8String] : "Metal command buffer failed";
+            write_err(err_buf, err_cap, msg ? msg : "Metal command buffer failed");
+            return -6;
+        }
+
+        const float* out_df = static_cast<const float*>([ctx->buf_imp_em_out contents]);
+        for (uint32_t t = 0u; t < track_count; ++t) {
+            double m_sum = 0.0;
+            double d_sum = 0.0;
+            double s_sum = 0.0;
+            for (uint32_t tile = 0u; tile < n_tiles; ++tile) {
+                const size_t base = (static_cast<size_t>(t) * static_cast<size_t>(n_tiles) + static_cast<size_t>(tile)) * 6u;
+                m_sum += metal_df_to_double(out_df[base + 0u], out_df[base + 1u]);
+                d_sum += metal_df_to_double(out_df[base + 2u], out_df[base + 3u]);
+                s_sum += metal_df_to_double(out_df[base + 4u], out_df[base + 5u]);
+            }
+            out_stats_f64[static_cast<size_t>(t) * 3u + 0u] = m_sum;
+            out_stats_f64[static_cast<size_t>(t) * 3u + 1u] = d_sum;
+            out_stats_f64[static_cast<size_t>(t) * 3u + 2u] = s_sum;
         }
         return 0;
     }

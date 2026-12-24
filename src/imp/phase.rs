@@ -1265,7 +1265,7 @@ fn phase_window_prepared_impl(
             let em_index = phase_pbwt_index
                 .as_ref()
                 .ok_or_else(|| "EM parameter estimation requires a donor index".to_owned())?;
-            let stats = estimate_em_parameters(
+            let (stats, exec_backend) = estimate_em_parameters(
                 stage1_window,
                 stage1_snapshot,
                 &stage1_haplotype_view,
@@ -1279,7 +1279,7 @@ fn phase_window_prepared_impl(
                 &hmm_config,
                 pool,
             )?;
-            update_em_parameters(&mut hmm_config, stats);
+            update_em_parameters(&mut hmm_config, stats, exec_backend);
             parameter_trace.push(parameter_trace_row(
                 target_window,
                 "burnin_update",
@@ -4952,7 +4952,7 @@ fn initialize_em_parameters(
     let mut previous_intensity = recombination_intensity(config);
     let mut sample_random = pbwt::JavaRandom::new(seed);
     for initialization_round in 1..=MAX_EM_INITIALIZATION_ROUNDS {
-        let stats = estimate_em_parameters(
+        let (stats, exec_backend) = estimate_em_parameters(
             window,
             snapshot,
             haplotype_view,
@@ -4966,7 +4966,7 @@ fn initialize_em_parameters(
             config,
             pool,
         )?;
-        update_em_parameters(config, stats);
+        update_em_parameters(config, stats, exec_backend);
         trace.push(parameter_trace_row(
             window,
             "em_init",
@@ -4995,10 +4995,10 @@ fn estimate_em_parameters(
     sample_random: &mut pbwt::JavaRandom,
     config: &HMMConfig,
     pool: &ThreadPool,
-) -> Result<HMMParameterStats, String> {
+) -> Result<(HMMParameterStats, &'static str), String> {
     let available_samples = snapshot.rows.first().map_or(0, |row| row.calls.len());
     if target_samples == 0 || target_samples > available_samples {
-        return Ok(HMMParameterStats::default());
+        return Ok((HMMParameterStats::default(), "cpu"));
     }
     let mut sample_indices = (0..target_samples).collect::<Vec<_>>();
     if sample_indices.len() > MAX_EM_TARGET_SAMPLES {
@@ -5012,6 +5012,247 @@ fn estimate_em_parameters(
 
     let min_lifetime_steps = ((1.0f32 / mosaic_segment_cm as f32).ceil() as usize).max(200);
     let transition_data = hmm::prepare_em_transition_data(cm_positions, config)?;
+
+    let gpu_requested = hmm::imp_gpu_enabled();
+    let gpu_ctx = if gpu_requested
+        && max_states <= hmm::IMP_EM_GPU_MAX_STATES
+        && !window.rows.is_empty()
+        && std::env::var_os("JANUSX_TRACE_EM_SAMPLE").is_none()
+    {
+        crate::bed2bit_gpu::Bed2BitGpuContext::global().ok()
+    } else {
+        None
+    };
+    if let Some(ctx) = gpu_ctx {
+        let use_tiled = hmm::imp_gpu_tiled_enabled();
+        let marker_count = window.rows.len();
+        let marker_overhead_bytes = (marker_count as u64).saturating_mul(8);
+        let budget_bytes = ctx.gpu_budget_bytes() / 2;
+        let est_words = max_states.saturating_mul(marker_count).div_ceil(64);
+        let est_track_bytes = if use_tiled {
+            hmm::imp_em_gpu_tiled_track_bytes(marker_count, max_states, est_words)
+        } else {
+            hmm::imp_em_gpu_track_bytes(marker_count, max_states, est_words)
+        };
+        let est_sample_bytes = est_track_bytes.saturating_mul(2).max(1);
+        if budget_bytes > marker_overhead_bytes.saturating_add(est_track_bytes) {
+            let chunk_samples = (((budget_bytes - marker_overhead_bytes) / est_sample_bytes)
+                as usize)
+                .clamp(1, 64);
+            let profile = phase_profiling_enabled();
+            let em_diag = std::env::var("JANUSX_IMP_EM_DIAG").is_ok_and(|v| v.trim() == "1");
+            let switch_diag = hmm::imp_em_switch_diag_enabled();
+            let use_marker_major = hmm::imp_gpu_use_marker_major();
+            let mismatch_build_nanos = AtomicU64::new(0);
+            let mut sample_stats = vec![HMMParameterStats::default(); sample_indices.len()];
+            let mut round_switch_diag = hmm::EmSwitchDiagSummary::default();
+            let mut gpu_ok = true;
+            let mut next_offset = 0usize;
+
+            while next_offset < sample_indices.len() {
+                let chunk_end = (next_offset + chunk_samples).min(sample_indices.len());
+                let chunk = &sample_indices[next_offset..chunk_end];
+                let built = pool.install(|| {
+                    chunk
+                        .par_iter()
+                        .map(|&sample| {
+                            with_phase_em_workspace(|workspace| {
+                                let mosaic_started = profile.then(Instant::now);
+                                composite::build_joint_phase_mosaic_reuse_validated_view(
+                                    haplotype_view,
+                                    pbwt_index,
+                                    sample,
+                                    max_states,
+                                    min_lifetime_steps,
+                                    phase_seed.wrapping_add(sample as u64),
+                                    &mut workspace.panel,
+                                    &mut workspace.donors,
+                                )?;
+                                if let Some(started) = mosaic_started {
+                                    EM_MOSAIC_NANOS.fetch_add(
+                                        started.elapsed().as_nanos() as u64,
+                                        Ordering::Relaxed,
+                                    );
+                                }
+                                let panel = workspace.panel.as_ref().ok_or_else(|| {
+                                    "EM phase panel was not constructed".to_owned()
+                                })?;
+                                if panel.haplotypes.n_haplotypes <= 1 {
+                                    return Ok(None);
+                                }
+                                workspace.observations0.clear();
+                                workspace.observations1.clear();
+                                workspace.observations0.reserve(marker_count);
+                                workspace.observations1.reserve(marker_count);
+                                for row in &snapshot.rows {
+                                    let call = row.calls.get(sample).unwrap();
+                                    workspace.observations0.push(call.alleles[0]);
+                                    workspace.observations1.push(call.alleles[1]);
+                                }
+                                let mm_started = (profile || em_diag).then(Instant::now);
+                                let (cache, duplicate_track) =
+                                    if workspace.observations0 == workspace.observations1 {
+                                        let c = if use_marker_major {
+                                            hmm::EmMismatchCache::build_marker_major(
+                                                &[&workspace.observations0],
+                                                panel,
+                                            )?
+                                        } else {
+                                            hmm::EmMismatchCache::build(
+                                                &[&workspace.observations0],
+                                                panel,
+                                            )?
+                                        };
+                                        (c, true)
+                                    } else {
+                                        let c = if use_marker_major {
+                                            hmm::EmMismatchCache::build_marker_major(
+                                                &[&workspace.observations0, &workspace.observations1],
+                                                panel,
+                                            )?
+                                        } else {
+                                            hmm::EmMismatchCache::build(
+                                                &[&workspace.observations0, &workspace.observations1],
+                                                panel,
+                                            )?
+                                        };
+                                        (c, false)
+                                    };
+                                if let Some(started) = mm_started {
+                                    mismatch_build_nanos.fetch_add(
+                                        started.elapsed().as_nanos() as u64,
+                                        Ordering::Relaxed,
+                                    );
+                                }
+                                Ok(Some((cache, duplicate_track)))
+                            })
+                        })
+                        .collect::<Result<Vec<_>, String>>()
+                })?;
+
+                let mut track_refs: Vec<hmm::EmGpuTrackRef<'_>> = Vec::with_capacity(built.len() * 2);
+                let mut track_owners: Vec<(usize, bool)> = Vec::with_capacity(built.len() * 2);
+                let mut all_supported = true;
+                for (local_slot, entry) in built.iter().enumerate() {
+                    if let Some((cache, duplicate_track)) = entry {
+                        if cache.state_count() > hmm::IMP_EM_GPU_MAX_STATES {
+                            all_supported = false;
+                            break;
+                        }
+                        for t in 0..cache.track_count() {
+                            track_refs.push(hmm::EmGpuTrackRef {
+                                packed_words: cache.track_words(t),
+                                state_count: cache.state_count(),
+                                state_major: cache.is_state_major(),
+                            });
+                            track_owners.push((next_offset + local_slot, *duplicate_track));
+                        }
+                    }
+                }
+                if !all_supported {
+                    gpu_ok = false;
+                    break;
+                }
+                let hmm_started = profile.then(Instant::now);
+                let gpu_result = if use_tiled {
+                    hmm::try_beagle_em_parameter_stats_batch_gpu_tiled(
+                        &track_refs,
+                        marker_count,
+                        config,
+                        &transition_data,
+                    )
+                } else {
+                    hmm::try_beagle_em_parameter_stats_batch_gpu(
+                        &track_refs,
+                        marker_count,
+                        config,
+                        &transition_data,
+                    )
+                };
+                let Some(gpu_stats) = gpu_result else {
+                    gpu_ok = false;
+                    break;
+                };
+                if let Some(started) = hmm_started {
+                    EM_HMM_NANOS
+                        .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                if switch_diag {
+                    let chunk_diags = pool.install(|| {
+                        track_refs
+                            .par_iter()
+                            .map(|tr| {
+                                hmm::diagnose_em_switch_boundary_track(
+                                    tr,
+                                    marker_count,
+                                    config,
+                                    &transition_data,
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    for (d, &(_, duplicate_track)) in chunk_diags.into_iter().zip(track_owners.iter()) {
+                        round_switch_diag.add_assign(d, if duplicate_track { 2 } else { 1 });
+                    }
+                }
+                for (tr_stats, &(sample_slot, duplicate_track)) in
+                    gpu_stats.into_iter().zip(track_owners.iter())
+                {
+                    sample_stats[sample_slot].add_assign(tr_stats);
+                    if duplicate_track {
+                        sample_stats[sample_slot].add_assign(tr_stats);
+                    }
+                }
+                next_offset = chunk_end;
+            }
+            if gpu_ok {
+                let aggregated = aggregate_beagle_em_stats(sample_stats);
+                if em_diag {
+                    let layout = if use_marker_major { "marker_major" } else { "state_major" };
+                    crate::bed2bit_gpu::emit_native_notice(
+                        "info",
+                        &format!(
+                            "JANUSX_IMP_EM_BUILD_DIAG layout={layout} mismatch_build_thread_s={:.6}",
+                            mismatch_build_nanos.load(Ordering::Relaxed) as f64 / 1e9,
+                        ),
+                    );
+                }
+                if switch_diag {
+                    let actual_gpu_dist = aggregated.switch_distance_cm_sum;
+                    let actual_minus_cpu = actual_gpu_dist - round_switch_diag.cpu_switch_dist_cm_sum;
+                    crate::bed2bit_gpu::emit_native_notice(
+                        "info",
+                        &format!(
+                            "JANUSX_IMP_EM_SWITCH_DIAG total_markers={} cpu_zero={} cpu_tiny={} tree_zero={} tree_tiny={} sign_mismatch={} tree_only_pos={} cpu_only_pos={} sign_mismatch_dist_cm_signed={:.9} cpu_dist_cm={:.9} tree_dist_cm={:.9} actual_gpu_dist_cm={:.9} actual_gpu_minus_cpu_dist_cm={:.9}",
+                            round_switch_diag.total_markers,
+                            round_switch_diag.cpu_zero_count,
+                            round_switch_diag.cpu_tiny_count,
+                            round_switch_diag.tree_zero_count,
+                            round_switch_diag.tree_tiny_count,
+                            round_switch_diag.sign_mismatch_count,
+                            round_switch_diag.tree_only_pos_count,
+                            round_switch_diag.cpu_only_pos_count,
+                            round_switch_diag.sign_mismatch_dist_cm_signed,
+                            round_switch_diag.cpu_switch_dist_cm_sum,
+                            round_switch_diag.tree_switch_dist_cm_sum,
+                            actual_gpu_dist,
+                            actual_minus_cpu,
+                        ),
+                    );
+                }
+                let backend = match (ctx.backend_tag(), use_tiled) {
+                    ("metal", true) => "metal_tiled",
+                    ("metal", false) => "metal",
+                    ("cuda", true) => "cuda_tiled",
+                    ("cuda", false) => "cuda",
+                    (_, true) => "gpu_tiled",
+                    (_, false) => "gpu",
+                };
+                return Ok((aggregated, backend));
+            }
+        }
+    }
+
     let sample_stats = pool.install(|| {
         sample_indices
             .par_iter()
@@ -5035,7 +5276,8 @@ fn estimate_em_parameters(
             })
             .collect::<Result<Vec<_>, _>>()
     })?;
-    Ok(aggregate_beagle_em_stats(sample_stats))
+    let backend = if gpu_requested { "cpu_fallback" } else { "cpu" };
+    Ok((aggregate_beagle_em_stats(sample_stats), backend))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5211,7 +5453,11 @@ fn recombination_intensity(config: &HMMConfig) -> f32 {
     config.recombination_intensity
 }
 
-fn update_em_parameters(config: &mut HMMConfig, stats: HMMParameterStats) {
+fn update_em_parameters(
+    config: &mut HMMConfig,
+    stats: HMMParameterStats,
+    exec_backend: &'static str,
+) {
     let mut mismatch_probability_sum = 0.0f64;
     let mut mismatch_marker_count = 0usize;
     let mut switch_probability_sum = 0.0f64;
@@ -5235,6 +5481,17 @@ fn update_em_parameters(config: &mut HMMConfig, stats: HMMParameterStats) {
                 config.ne = f64::from(estimated_ne).ceil().min(u64::MAX as f64) as u64;
             }
         }
+    }
+    if std::env::var("JANUSX_IMP_EM_DIAG").is_ok_and(|v| v.trim() == "1") {
+        crate::bed2bit_gpu::emit_native_notice(
+            "info",
+            &format!(
+                "JANUSX_IMP_EM_DIAG backend={exec_backend} markers={mismatch_marker_count} mismatch_sum={mismatch_probability_sum:.12e} switch_prob_sum={switch_probability_sum:.12e} switch_dist_cm_sum={switch_distance_cm_sum:.12e} err={:.9e} intensity={:.9e} ne={}",
+                config.err,
+                config.recombination_intensity,
+                config.ne,
+            ),
+        );
     }
 }
 

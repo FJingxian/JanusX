@@ -1176,6 +1176,7 @@ fn phase_window_prepared_impl(
         vec![vec![0u64; stage1_window.rows.len().div_ceil(64)]; target_samples];
     let mut transition_factors = Vec::new();
     let mut transition_intensity_bits = None;
+    let mut gpu_pipeline_scratch = phase_baum::GpuPhasePipelineScratch::default();
     let mut round = 0usize;
     while round < total_rounds {
         let round_profile = profile && std::env::var_os("JANUSX_IMP_PHASE_ROUND_PROFILE").is_some();
@@ -1330,6 +1331,7 @@ fn phase_window_prepared_impl(
                 seed,
                 round,
                 packed_stage1_snapshot,
+                &mut gpu_pipeline_scratch,
                 pool,
             )?
         } else {
@@ -2923,6 +2925,16 @@ fn phase_sample_pair_event(
     ))
 }
 
+fn gpu_phase_chunk_size(n_samples: usize) -> usize {
+    if n_samples <= 128 {
+        n_samples.max(1)
+    } else if n_samples <= 384 {
+        n_samples.div_ceil(2)
+    } else {
+        192
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn phase_samples_round_gpu(
     input: &PhaseWindow,
@@ -2942,181 +2954,416 @@ fn phase_samples_round_gpu(
     seed: u64,
     round: usize,
     packed_snapshot: Option<&PackedHaplotypes>,
+    pipeline_scratch: &mut phase_baum::GpuPhasePipelineScratch,
     pool: &rayon::ThreadPool,
 ) -> Result<Vec<(Vec<SampleUpdate>, usize)>, String> {
-    const GPU_PHASE_CHUNK_SAMPLES: usize = 256;
     let n_samples = finished.len();
+    let chunk_size = gpu_phase_chunk_size(n_samples);
     let minimum_lifetime_steps = ((1.0f32 / mosaic_segment_cm as f32).ceil() as usize).max(200);
     let profile = phase_profiling_enabled();
     let mut all_updates: Vec<SampleUpdate> = Vec::with_capacity(n_samples);
     let mut total_skipped = 0usize;
 
-    for chunk_start in (0..n_samples).step_by(GPU_PHASE_CHUNK_SAMPLES) {
-        let chunk_end = (chunk_start + GPU_PHASE_CHUNK_SAMPLES).min(n_samples);
-        let mut active_samples = Vec::with_capacity(chunk_end - chunk_start);
-        let mut chunk_results: Vec<Option<SampleUpdate>> = (chunk_start..chunk_end).map(|_| None).collect();
+    let ctx = crate::bed2bit_gpu::Bed2BitGpuContext::global().ok();
+    let budget_bytes = ctx.as_ref().map_or(0usize, |c| {
+        usize::try_from((c.gpu_budget_bytes() / 2).max(16 * 1024 * 1024)).unwrap_or(usize::MAX)
+    });
+    let mask_words = input.rows.len().div_ceil(64);
+    let mask_trailing = lr_threshold < 50.0;
 
-        for sample in chunk_start..chunk_end {
-            if phase_baum::sample_requires_phase_baum(
-                input,
-                sample,
-                &finished[sample],
-                any_unphased_heterozygote,
-            ) {
-                active_samples.push(sample);
-            } else {
-                chunk_results[sample - chunk_start] = Some(unchanged_sample_update(snapshot, sample));
-                total_skipped += 1;
-            }
-        }
+    type GpuLaunchOutput = (
+        phase_baum::GpuPhaseBatchScratch,
+        Result<Vec<Vec<crate::bed2bit_gpu::ImpPhaseBaumEventOut>>, String>,
+    );
 
-        if !active_samples.is_empty() {
-            let mosaic_started = profile.then(Instant::now);
-            let panels: Vec<CompositePanel> = pool.install(|| {
-                active_samples
-                    .par_iter()
-                    .map_init(
-                        composite::DonorSegmentWorkspace::default,
-                        |donors, &sample| {
-                            let mut panel_opt: Option<CompositePanel> = None;
-                            composite::build_joint_phase_mosaic_reuse_validated_view(
-                                haplotype_view,
-                                phase_pbwt_index,
-                                sample,
-                                n_states,
-                                minimum_lifetime_steps,
-                                phase_sample_seed(seed, round, sample),
-                                &mut panel_opt,
-                                donors,
-                            )?;
-                            panel_opt.ok_or_else(|| {
-                                format!("GPU phase panel was not constructed for sample {sample}")
-                            })
-                        },
-                    )
-                    .collect::<Result<Vec<_>, String>>()
-            })?;
-            if let Some(started) = mosaic_started {
-                SAMPLE_MOSAIC_NANOS
-                    .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            }
+    struct InFlightGpuChunk<'scope, 'a> {
+        chunk_start: usize,
+        fin_slice: &'a mut [Vec<u64>],
+        trail_slice: &'a mut [Vec<u64>],
+        active_samples: Vec<usize>,
+        saved_trailing: Vec<Vec<u64>>,
+        chunk_results: Vec<Option<SampleUpdate>>,
+        prepared: phase_baum::PreparedGpuPhaseChunk,
+        gpu_handle: std::thread::ScopedJoinHandle<'scope, GpuLaunchOutput>,
+    }
 
-            let mut phase_finished_list: Vec<Vec<u64>> = Vec::with_capacity(active_samples.len());
-            let mut saved_trailing: Vec<Vec<u64>> = Vec::with_capacity(active_samples.len());
-            for &sample in &active_samples {
-                saved_trailing.push(trailing_masked[sample].clone());
-                let mut pf = vec![0u64; input.rows.len().div_ceil(64)];
-                for (local, &full_marker) in phase_marker_indices.iter().enumerate() {
-                    if bit_is_set(&finished[sample], full_marker) {
-                        mark_finished(&mut pf, local);
-                    }
-                }
-                update_trailing_unphased_het_mask(
-                    input,
-                    sample,
-                    &pf,
-                    lr_threshold < 50.0,
-                    &mut trailing_masked[sample],
-                );
-                phase_finished_list.push(pf);
-            }
+    let mut fallback_workspace: Option<phase_baum::PhaseBaumWorkspace> = None;
 
-            let gpu_inputs: Vec<phase_baum::PhaseBaumGpuSampleInput<'_>> = active_samples
-                .iter()
-                .enumerate()
-                .map(|(i, &sample)| phase_baum::PhaseBaumGpuSampleInput {
-                    sample,
-                    cluster_template: &cluster_templates[sample],
-                    finished: &phase_finished_list[i],
-                    masked_heterozygotes: &trailing_masked[sample],
-                    panel: &panels[i],
-                })
-                .collect();
-
-            let hmm_started = profile.then(Instant::now);
-            let gpu_results = phase_baum::try_update_samples_batch_gpu(
-                input,
-                snapshot,
-                &gpu_inputs,
-                any_unphased_heterozygote,
-                packed_snapshot,
-                transition_factors,
-                config,
-                Some(pool),
-            );
-            if let Some(started) = hmm_started {
-                SAMPLE_HMM_NANOS
-                    .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            }
-
-            let mut fallback_workspace: Option<phase_baum::PhaseBaumWorkspace> = None;
-            for (i, gpu_opt) in gpu_results.into_iter().enumerate() {
-                let sample = active_samples[i];
-                let sample_update = if let Some(update) = gpu_opt {
-                    if any_unphased_heterozygote && !update.phase_confidences.is_empty() {
-                        let log_threshold = lr_threshold.ln();
-                        for &(local_marker, log_likelihood_ratio) in &update.phase_confidences {
-                            if lr_threshold.is_finite() && log_likelihood_ratio >= log_threshold {
-                                if let Some(&full_marker) = phase_marker_indices.get(local_marker)
-                                {
-                                    mark_finished(&mut finished[sample], full_marker);
-                                }
+    let finalize_chunk = |chunk_start: usize,
+                          fin_slice: &mut [Vec<u64>],
+                          trail_slice: &mut [Vec<u64>],
+                          active_samples: Vec<usize>,
+                          saved_trailing: Vec<Vec<u64>>,
+                          mut chunk_results: Vec<Option<SampleUpdate>>,
+                          gpu_results: Vec<Option<phase_baum::JointPhaseUpdate>>,
+                          fallback_ws: &mut Option<phase_baum::PhaseBaumWorkspace>,
+                          out_updates: &mut Vec<SampleUpdate>|
+     -> Result<(), String> {
+        for (i, gpu_opt) in gpu_results.into_iter().enumerate() {
+            let sample = active_samples[i];
+            let local_idx = sample - chunk_start;
+            let sample_update = if let Some(update) = gpu_opt {
+                if any_unphased_heterozygote && !update.phase_confidences.is_empty() {
+                    let log_threshold = lr_threshold.ln();
+                    for &(local_marker, log_likelihood_ratio) in &update.phase_confidences {
+                        if lr_threshold.is_finite() && log_likelihood_ratio >= log_threshold {
+                            if let Some(&full_marker) = phase_marker_indices.get(local_marker) {
+                                mark_finished(&mut fin_slice[local_idx], full_marker);
                             }
                         }
                     }
-                    let unphased_heterozygote_count = update.unphased_heterozygote_count;
-                    let phase_swap_count = update.phase_swap_count;
-                    SampleUpdate {
-                        calls: sample_call_update(update),
-                        diagnostic_trace: Vec::new(),
-                        unphased_heterozygote_count,
-                        phase_swap_count,
-                    }
-                } else {
-                    trailing_masked[sample].clone_from(&saved_trailing[i]);
-                    let ws = fallback_workspace
-                        .get_or_insert_with(phase_baum::PhaseBaumWorkspace::default);
-                    phase_sample(
-                        input,
-                        snapshot,
-                        haplotype_view,
-                        None,
-                        None,
-                        Some(phase_pbwt_index),
-                        None,
-                        None,
-                        sample,
-                        &mut finished[sample],
-                        &mut trailing_masked[sample],
-                        round,
-                        None,
-                        None,
-                        phase_marker_indices,
-                        lr_threshold,
-                        any_unphased_heterozygote,
-                        None,
-                        None,
-                        None,
-                        false,
-                        None,
-                        &input.cm_positions,
-                        phase_marker_indices,
-                        mosaic_segment_cm,
-                        &[],
-                        config,
-                        n_states,
-                        phase_sample_seed(seed, round, sample),
-                        ws,
-                    )?
-                };
-                chunk_results[sample - chunk_start] = Some(sample_update);
-            }
+                }
+                let unphased_heterozygote_count = update.unphased_heterozygote_count;
+                let phase_swap_count = update.phase_swap_count;
+                SampleUpdate {
+                    calls: sample_call_update(update),
+                    diagnostic_trace: Vec::new(),
+                    unphased_heterozygote_count,
+                    phase_swap_count,
+                }
+            } else {
+                trail_slice[local_idx].clone_from(&saved_trailing[i]);
+                let ws = fallback_ws.get_or_insert_with(phase_baum::PhaseBaumWorkspace::default);
+                phase_sample(
+                    input,
+                    snapshot,
+                    haplotype_view,
+                    None,
+                    None,
+                    Some(phase_pbwt_index),
+                    None,
+                    None,
+                    sample,
+                    &mut fin_slice[local_idx],
+                    &mut trail_slice[local_idx],
+                    round,
+                    None,
+                    None,
+                    phase_marker_indices,
+                    lr_threshold,
+                    any_unphased_heterozygote,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                    &input.cm_positions,
+                    phase_marker_indices,
+                    mosaic_segment_cm,
+                    &[],
+                    config,
+                    n_states,
+                    phase_sample_seed(seed, round, sample),
+                    ws,
+                )?
+            };
+            chunk_results[local_idx] = Some(sample_update);
         }
 
         for res in chunk_results {
-            all_updates.push(res.expect("GPU phase chunk result missing"));
+            out_updates.push(res.expect("GPU phase chunk result missing"));
         }
-    }
+        Ok(())
+    };
+
+    let mut cpu_scratch = std::mem::take(&mut pipeline_scratch.slot_a);
+    let mut gpu_scratch_spare = std::mem::take(&mut pipeline_scratch.slot_b);
+
+    let pipeline_res: Result<(), String> = std::thread::scope(|scope| {
+        let mut in_flight: Option<InFlightGpuChunk<'_, '_>> = None;
+
+        for (chunk_idx, (fin_slice, trail_slice)) in finished
+            .chunks_mut(chunk_size)
+            .zip(trailing_masked.chunks_mut(chunk_size))
+            .enumerate()
+        {
+            let chunk_start = chunk_idx * chunk_size;
+            let chunk_len = fin_slice.len();
+            let mut active_samples = Vec::with_capacity(chunk_len);
+            let mut active_flags = vec![false; chunk_len];
+            let mut chunk_results: Vec<Option<SampleUpdate>> =
+                (0..chunk_len).map(|_| None).collect();
+
+            for local_idx in 0..chunk_len {
+                let sample = chunk_start + local_idx;
+                if phase_baum::sample_requires_phase_baum(
+                    input,
+                    sample,
+                    &fin_slice[local_idx],
+                    any_unphased_heterozygote,
+                ) {
+                    active_samples.push(sample);
+                    active_flags[local_idx] = true;
+                } else {
+                    chunk_results[local_idx] = Some(unchanged_sample_update(snapshot, sample));
+                    total_skipped += 1;
+                }
+            }
+
+            let mut saved_trailing: Vec<Vec<u64>> = Vec::new();
+            let mut prepared_opt: Option<phase_baum::PreparedGpuPhaseChunk> = None;
+
+            if !active_samples.is_empty() {
+                let mosaic_started = profile.then(Instant::now);
+                let per_slot: Vec<Option<(CompositePanel, Vec<u64>, Vec<u64>)>> =
+                    pool.install(|| {
+                        fin_slice
+                            .par_iter()
+                            .zip(trail_slice.par_iter_mut())
+                            .enumerate()
+                            .map_init(
+                                composite::DonorSegmentWorkspace::default,
+                                |donors, (local_idx, (fin_bits, trail_bits))| {
+                                    if !active_flags[local_idx] {
+                                        return Ok(None);
+                                    }
+                                    let sample = chunk_start + local_idx;
+                                    let mut panel_opt: Option<CompositePanel> = None;
+                                    composite::build_joint_phase_mosaic_reuse_validated_view(
+                                        haplotype_view,
+                                        phase_pbwt_index,
+                                        sample,
+                                        n_states,
+                                        minimum_lifetime_steps,
+                                        phase_sample_seed(seed, round, sample),
+                                        &mut panel_opt,
+                                        donors,
+                                    )?;
+                                    let panel = panel_opt.ok_or_else(|| {
+                                        format!(
+                                            "GPU phase panel was not constructed for sample {sample}"
+                                        )
+                                    })?;
+                                    let saved = trail_bits.clone();
+                                    let mut pf = vec![0u64; mask_words];
+                                    for (local, &full_marker) in
+                                        phase_marker_indices.iter().enumerate()
+                                    {
+                                        if bit_is_set(fin_bits, full_marker) {
+                                            mark_finished(&mut pf, local);
+                                        }
+                                    }
+                                    update_trailing_unphased_het_mask(
+                                        input,
+                                        sample,
+                                        &pf,
+                                        mask_trailing,
+                                        trail_bits,
+                                    );
+                                    Ok(Some((panel, pf, saved)))
+                                },
+                            )
+                            .collect::<Result<Vec<_>, String>>()
+                    })?;
+                if let Some(started) = mosaic_started {
+                    SAMPLE_MOSAIC_NANOS
+                        .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+
+                let mut panels = Vec::with_capacity(active_samples.len());
+                let mut phase_finished_list = Vec::with_capacity(active_samples.len());
+                saved_trailing.reserve(active_samples.len());
+                for item in per_slot.into_iter().flatten() {
+                    panels.push(item.0);
+                    phase_finished_list.push(item.1);
+                    saved_trailing.push(item.2);
+                }
+
+                let hmm_prep_started = profile.then(Instant::now);
+                if ctx.is_some() {
+                    let gpu_inputs: Vec<phase_baum::PhaseBaumGpuSampleInput<'_>> = active_samples
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &sample)| phase_baum::PhaseBaumGpuSampleInput {
+                            sample,
+                            cluster_template: &cluster_templates[sample],
+                            finished: &phase_finished_list[i],
+                            masked_heterozygotes: &trail_slice[sample - chunk_start],
+                            panel: &panels[i],
+                        })
+                        .collect();
+
+                    match phase_baum::prepare_gpu_phase_chunk_into(
+                        input,
+                        &gpu_inputs,
+                        any_unphased_heterozygote,
+                        packed_snapshot,
+                        transition_factors,
+                        config,
+                        budget_bytes,
+                        Some(pool),
+                        &mut cpu_scratch,
+                    ) {
+                        Ok(prepared) => {
+                            prepared_opt = Some(prepared);
+                        }
+                        Err(err) => {
+                            phase_baum::emit_gpu_phase_fallback_notice(&err);
+                        }
+                    }
+                }
+                if let Some(started) = hmm_prep_started {
+                    SAMPLE_HMM_NANOS
+                        .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                // `panels` and `phase_finished_list` are dropped here before GPU launch,
+                // keeping peak resident memory to a single chunk.
+            }
+
+            // Join previous chunk's GPU execution (which ran concurrently with CPU prep above).
+            if let Some(prev) = in_flight.take() {
+                let hmm_join_started = profile.then(Instant::now);
+                let (returned_scratch, launch_res) = prev
+                    .gpu_handle
+                    .join()
+                    .map_err(|_| "GPU PhaseBaum worker thread panicked".to_owned())?;
+                gpu_scratch_spare = returned_scratch;
+                let gpu_results = match launch_res {
+                    Ok(events) => match phase_baum::reconstruct_gpu_phase_chunk(
+                        input,
+                        snapshot,
+                        prev.prepared,
+                        &events,
+                        Some(pool),
+                    ) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            phase_baum::emit_gpu_phase_fallback_notice(&err);
+                            (0..prev.active_samples.len()).map(|_| None).collect()
+                        }
+                    },
+                    Err(err) => {
+                        phase_baum::emit_gpu_phase_fallback_notice(&err);
+                        (0..prev.active_samples.len()).map(|_| None).collect()
+                    }
+                };
+                if let Some(started) = hmm_join_started {
+                    SAMPLE_HMM_NANOS
+                        .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                finalize_chunk(
+                    prev.chunk_start,
+                    prev.fin_slice,
+                    prev.trail_slice,
+                    prev.active_samples,
+                    prev.saved_trailing,
+                    prev.chunk_results,
+                    gpu_results,
+                    &mut fallback_workspace,
+                    &mut all_updates,
+                )?;
+            }
+
+            // Submit current chunk to GPU asynchronously, or finalize immediately if no GPU work.
+            if let (Some(ctx_ref), Some(prepared)) = (ctx.as_ref(), prepared_opt) {
+                if prepared.has_gpu_work() {
+                    std::mem::swap(&mut cpu_scratch, &mut gpu_scratch_spare);
+                    let launch_scratch = std::mem::take(&mut gpu_scratch_spare);
+                    let sub_batches = prepared.sub_batches().to_vec();
+                    let gpu_handle = scope.spawn(move || {
+                        let res = phase_baum::launch_gpu_phase_chunk(
+                            ctx_ref,
+                            &launch_scratch,
+                            &sub_batches,
+                        );
+                        (launch_scratch, res)
+                    });
+                    in_flight = Some(InFlightGpuChunk {
+                        chunk_start,
+                        fin_slice,
+                        trail_slice,
+                        active_samples,
+                        saved_trailing,
+                        chunk_results,
+                        prepared,
+                        gpu_handle,
+                    });
+                } else {
+                    let gpu_results = phase_baum::reconstruct_gpu_phase_chunk(
+                        input,
+                        snapshot,
+                        prepared,
+                        &[],
+                        Some(pool),
+                    )?;
+                    finalize_chunk(
+                        chunk_start,
+                        fin_slice,
+                        trail_slice,
+                        active_samples,
+                        saved_trailing,
+                        chunk_results,
+                        gpu_results,
+                        &mut fallback_workspace,
+                        &mut all_updates,
+                    )?;
+                }
+            } else {
+                let gpu_results = (0..active_samples.len()).map(|_| None).collect();
+                finalize_chunk(
+                    chunk_start,
+                    fin_slice,
+                    trail_slice,
+                    active_samples,
+                    saved_trailing,
+                    chunk_results,
+                    gpu_results,
+                    &mut fallback_workspace,
+                    &mut all_updates,
+                )?;
+            }
+        }
+
+        // Drain the final in-flight GPU chunk.
+        if let Some(last) = in_flight.take() {
+            let hmm_join_started = profile.then(Instant::now);
+            let (returned_scratch, launch_res) = last
+                .gpu_handle
+                .join()
+                .map_err(|_| "GPU PhaseBaum worker thread panicked".to_owned())?;
+            gpu_scratch_spare = returned_scratch;
+            let gpu_results = match launch_res {
+                Ok(events) => match phase_baum::reconstruct_gpu_phase_chunk(
+                    input,
+                    snapshot,
+                    last.prepared,
+                    &events,
+                    Some(pool),
+                ) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        phase_baum::emit_gpu_phase_fallback_notice(&err);
+                        (0..last.active_samples.len()).map(|_| None).collect()
+                    }
+                },
+                Err(err) => {
+                    phase_baum::emit_gpu_phase_fallback_notice(&err);
+                    (0..last.active_samples.len()).map(|_| None).collect()
+                }
+            };
+            if let Some(started) = hmm_join_started {
+                SAMPLE_HMM_NANOS
+                    .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            finalize_chunk(
+                last.chunk_start,
+                last.fin_slice,
+                last.trail_slice,
+                last.active_samples,
+                last.saved_trailing,
+                last.chunk_results,
+                gpu_results,
+                &mut fallback_workspace,
+                &mut all_updates,
+            )?;
+        }
+
+        Ok(())
+    });
+
+    pipeline_scratch.slot_a = cpu_scratch;
+    pipeline_scratch.slot_b = gpu_scratch_spare;
+    pipeline_res?;
 
     Ok(vec![(all_updates, total_skipped)])
 }

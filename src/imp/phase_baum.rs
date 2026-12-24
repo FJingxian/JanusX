@@ -1787,76 +1787,59 @@ fn reconstruct_gpu_phase_update(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn flush_gpu_phase_batch(
-    ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
-    input: &PhaseWindow,
-    snapshot: &PhasedWindow,
-    sample_descs: &[crate::bed2bit_gpu::ImpPhaseBaumSampleDesc],
-    cluster_descs: &[crate::bed2bit_gpu::ImpPhaseBaumClusterDesc],
-    panel_chunks: &[u64],
-    target_chunks: &[u64],
-    total_out_events: usize,
-    prepared: &[PreparedGpuPhaseSample],
-    pool: Option<&rayon::ThreadPool>,
-    results: &mut [Option<JointPhaseUpdate>],
-) -> Result<(), String> {
-    if prepared.is_empty() {
-        return Ok(());
-    }
-    let launch_started = Instant::now();
-    let out_events = match ctx.imp_phase_baum_batch_f32(
-        sample_descs,
-        cluster_descs,
-        panel_chunks,
-        target_chunks,
-        total_out_events,
-    ) {
-        Some(Ok(events)) => events,
-        Some(Err(err)) => return Err(err),
-        None => return Err("GPU PhaseBaum backend unavailable".to_owned()),
-    };
-    GPU_PB_LAUNCH_NANOS.fetch_add(
-        launch_started.elapsed().as_nanos() as u64,
-        DetailOrdering::Relaxed,
-    );
+#[derive(Default)]
+pub(crate) struct GpuPhaseBatchScratch {
+    sample_descs: Vec<crate::bed2bit_gpu::ImpPhaseBaumSampleDesc>,
+    cluster_descs: Vec<crate::bed2bit_gpu::ImpPhaseBaumClusterDesc>,
+    panel_chunks: Vec<u64>,
+    target_chunks: Vec<u64>,
+}
 
-    let recon_started = Instant::now();
-    let reconstructed: Vec<(usize, JointPhaseUpdate)> = if let Some(pool) = pool {
-        use rayon::prelude::*;
-        pool.install(|| {
-            prepared
-                .par_iter()
-                .map(|prep| {
-                    let update = reconstruct_gpu_phase_update(input, snapshot, prep, &out_events)?;
-                    Ok((prep.input_index, update))
-                })
-                .collect::<Result<Vec<_>, String>>()
-        })?
-    } else {
-        prepared
-            .iter()
-            .map(|prep| {
-                let update = reconstruct_gpu_phase_update(input, snapshot, prep, &out_events)?;
-                Ok((prep.input_index, update))
-            })
-            .collect::<Result<Vec<_>, String>>()?
-    };
-    for (idx, update) in reconstructed {
-        results[idx] = Some(update);
+#[derive(Default)]
+pub(crate) struct GpuPhasePipelineScratch {
+    pub(crate) slot_a: GpuPhaseBatchScratch,
+    pub(crate) slot_b: GpuPhaseBatchScratch,
+}
+
+#[derive(Clone)]
+pub(crate) struct GpuPhaseSubBatchMeta {
+    sample_range: std::ops::Range<usize>,
+    cluster_range: std::ops::Range<usize>,
+    panel_range: std::ops::Range<usize>,
+    target_range: std::ops::Range<usize>,
+    total_out_events: usize,
+}
+
+pub(crate) struct PreparedGpuPhaseChunk {
+    sample_count: usize,
+    empty_updates: Vec<(usize, JointPhaseUpdate)>,
+    sub_batches: Vec<GpuPhaseSubBatchMeta>,
+    sub_batch_prepared: Vec<Vec<PreparedGpuPhaseSample>>,
+}
+
+impl PreparedGpuPhaseChunk {
+    pub(crate) fn has_gpu_work(&self) -> bool {
+        !self.sub_batches.is_empty()
     }
-    GPU_PB_RECONSTRUCT_NANOS.fetch_add(
-        recon_started.elapsed().as_nanos() as u64,
-        DetailOrdering::Relaxed,
-    );
-    Ok(())
+
+    pub(crate) fn sub_batches(&self) -> &[GpuPhaseSubBatchMeta] {
+        &self.sub_batches
+    }
+}
+
+pub(crate) fn emit_gpu_phase_fallback_notice(err: &str) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::bed2bit_gpu::emit_native_notice(
+            "warn",
+            &format!("GPU PhaseBaum batch failed ({err}); falling back to CPU"),
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_update_samples_batch_gpu_inner(
-    ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
+pub(crate) fn prepare_gpu_phase_chunk_into(
     input: &PhaseWindow,
-    snapshot: &PhasedWindow,
     samples: &[PhaseBaumGpuSampleInput<'_>],
     any_unphased_heterozygote: bool,
     packed_target: Option<&PackedHaplotypes>,
@@ -1864,24 +1847,42 @@ fn try_update_samples_batch_gpu_inner(
     config: &HMMConfig,
     budget_bytes: usize,
     pool: Option<&rayon::ThreadPool>,
-) -> Result<Vec<Option<JointPhaseUpdate>>, String> {
-    let mut results: Vec<Option<JointPhaseUpdate>> = (0..samples.len()).map(|_| None).collect();
-    if samples.is_empty() {
-        return Ok(results);
+    scratch: &mut GpuPhaseBatchScratch,
+) -> Result<PreparedGpuPhaseChunk, String> {
+    scratch.sample_descs.clear();
+    scratch.cluster_descs.clear();
+    let sample_count = samples.len();
+    if sample_count == 0 {
+        return Ok(PreparedGpuPhaseChunk {
+            sample_count: 0,
+            empty_updates: Vec::new(),
+            sub_batches: Vec::new(),
+            sub_batch_prepared: Vec::new(),
+        });
     }
     let Some(packed_target) = packed_target else {
-        return Ok(results);
+        return Ok(PreparedGpuPhaseChunk {
+            sample_count,
+            empty_updates: Vec::new(),
+            sub_batches: Vec::new(),
+            sub_batch_prepared: Vec::new(),
+        });
     };
     if !packed_target.is_complete()
         || !packed_target.is_state_major()
         || packed_target.bits_per_allele != 1
         || packed_target.n_markers != input.rows.len()
     {
-        return Ok(results);
+        return Ok(PreparedGpuPhaseChunk {
+            sample_count,
+            empty_updates: Vec::new(),
+            sub_batches: Vec::new(),
+            sub_batch_prepared: Vec::new(),
+        });
     }
 
     let prep_started = Instant::now();
-    let outcomes: Vec<GpuSamplePrepOutcome> = if let Some(pool) = pool {
+    let outcomes: Vec<GpuSamplePrepOutcome<'_>> = if let Some(pool) = pool {
         use rayon::prelude::*;
         pool.install(|| {
             samples
@@ -1920,12 +1921,13 @@ fn try_update_samples_batch_gpu_inner(
             .collect::<Result<Vec<_>, String>>()?
     };
 
+    let mut empty_updates = Vec::new();
     let mut ready_samples: Vec<StagedGpuPhaseSample<'_>> = Vec::with_capacity(outcomes.len());
     for (idx, outcome) in outcomes.into_iter().enumerate() {
         match outcome {
             GpuSamplePrepOutcome::Fallback => {}
             GpuSamplePrepOutcome::Empty(update) => {
-                results[idx] = Some(update);
+                empty_updates.push((idx, update));
             }
             GpuSamplePrepOutcome::Ready(staged) => {
                 ready_samples.push(staged);
@@ -1933,57 +1935,77 @@ fn try_update_samples_batch_gpu_inner(
         }
     }
 
-    let mut prep_elapsed_ns = prep_started.elapsed().as_nanos() as u64;
-    let mut ready_iter = ready_samples.into_iter().peekable();
-    let mut batch_items: Vec<StagedGpuPhaseSample<'_>> = Vec::new();
-    while ready_iter.peek().is_some() {
-        let pack_started = Instant::now();
-        batch_items.clear();
-        let mut total_vram_bytes = 0usize;
-        let mut total_clusters = 0usize;
-        let mut total_panel_words = 0usize;
-        let mut total_target_words = 0usize;
-        let mut total_out_events = 0usize;
-        while let Some(staged) = ready_iter.peek() {
-            if !batch_items.is_empty()
-                && total_vram_bytes.saturating_add(staged.vram_bytes) > budget_bytes
-            {
-                break;
-            }
-            let staged = ready_iter.next().expect("peeked staged sample");
-            total_vram_bytes = total_vram_bytes.saturating_add(staged.vram_bytes);
-            total_clusters = total_clusters.saturating_add(staged.cluster_descs.len());
-            total_panel_words = total_panel_words
-                .saturating_add(staged.n_chunks.saturating_mul(staged.state_count));
-            total_target_words =
-                total_target_words.saturating_add(staged.n_chunks.saturating_mul(2));
-            total_out_events = total_out_events.saturating_add(staged.event_count);
-            batch_items.push(staged);
-        }
+    if ready_samples.is_empty() {
+        GPU_PB_PREP_NANOS.fetch_add(
+            prep_started.elapsed().as_nanos() as u64,
+            DetailOrdering::Relaxed,
+        );
+        return Ok(PreparedGpuPhaseChunk {
+            sample_count,
+            empty_updates,
+            sub_batches: Vec::new(),
+            sub_batch_prepared: Vec::new(),
+        });
+    }
 
-        let batch_len = batch_items.len();
-        let mut sample_descs = Vec::with_capacity(batch_len);
-        let mut cluster_descs = Vec::with_capacity(total_clusters);
-        let mut panel_chunks = vec![0u64; total_panel_words];
-        let mut target_chunks = vec![0u64; total_target_words];
-        let mut prepared = Vec::with_capacity(batch_len);
-        let mut pack_jobs = Vec::with_capacity(batch_len);
-        let mut out_event_offset = 0usize;
-        let mut panel_chunk_offset = 0usize;
-        let mut target_chunk_offset = 0usize;
+    let mut total_clusters = 0usize;
+    let mut total_panel_words = 0usize;
+    let mut total_target_words = 0usize;
+    for staged in &ready_samples {
+        total_clusters = total_clusters.saturating_add(staged.cluster_descs.len());
+        total_panel_words = total_panel_words
+            .saturating_add(staged.n_chunks.saturating_mul(staged.state_count));
+        total_target_words =
+            total_target_words.saturating_add(staged.n_chunks.saturating_mul(2));
+    }
 
-        {
-            let mut panel_rest = panel_chunks.as_mut_slice();
-            let mut target_rest = target_chunks.as_mut_slice();
-            for staged in batch_items.drain(..) {
-                let cluster_offset = cluster_descs.len() as u64;
-                cluster_descs.extend_from_slice(&staged.cluster_descs);
+    scratch.sample_descs.reserve(ready_samples.len());
+    scratch.cluster_descs.reserve(total_clusters);
+    // Keep existing warm capacity without zero-filling already-initialized words;
+    // pack_panel_chunks_tiled / pack_target_chunks overwrite every word in 0..total_*_words.
+    scratch.panel_chunks.resize(total_panel_words, 0);
+    scratch.target_chunks.resize(total_target_words, 0);
+
+    let mut sub_batches = Vec::new();
+    let mut sub_batch_prepared = Vec::new();
+    let mut pack_jobs = Vec::with_capacity(ready_samples.len());
+
+    {
+        let mut panel_rest = &mut scratch.panel_chunks[..total_panel_words];
+        let mut target_rest = &mut scratch.target_chunks[..total_target_words];
+        let mut panel_abs_offset = 0usize;
+        let mut target_abs_offset = 0usize;
+        let mut ready_iter = ready_samples.into_iter().peekable();
+
+        while ready_iter.peek().is_some() {
+            let sample_start = scratch.sample_descs.len();
+            let cluster_start = scratch.cluster_descs.len();
+            let panel_start = panel_abs_offset;
+            let target_start = target_abs_offset;
+            let mut sb_vram_bytes = 0usize;
+            let mut sb_panel_rel = 0usize;
+            let mut sb_target_rel = 0usize;
+            let mut sb_out_events = 0usize;
+            let mut sb_prepared = Vec::new();
+
+            while let Some(staged) = ready_iter.peek() {
+                if !sb_prepared.is_empty()
+                    && sb_vram_bytes.saturating_add(staged.vram_bytes) > budget_bytes
+                {
+                    break;
+                }
+                let staged = ready_iter.next().expect("peeked staged sample");
+                sb_vram_bytes = sb_vram_bytes.saturating_add(staged.vram_bytes);
+                let cluster_rel = (scratch.cluster_descs.len() - cluster_start) as u64;
+                scratch.cluster_descs.extend_from_slice(&staged.cluster_descs);
+
                 let p_len = staged.n_chunks * staged.state_count;
                 let t_len = staged.n_chunks * 2;
                 let (p_dst, p_tail) = panel_rest.split_at_mut(p_len);
                 panel_rest = p_tail;
                 let (t_dst, t_tail) = target_rest.split_at_mut(t_len);
                 target_rest = t_tail;
+
                 pack_jobs.push((
                     BitmapPackJob {
                         donor_bits: staged.donor_bits,
@@ -1998,55 +2020,50 @@ fn try_update_samples_batch_gpu_inner(
                     p_dst,
                     t_dst,
                 ));
-                sample_descs.push(crate::bed2bit_gpu::ImpPhaseBaumSampleDesc {
-                    cluster_offset,
-                    panel_chunk_offset: panel_chunk_offset as u64,
-                    target_chunk_offset: target_chunk_offset as u64,
-                    beta_cache_offset: 0,
-                    out_event_offset: out_event_offset as u64,
-                    cluster_count: staged.clusters.len() as u32,
-                    state_count: staged.state_count as u32,
-                    event_count: staged.event_count as u32,
-                    n_chunks: staged.n_chunks as u32,
-                    flags: u32::from(staged.single_track),
-                    _pad0: 0,
-                });
-                panel_chunk_offset += p_len;
-                target_chunk_offset += t_len;
-                prepared.push(PreparedGpuPhaseSample {
+
+                scratch
+                    .sample_descs
+                    .push(crate::bed2bit_gpu::ImpPhaseBaumSampleDesc {
+                        cluster_offset: cluster_rel,
+                        panel_chunk_offset: sb_panel_rel as u64,
+                        target_chunk_offset: sb_target_rel as u64,
+                        beta_cache_offset: 0,
+                        out_event_offset: sb_out_events as u64,
+                        cluster_count: staged.clusters.len() as u32,
+                        state_count: staged.state_count as u32,
+                        event_count: staged.event_count as u32,
+                        n_chunks: staged.n_chunks as u32,
+                        flags: u32::from(staged.single_track),
+                        _pad0: 0,
+                    });
+                sb_panel_rel += p_len;
+                sb_target_rel += t_len;
+                panel_abs_offset += p_len;
+                target_abs_offset += t_len;
+                sb_prepared.push(PreparedGpuPhaseSample {
                     input_index: staged.input_index,
                     sample: staged.sample,
                     clusters: staged.clusters,
                     slots: staged.slots,
-                    out_event_offset,
+                    out_event_offset: sb_out_events,
                 });
-                out_event_offset += staged.event_count;
+                sb_out_events += staged.event_count;
             }
 
-            if let Some(pool) = pool {
-                use rayon::prelude::*;
-                pool.install(|| {
-                    pack_jobs.par_iter_mut().for_each(|(job, p_dst, t_dst)| {
-                        pack_panel_chunks_tiled(
-                            job.donor_bits,
-                            job.state_count,
-                            job.marker_count,
-                            job.n_chunks,
-                            p_dst,
-                        );
-                        pack_target_chunks(
-                            job.target0_bits,
-                            job.target1_bits,
-                            job.target0_start,
-                            job.target1_start,
-                            job.marker_count,
-                            job.n_chunks,
-                            t_dst,
-                        );
-                    });
-                });
-            } else {
-                for (job, p_dst, t_dst) in pack_jobs.iter_mut() {
+            sub_batches.push(GpuPhaseSubBatchMeta {
+                sample_range: sample_start..scratch.sample_descs.len(),
+                cluster_range: cluster_start..scratch.cluster_descs.len(),
+                panel_range: panel_start..panel_abs_offset,
+                target_range: target_start..target_abs_offset,
+                total_out_events: sb_out_events,
+            });
+            sub_batch_prepared.push(sb_prepared);
+        }
+
+        if let Some(pool) = pool {
+            use rayon::prelude::*;
+            pool.install(|| {
+                pack_jobs.par_iter_mut().for_each(|(job, p_dst, t_dst)| {
                     pack_panel_chunks_tiled(
                         job.donor_bits,
                         job.state_count,
@@ -2063,33 +2080,131 @@ fn try_update_samples_batch_gpu_inner(
                         job.n_chunks,
                         t_dst,
                     );
-                }
+                });
+            });
+        } else {
+            for (job, p_dst, t_dst) in pack_jobs.iter_mut() {
+                pack_panel_chunks_tiled(
+                    job.donor_bits,
+                    job.state_count,
+                    job.marker_count,
+                    job.n_chunks,
+                    p_dst,
+                );
+                pack_target_chunks(
+                    job.target0_bits,
+                    job.target1_bits,
+                    job.target0_start,
+                    job.target1_start,
+                    job.marker_count,
+                    job.n_chunks,
+                    t_dst,
+                );
             }
         }
-
-        prep_elapsed_ns =
-            prep_elapsed_ns.saturating_add(pack_started.elapsed().as_nanos() as u64);
-
-        flush_gpu_phase_batch(
-            ctx,
-            input,
-            snapshot,
-            &sample_descs,
-            &cluster_descs,
-            &panel_chunks,
-            &target_chunks,
-            total_out_events,
-            &prepared,
-            pool,
-            &mut results,
-        )?;
     }
-    GPU_PB_PREP_NANOS.fetch_add(prep_elapsed_ns, DetailOrdering::Relaxed);
+
+    GPU_PB_PREP_NANOS.fetch_add(
+        prep_started.elapsed().as_nanos() as u64,
+        DetailOrdering::Relaxed,
+    );
+
+    Ok(PreparedGpuPhaseChunk {
+        sample_count,
+        empty_updates,
+        sub_batches,
+        sub_batch_prepared,
+    })
+}
+
+pub(crate) fn launch_gpu_phase_chunk(
+    ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
+    scratch: &GpuPhaseBatchScratch,
+    sub_batches: &[GpuPhaseSubBatchMeta],
+) -> Result<Vec<Vec<crate::bed2bit_gpu::ImpPhaseBaumEventOut>>, String> {
+    if sub_batches.is_empty() {
+        return Ok(Vec::new());
+    }
+    let launch_started = Instant::now();
+    let mut outputs = Vec::with_capacity(sub_batches.len());
+    for sb in sub_batches {
+        let out_events = match ctx.imp_phase_baum_batch_f32(
+            &scratch.sample_descs[sb.sample_range.clone()],
+            &scratch.cluster_descs[sb.cluster_range.clone()],
+            &scratch.panel_chunks[sb.panel_range.clone()],
+            &scratch.target_chunks[sb.target_range.clone()],
+            sb.total_out_events,
+        ) {
+            Some(Ok(events)) => events,
+            Some(Err(err)) => return Err(err),
+            None => return Err("GPU PhaseBaum backend unavailable".to_owned()),
+        };
+        outputs.push(out_events);
+    }
+    GPU_PB_LAUNCH_NANOS.fetch_add(
+        launch_started.elapsed().as_nanos() as u64,
+        DetailOrdering::Relaxed,
+    );
+    Ok(outputs)
+}
+
+pub(crate) fn reconstruct_gpu_phase_chunk(
+    input: &PhaseWindow,
+    snapshot: &PhasedWindow,
+    prepared: PreparedGpuPhaseChunk,
+    sub_batch_events: &[Vec<crate::bed2bit_gpu::ImpPhaseBaumEventOut>],
+    pool: Option<&rayon::ThreadPool>,
+) -> Result<Vec<Option<JointPhaseUpdate>>, String> {
+    let mut results: Vec<Option<JointPhaseUpdate>> =
+        (0..prepared.sample_count).map(|_| None).collect();
+    for (idx, update) in prepared.empty_updates {
+        results[idx] = Some(update);
+    }
+    if prepared.sub_batch_prepared.is_empty() {
+        return Ok(results);
+    }
+    let recon_started = Instant::now();
+    for (preps, out_events) in prepared
+        .sub_batch_prepared
+        .iter()
+        .zip(sub_batch_events.iter())
+    {
+        let reconstructed: Vec<(usize, JointPhaseUpdate)> = if let Some(pool) = pool {
+            use rayon::prelude::*;
+            pool.install(|| {
+                preps
+                    .par_iter()
+                    .map(|prep| {
+                        let update =
+                            reconstruct_gpu_phase_update(input, snapshot, prep, out_events)?;
+                        Ok((prep.input_index, update))
+                    })
+                    .collect::<Result<Vec<_>, String>>()
+            })?
+        } else {
+            preps
+                .iter()
+                .map(|prep| {
+                    let update = reconstruct_gpu_phase_update(input, snapshot, prep, out_events)?;
+                    Ok((prep.input_index, update))
+                })
+                .collect::<Result<Vec<_>, String>>()?
+        };
+        for (idx, update) in reconstructed {
+            results[idx] = Some(update);
+        }
+    }
+    GPU_PB_RECONSTRUCT_NANOS.fetch_add(
+        recon_started.elapsed().as_nanos() as u64,
+        DetailOrdering::Relaxed,
+    );
     Ok(results)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn try_update_samples_batch_gpu(
+fn try_update_samples_batch_gpu_inner(
+    ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
     input: &PhaseWindow,
     snapshot: &PhasedWindow,
     samples: &[PhaseBaumGpuSampleInput<'_>],
@@ -2097,20 +2212,12 @@ pub(crate) fn try_update_samples_batch_gpu(
     packed_target: Option<&PackedHaplotypes>,
     transition_factors: &[f32],
     config: &HMMConfig,
+    budget_bytes: usize,
     pool: Option<&rayon::ThreadPool>,
-) -> Vec<Option<JointPhaseUpdate>> {
-    if !imp_phase_gpu_enabled() || samples.is_empty() {
-        return (0..samples.len()).map(|_| None).collect();
-    }
-    let Ok(ctx) = crate::bed2bit_gpu::Bed2BitGpuContext::global() else {
-        return (0..samples.len()).map(|_| None).collect();
-    };
-    let budget_bytes =
-        usize::try_from((ctx.gpu_budget_bytes() / 2).max(16 * 1024 * 1024)).unwrap_or(usize::MAX);
-    match try_update_samples_batch_gpu_inner(
-        &ctx,
+) -> Result<Vec<Option<JointPhaseUpdate>>, String> {
+    let mut scratch = GpuPhaseBatchScratch::default();
+    let prepared = prepare_gpu_phase_chunk_into(
         input,
-        snapshot,
         samples,
         any_unphased_heterozygote,
         packed_target,
@@ -2118,20 +2225,10 @@ pub(crate) fn try_update_samples_batch_gpu(
         config,
         budget_bytes,
         pool,
-    ) {
-        Ok(results) => results,
-        Err(err) => {
-            static WARNED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                crate::bed2bit_gpu::emit_native_notice(
-                    "warn",
-                    &format!("GPU PhaseBaum batch failed ({err}); falling back to CPU"),
-                );
-            }
-            (0..samples.len()).map(|_| None).collect()
-        }
-    }
+        &mut scratch,
+    )?;
+    let events = launch_gpu_phase_chunk(ctx, &scratch, prepared.sub_batches())?;
+    reconstruct_gpu_phase_chunk(input, snapshot, prepared, &events, pool)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -6666,8 +6666,6 @@ pub(crate) fn prepare_bed_logic_meta_and_packed_owned_for_stats_samples_with_ran
         );
     }
 
-    let is_pgen = crate::pgen::path_uses_pgen(prefix);
-    let bed_prefix = crate::gload::normalize_plink_prefix(prefix);
     let mut normalized_ranges = Vec::<(String, i32, i32)>::with_capacity(bimranges.len());
     for (index, (chrom, start, end)) in bimranges.iter().enumerate() {
         if chrom.trim().is_empty() {
@@ -6694,14 +6692,12 @@ pub(crate) fn prepare_bed_logic_meta_and_packed_owned_for_stats_samples_with_ran
         return Err("No SNPs can match the requested BIM ranges.".to_string());
     }
 
-    let (n_samples, n_snps_total) = if is_pgen {
-        let n_samples = core::read_fam(prefix)?.len();
-        let n_snps_total = crate::pgen::count_pgen_variants(prefix, n_samples)?;
-        (n_samples, n_snps_total)
-    } else {
-        let shape_reader = BedSnpIter::new_for_grm_window(&bed_prefix, 1)?;
-        (shape_reader.n_samples(), shape_reader.n_snps())
-    };
+    let n_samples = core::read_fam(prefix)?.len();
+    if n_samples == 0 {
+        return Err("PLINK input has no samples or SNPs".to_string());
+    }
+    let shape_reader = crate::gload::PackedBedSourceReader::open(prefix, n_samples)?;
+    let n_snps_total = shape_reader.n_snps();
     if n_samples == 0 || n_snps_total == 0 {
         return Err("PLINK input has no samples or SNPs".to_string());
     }
@@ -6773,8 +6769,6 @@ fn prepare_bed_logic_meta_and_packed_owned_for_candidate_rows(
         ));
     }
 
-    let is_pgen = crate::pgen::path_uses_pgen(prefix);
-    let bed_prefix = crate::gload::normalize_plink_prefix(prefix);
     let samples = core::read_fam(prefix)?;
     let n_samples = samples.len();
     if n_samples == 0 || n_samples != expected_n_samples {
@@ -6802,32 +6796,11 @@ fn prepare_bed_logic_meta_and_packed_owned_for_candidate_rows(
         precompute_excluded_sample_indices(n_samples, selected_samples)
     };
 
-    const BIM_RANGE_QC_WINDOW_MB: usize = 128;
-    let mut bed_iter = if is_pgen {
-        None
-    } else {
-        let iter = BedSnpIter::new_for_grm_window(&bed_prefix, BIM_RANGE_QC_WINDOW_MB)?;
-        if iter.n_samples() != n_samples || iter.n_snps() != n_snps_total {
-            return Err("BED shape changed while preparing BIM range QC".to_string());
-        }
-        Some(iter)
-    };
-    let mut pgen_reader = if is_pgen {
-        let pgen_prefix = crate::pgen::normalize_pgen_prefix(&bed_prefix);
-        let pgen_path = std::path::PathBuf::from(format!("{pgen_prefix}.pgen"));
-        Some(crate::pgen::PgenReader::open(
-            &pgen_path,
-            n_samples,
-            n_snps_total,
-        )?)
-    } else {
-        None
-    };
-    let bytes_per_snp = if let Some(iter) = bed_iter.as_ref() {
-        iter.bytes_per_snp()
-    } else {
-        n_samples.div_ceil(4)
-    };
+    let mut source_reader = crate::gload::PackedBedSourceReader::open(prefix, n_samples)?;
+    if source_reader.n_samples_full() != n_samples || source_reader.n_snps() != n_snps_total {
+        return Err("PLINK shape changed while preparing BIM range QC".to_string());
+    }
+    let bytes_per_snp = source_reader.bytes_per_snp();
     let reserve_bytes = row_source_indices
         .len()
         .checked_mul(bytes_per_snp)
@@ -6848,27 +6821,27 @@ fn prepare_bed_logic_meta_and_packed_owned_for_candidate_rows(
     row_source_kept.reserve(row_source_indices.len());
     missing_rate_kept.reserve(row_source_indices.len());
     maf_kept.reserve(row_source_indices.len());
-    // Cap PGEN range decode batches to 32 MiB (aligned with Python's 32 MiB
-    // decode workspace budget) and read only candidate rows via
-    // read_source_rows_sparse so variable-length PGENs never load full
-    // variant-block payloads (which can exceed 50+ MiB for 2 sparse hits).
-    const PGEN_RANGE_QC_MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
-    let pgen_max_batch_rows =
-        (PGEN_RANGE_QC_MAX_BATCH_BYTES / bytes_per_snp.max(1)).clamp(1, 65_536);
-    let mut pgen_batch_buf = Vec::<u8>::new();
-    if pgen_reader.is_some() {
-        let alloc_rows = row_source_indices.len().min(pgen_max_batch_rows);
+    // Cap range decode batches to 32 MiB (aligned with Python's 32 MiB
+    // decode workspace budget) and read through the unified
+    // PackedBedSourceReader so BED, PGEN, and -pg resident snapshots all share
+    // one bounded path.
+    const RANGE_QC_MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
+    let max_batch_rows = (RANGE_QC_MAX_BATCH_BYTES / bytes_per_snp.max(1)).clamp(1, 65_536);
+    let resident_packed = source_reader.resident_packed_bed();
+    let mut batch_buf = Vec::<u8>::new();
+    if resident_packed.is_none() {
+        let alloc_rows = row_source_indices.len().min(max_batch_rows);
         let alloc_bytes = alloc_rows
             .checked_mul(bytes_per_snp)
-            .ok_or_else(|| "PGEN BIM range decode buffer length overflow".to_string())?;
-        pgen_batch_buf
+            .ok_or_else(|| "BIM range decode buffer length overflow".to_string())?;
+        batch_buf
             .try_reserve_exact(alloc_bytes)
             .map_err(|error| {
                 format!(
-                    "unable to reserve {alloc_bytes} bytes for PGEN BIM range decode buffer: {error}"
+                    "unable to reserve {alloc_bytes} bytes for BIM range decode buffer: {error}"
                 )
             })?;
-        pgen_batch_buf.resize(alloc_bytes, 0);
+        batch_buf.resize(alloc_bytes, 0);
     }
 
     let eval_row = |row: &[u8], candidate_index: usize| -> (bool, f32, f32) {
@@ -6912,15 +6885,57 @@ fn prepare_bed_logic_meta_and_packed_owned_for_candidate_rows(
 
     let mut evaluated = 0usize;
     while evaluated < row_source_indices.len() {
-        let first_row = row_source_indices[evaluated];
-        if let Some(reader) = pgen_reader.as_mut() {
-            let batch_end = (evaluated + pgen_max_batch_rows).min(row_source_indices.len());
-            let batch_rows = &row_source_indices[evaluated..batch_end];
-            let batch_len = batch_rows.len();
+        let batch_end = (evaluated + max_batch_rows).min(row_source_indices.len());
+        let batch_rows = &row_source_indices[evaluated..batch_end];
+        let batch_len = batch_rows.len();
+        row_eval_batch.resize(batch_len, (false, 0.0_f32, 0.0_f32));
+
+        if let Some(resident) = resident_packed.as_ref() {
+            let resident_bytes = resident
+                .packed_bed_bytes()
+                .expect("resident_packed_bed returns unpacked 2-bit BED bytes");
+            row_eval_batch
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(offset, destination)| {
+                    let candidate_index = evaluated + offset;
+                    let source_row = batch_rows[offset];
+                    let start = source_row * bytes_per_snp;
+                    let row = &resident_bytes[start..start + bytes_per_snp];
+                    *destination = eval_row(row, candidate_index);
+                });
+            for (offset, &(keep, missing_rate, alt_freq)) in row_eval_batch.iter().enumerate() {
+                if !keep {
+                    continue;
+                }
+                let source_row = batch_rows[offset];
+                let start = source_row * bytes_per_snp;
+                packed_all_rows.extend_from_slice(&resident_bytes[start..start + bytes_per_snp]);
+                row_source_kept.push(source_row);
+                missing_rate_kept.push(missing_rate);
+                // Preserve the fused packed loader's A2-frequency orientation.
+                maf_kept.push(alt_freq);
+            }
+        } else {
             let batch_bytes = batch_len.saturating_mul(bytes_per_snp);
-            reader.read_source_rows_sparse(batch_rows, &mut pgen_batch_buf[..batch_bytes])?;
-            row_eval_batch.resize(batch_len, (false, 0.0_f32, 0.0_f32));
-            let batch_slice = &pgen_batch_buf[..batch_bytes];
+            let strictly_contiguous =
+                batch_rows.windows(2).all(|w| w[1] == w[0].saturating_add(1));
+            if strictly_contiguous {
+                let got = source_reader.read_source_block(
+                    batch_rows[0],
+                    batch_len,
+                    &mut batch_buf[..batch_bytes],
+                )?;
+                if got != batch_len {
+                    return Err(format!(
+                        "BIM range read truncated at row {}: expected {}, got {}",
+                        batch_rows[0], batch_len, got
+                    ));
+                }
+            } else {
+                source_reader.read_source_rows_sparse(batch_rows, &mut batch_buf[..batch_bytes])?;
+            }
+            let batch_slice = &batch_buf[..batch_bytes];
             row_eval_batch
                 .par_iter_mut()
                 .enumerate()
@@ -6939,54 +6954,11 @@ fn prepare_bed_logic_meta_and_packed_owned_for_candidate_rows(
                 );
                 row_source_kept.push(source_row);
                 missing_rate_kept.push(missing_rate);
-                maf_kept.push(alt_freq);
-            }
-            evaluated = batch_end;
-        } else {
-            let iter = bed_iter
-                .as_mut()
-                .ok_or_else(|| "internal error: missing BED iterator".to_string())?;
-            iter.ensure_window_for_snp(first_row)?;
-            let window_end = first_row + iter.mapped_contiguous_snps_from(first_row);
-            let mut batch_end = evaluated + 1;
-            while batch_end < row_source_indices.len()
-                && row_source_indices[batch_end] >= first_row
-                && row_source_indices[batch_end] < window_end
-            {
-                batch_end += 1;
-            }
-            let batch_len = batch_end - evaluated;
-            row_eval_batch.resize(batch_len, (false, 0.0_f32, 0.0_f32));
-
-            let bed_ref = &*iter;
-            row_eval_batch
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(offset, destination)| {
-                    let candidate_index = evaluated + offset;
-                    let source_row = row_source_indices[candidate_index];
-                    let row = bed_ref
-                        .packed_snp_bytes_at(source_row)
-                        .expect("validated BIM range BED row must be in mapped window");
-                    *destination = eval_row(&row, candidate_index);
-                });
-
-            for (offset, &(keep, missing_rate, alt_freq)) in row_eval_batch.iter().enumerate() {
-                if !keep {
-                    continue;
-                }
-                let source_row = row_source_indices[evaluated + offset];
-                let source_bytes = iter.packed_snp_bytes_at(source_row).ok_or_else(|| {
-                    format!("BIM range BED row {source_row} left its mapped window")
-                })?;
-                packed_all_rows.extend_from_slice(&source_bytes);
-                row_source_kept.push(source_row);
-                missing_rate_kept.push(missing_rate);
                 // Preserve the fused packed loader's A2-frequency orientation.
                 maf_kept.push(alt_freq);
             }
-            evaluated = batch_end;
         }
+        evaluated = batch_end;
     }
 
     if row_source_kept.is_empty() {
@@ -11937,8 +11909,10 @@ mod tests {
         let pgen_path = dir.join("toy.pgen");
         let pvar_path = dir.join("toy.pvar");
 
+        let mut resident_guard = crate::gload::lock_resident_test();
         let (entry, token) =
             crate::gload::load_resident_packed_bed(&prefix_str, 1).expect("preload PGEN resident");
+        resident_guard.register_token(token);
         assert!(entry.open_pgen_reader().expect("open resident").is_some());
 
         // Overwrite on-disk .pgen and .pvar with invalid bytes to prove
@@ -11975,6 +11949,144 @@ mod tests {
         drop(reader);
         drop(entry);
         crate::gload::clear_resident_packed_bed(Some(token));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bim_range_qc_uses_resident_snapshot_for_bed_and_pgen() {
+        pyo3::Python::initialize();
+        let mut resident_guard = crate::gload::lock_resident_test();
+        let dir = std::env::temp_dir().join(format!(
+            "janusx_bim_range_resident_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // 4 samples, 3 SNPs (chr1:100, chr1:200, chr1:300).
+        // Row 0: [0, 1, 2, 0] -> packed byte: 0b00_11_10_00 = 0x38
+        // Row 1: [2, 2, 1, 0] -> packed byte: 0b00_10_11_11 = 0x2F
+        // Row 2: [0, 0, 1, 2] -> packed byte: 0b11_10_00_00 = 0xE0
+        let bed_prefix = dir.join("panel_bed");
+        let bed_path = dir.join("panel_bed.bed");
+        let bim_path = dir.join("panel_bed.bim");
+        let fam_path = dir.join("panel_bed.fam");
+        std::fs::write(&bed_path, [0x6c, 0x1b, 0x01, 0x38, 0x2F, 0xE0]).expect("write bed");
+        std::fs::write(
+            &bim_path,
+            "1\trs1\t0\t100\tA\tG\n1\trs2\t0\t200\tC\tT\n1\trs3\t0\t300\tG\tA\n",
+        )
+        .expect("write bim");
+        std::fs::write(
+            &fam_path,
+            "F1\tS1\t0\t0\t0\t-9\nF2\tS2\t0\t0\t0\t-9\nF3\tS3\t0\t0\t0\t-9\nF4\tS4\t0\t0\t0\t-9\n",
+        )
+        .expect("write fam");
+
+        let pgen_path = dir.join("panel_pgen.pgen");
+        let pvar_path = dir.join("panel_pgen.pvar");
+        let psam_path = dir.join("panel_pgen.psam");
+        let n_snps = 3usize;
+        let n_samples = 4usize;
+        let bps = n_samples.div_ceil(4);
+        let mut meta = vec![0u8; n_snps.div_ceil(2)];
+        meta.resize(n_snps.div_ceil(2) + n_snps, bps as u8);
+        let data_offset = (12 + 8 + meta.len()) as u64;
+        let mut pgen = Vec::new();
+        pgen.extend_from_slice(&[0x6C, 0x1B, 0x10]);
+        pgen.extend_from_slice(&(n_snps as u32).to_le_bytes());
+        pgen.extend_from_slice(&(n_samples as u32).to_le_bytes());
+        pgen.push(0);
+        pgen.extend_from_slice(&data_offset.to_le_bytes());
+        pgen.extend_from_slice(&meta);
+        pgen.push(0u8 | (1u8 << 2) | (2u8 << 4) | (0u8 << 6));
+        pgen.push(2u8 | (2u8 << 2) | (1u8 << 4) | (0u8 << 6));
+        pgen.push(0u8 | (0u8 << 2) | (1u8 << 4) | (2u8 << 6));
+        std::fs::write(&pgen_path, &pgen).expect("write pgen");
+        std::fs::write(
+            &pvar_path,
+            "##fileformat=PVAR\n#CHROM\tPOS\tID\tREF\tALT\n1\t100\trs1\tA\tG\n1\t200\trs2\tC\tT\n1\t300\trs3\tG\tA\n",
+        )
+        .expect("write pvar");
+        std::fs::write(&psam_path, "#FID\tIID\nF1\tS1\nF2\tS2\nF3\tS3\nF4\tS4\n")
+            .expect("write psam");
+
+        let ranges = vec![("1".to_string(), 100, 100), ("1".to_string(), 300, 300)];
+        let bed_prefix_str = bed_prefix.to_string_lossy().to_string();
+        let pgen_source_str = pgen_path.to_string_lossy().to_string();
+
+        let disk_bed = super::prepare_bed_logic_meta_and_packed_owned_for_stats_samples_with_ranges(
+            &bed_prefix_str,
+            0.0,
+            1.0,
+            0.0,
+            true,
+            None,
+            &ranges,
+        )
+        .expect("disk bed range qc");
+        let disk_pgen =
+            super::prepare_bed_logic_meta_and_packed_owned_for_stats_samples_with_ranges(
+                &pgen_source_str,
+                0.0,
+                1.0,
+                0.0,
+                true,
+                None,
+                &ranges,
+            )
+            .expect("disk pgen range qc");
+        assert_eq!(disk_bed.meta.row_source_indices, vec![0, 2]);
+        assert_eq!(disk_pgen.meta.row_source_indices, disk_bed.meta.row_source_indices);
+        assert_eq!(disk_pgen.packed_all_rows, disk_bed.packed_all_rows);
+
+        // Preload BED as resident (-pg), corrupt on-disk .bed/.bim, and verify BIM range QC still succeeds from resident snapshot.
+        let (entry, token) =
+            crate::gload::load_resident_packed_bed(&bed_prefix_str, 1).expect("load resident bed");
+        resident_guard.register_token(token);
+        std::fs::write(&bed_path, b"CORRUPT_BED").expect("corrupt bed");
+        std::fs::write(&bim_path, b"CORRUPT_BIM").expect("corrupt bim");
+        let res_bed = super::prepare_bed_logic_meta_and_packed_owned_for_stats_samples_with_ranges(
+            &bed_prefix_str,
+            0.0,
+            1.0,
+            0.0,
+            true,
+            None,
+            &ranges,
+        )
+        .expect("resident bed range qc");
+        assert_eq!(res_bed.meta.row_source_indices, disk_bed.meta.row_source_indices);
+        assert_eq!(res_bed.packed_all_rows, disk_bed.packed_all_rows);
+        drop(entry);
+        crate::gload::clear_resident_packed_bed(Some(token));
+
+        // Preload compressed PGEN as resident (-pg), corrupt on-disk .pgen/.pvar,
+        // and verify BIM range QC still succeeds from the in-memory PGEN snapshot.
+        let (entry_pgen, token_pgen) =
+            crate::gload::load_resident_packed_bed(&pgen_source_str, 1).expect("load resident pgen");
+        resident_guard.register_token(token_pgen);
+        assert!(entry_pgen.open_pgen_reader().expect("resident pgen").is_some());
+        std::fs::write(&pgen_path, b"CORRUPT_PGEN").expect("corrupt pgen");
+        std::fs::write(&pvar_path, b"CORRUPT_PVAR").expect("corrupt pvar");
+        let res_pgen =
+            super::prepare_bed_logic_meta_and_packed_owned_for_stats_samples_with_ranges(
+                &pgen_source_str,
+                0.0,
+                1.0,
+                0.0,
+                true,
+                None,
+                &ranges,
+            )
+            .expect("resident pgen range qc");
+        assert_eq!(res_pgen.meta.row_source_indices, disk_bed.meta.row_source_indices);
+        assert_eq!(res_pgen.packed_all_rows, disk_bed.packed_all_rows);
+        drop(entry_pgen);
+        crate::gload::clear_resident_packed_bed(Some(token_pgen));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1874,13 +1874,26 @@ fn scan_bim_site_count_and_simple_mask(
 fn scan_pvar_site_count_and_simple_mask(
     source: &str,
     snps_only: bool,
+    expected_sites: Option<usize>,
 ) -> Result<(usize, Option<Vec<bool>>), String> {
     let (path, reader) = crate::pgen::open_pvar_reader(source)?;
     let pvar_label = path.display().to_string();
     let mut ref_col: Option<usize> = None;
     let mut alt_col: Option<usize> = None;
     let mut n_sites = 0usize;
-    let mut simple_mask = if snps_only { Some(Vec::new()) } else { None };
+    let mut simple_mask = if snps_only {
+        let mut mask = Vec::new();
+        if let Some(expected) = expected_sites {
+            mask.try_reserve_exact(expected).map_err(|e| {
+                format!(
+                    "{pvar_label}: failed to allocate simple SNP mask for {expected} sites: {e}"
+                )
+            })?;
+        }
+        Some(mask)
+    } else {
+        None
+    };
     for (line_no0, line_res) in reader.lines().enumerate() {
         let line_no = line_no0 + 1;
         let line = line_res.map_err(|e| format!("{pvar_label}:{line_no}: {e}"))?;
@@ -1930,6 +1943,13 @@ fn scan_pvar_site_count_and_simple_mask(
             let a = alt_tok.ok_or_else(|| {
                 format!("{pvar_label}:{line_no}: missing ALT column")
             })?;
+            if let Some(expected) = expected_sites {
+                if mask.len() >= expected {
+                    return Err(format!(
+                        "PGEN/PVAR site count mismatch: pgen={expected}, pvar>{expected} at {pvar_label}:{line_no}"
+                    ));
+                }
+            }
             mask.push(is_simple_snp_alleles(r, a));
         }
         n_sites += 1;
@@ -1942,7 +1962,7 @@ fn scan_variant_site_count_and_simple_mask(
     snps_only: bool,
 ) -> Result<(usize, Option<Vec<bool>>), String> {
     if crate::pgen::path_uses_pgen(source) {
-        scan_pvar_site_count_and_simple_mask(source, snps_only)
+        scan_pvar_site_count_and_simple_mask(source, snps_only, None)
     } else {
         scan_bim_site_count_and_simple_mask(&crate::gload::normalize_plink_prefix(source), snps_only)
     }
@@ -1990,6 +2010,106 @@ fn rsvd_pgen_owned_cap_bytes() -> usize {
         return 0;
     };
     usize::try_from(rem.saturating_mul(50) / 100).unwrap_or(usize::MAX)
+}
+
+/// Reserve space for `additional` elements in `buf` while strictly enforcing
+/// `buf.capacity() * size_of::<T>() <= max_bytes` (avoiding `Vec::try_reserve`'s
+/// 2x exponential overshoot past the budget ceiling).
+fn try_reserve_vec_capped<T>(buf: &mut Vec<T>, additional: usize, max_bytes: usize) -> bool {
+    let elem_size = std::mem::size_of::<T>();
+    if elem_size == 0 {
+        return buf.try_reserve(additional).is_ok();
+    }
+    let max_elems = max_bytes / elem_size;
+    let Some(needed_elems) = buf.len().checked_add(additional) else {
+        return false;
+    };
+    if needed_elems > max_elems {
+        return false;
+    }
+    if needed_elems <= buf.capacity() {
+        return true;
+    }
+    let target_cap = buf
+        .capacity()
+        .saturating_mul(2)
+        .max(needed_elems)
+        .min(max_elems);
+    let grow_from_len = target_cap.saturating_sub(buf.len());
+    buf.try_reserve_exact(grow_from_len).is_ok()
+}
+
+const RSVD_PGEN_OWNED_META_BYTES_PER_ROW: usize =
+    std::mem::size_of::<usize>() + std::mem::size_of::<f32>() + std::mem::size_of::<bool>();
+const RSVD_PGEN_KEEP_ROW_BYTES: usize =
+    std::mem::size_of::<Option<(usize, usize, f32, bool, f64, f64)>>();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RsvdPgenOwnedBudgetPlan {
+    chunk_rows: usize,
+    max_owned_rows: usize,
+    compact_cap_bytes: usize,
+    idx_cap_bytes: usize,
+    freq_cap_bytes: usize,
+    flip_cap_bytes: usize,
+    mask_bytes: usize,
+    ws_bytes: usize,
+}
+
+/// Partition a single unified `owned_cap_bytes` budget across all allocations that
+/// live simultaneously during PGEN->Owned scanning:
+///   `owned_cap_bytes >= simple_snp_mask + chunk_buf + keep_rows + compact_buf + owned_meta`
+///
+/// Caps the temporary scan workspace (`chunk_buf + keep_rows`) to at most 25% of
+/// `owned_cap_bytes - mask_bytes` (with a 1-row floor while always leaving at least
+/// 1 owned row) so workspace buffers never starve the long-lived owned buffer.
+fn plan_rsvd_pgen_owned_budget(
+    n_snps_total: usize,
+    n_samples: usize,
+    bytes_per_snp: usize,
+    target_mb: Option<usize>,
+    owned_cap_bytes: usize,
+    snps_only: bool,
+) -> Option<RsvdPgenOwnedBudgetPlan> {
+    let per_row_owned = bytes_per_snp.checked_add(RSVD_PGEN_OWNED_META_BYTES_PER_ROW)?;
+    let per_row_ws = bytes_per_snp.checked_add(RSVD_PGEN_KEEP_ROW_BYTES)?;
+    if per_row_owned == 0 || per_row_ws == 0 {
+        return None;
+    }
+    let mask_bytes = if snps_only {
+        n_snps_total.checked_mul(std::mem::size_of::<bool>())?
+    } else {
+        0
+    };
+    let avail_after_mask = owned_cap_bytes.checked_sub(mask_bytes)?;
+    let min_needed = per_row_ws.checked_add(per_row_owned)?;
+    if avail_after_mask < min_needed {
+        return None;
+    }
+    let max_ws_budget = avail_after_mask - per_row_owned;
+    let ws_budget = (avail_after_mask / 4).max(per_row_ws).min(max_ws_budget);
+    let max_ws_rows = ws_budget / per_row_ws;
+    if max_ws_rows == 0 {
+        return None;
+    }
+    let base_rows = packed_backend_stats_chunk_rows(n_snps_total, n_samples, target_mb);
+    let chunk_rows = base_rows.min(max_ws_rows).min(n_snps_total.max(1)).max(1);
+    let ws_bytes = chunk_rows.checked_mul(per_row_ws)?;
+    let remaining_owned_bytes = avail_after_mask.checked_sub(ws_bytes)?;
+    let max_owned_rows = remaining_owned_bytes / per_row_owned;
+    if max_owned_rows == 0 {
+        return None;
+    }
+    Some(RsvdPgenOwnedBudgetPlan {
+        chunk_rows,
+        max_owned_rows,
+        compact_cap_bytes: max_owned_rows.saturating_mul(bytes_per_snp),
+        idx_cap_bytes: max_owned_rows.saturating_mul(std::mem::size_of::<usize>()),
+        freq_cap_bytes: max_owned_rows.saturating_mul(std::mem::size_of::<f32>()),
+        flip_cap_bytes: max_owned_rows.saturating_mul(std::mem::size_of::<bool>()),
+        mask_bytes,
+        ws_bytes,
+    })
 }
 
 fn try_build_resident_or_pgen_packed_backend(
@@ -2152,8 +2272,31 @@ fn try_build_resident_or_pgen_packed_backend_with_cap(
     let mut reader = crate::gload::PackedBedSourceReader::open(&source, n_samples)?;
     let n_snps_total = reader.n_snps();
     let bytes_per_snp = reader.bytes_per_snp();
+    let Some(plan) = plan_rsvd_pgen_owned_budget(
+        n_snps_total,
+        n_samples,
+        bytes_per_snp,
+        stream_rsvd_target_mb(cfg),
+        owned_cap_bytes,
+        cfg.snps_only,
+    ) else {
+        emit_rsvd_time_debug(
+            "packed_backend/pgen_owned_fallback_stream",
+            &format!(
+                "reason=workspace_or_row_exceeds_cap bytes_per_snp={bytes_per_snp} n_snps={n_snps_total} cap={owned_cap_bytes}"
+            ),
+        );
+        return Ok(None);
+    };
+    let chunk_rows = plan.chunk_rows;
+    let per_row_owned = bytes_per_snp.saturating_add(RSVD_PGEN_OWNED_META_BYTES_PER_ROW);
+    let max_owned_rows = plan.max_owned_rows;
+    let compact_cap_bytes = plan.compact_cap_bytes;
+    let idx_cap_bytes = plan.idx_cap_bytes;
+    let freq_cap_bytes = plan.freq_cap_bytes;
+    let flip_cap_bytes = plan.flip_cap_bytes;
     let simple_snp_mask = if cfg.snps_only {
-        let (meta_sites, mask) = scan_pvar_site_count_and_simple_mask(&source, true)?;
+        let (meta_sites, mask) = scan_pvar_site_count_and_simple_mask(&source, true, Some(n_snps_total))?;
         if meta_sites != n_snps_total {
             return Err(format!(
                 "PGEN/PVAR site count mismatch: pgen={n_snps_total}, pvar={meta_sites}"
@@ -2163,8 +2306,6 @@ fn try_build_resident_or_pgen_packed_backend_with_cap(
     } else {
         None
     };
-    let chunk_rows =
-        packed_backend_stats_chunk_rows(n_snps_total, n_samples, stream_rsvd_target_mb(cfg));
     let mut chunk_buf = Vec::<u8>::new();
     let mut compact_buf = Vec::<u8>::new();
     let mut active_row_idx = Vec::<usize>::new();
@@ -2191,7 +2332,18 @@ fn try_build_resident_or_pgen_packed_backend_with_cap(
         }
         let chunk_end = (chunk_start + chunk_rows).min(n_snps_total);
         let row_count = chunk_end - chunk_start;
-        chunk_buf.resize(row_count * bytes_per_snp, 0);
+        let chunk_bytes = row_count.saturating_mul(bytes_per_snp);
+        if chunk_buf.capacity() < chunk_bytes {
+            if chunk_buf.try_reserve_exact(chunk_bytes - chunk_buf.len()).is_err() {
+                drop(compact_buf);
+                emit_rsvd_time_debug(
+                    "packed_backend/pgen_owned_fallback_stream",
+                    &format!("reason=chunk_buf_oom chunk_bytes={chunk_bytes}"),
+                );
+                return Ok(None);
+            }
+        }
+        chunk_buf.resize(chunk_bytes, 0);
         let got = reader.read_source_block(chunk_start, row_count, &mut chunk_buf)?;
         if got != row_count {
             return Err(format!(
@@ -2239,17 +2391,24 @@ fn try_build_resident_or_pgen_packed_backend_with_cap(
             .collect();
         let kept_in_chunk = keep_rows.iter().filter(|x| x.is_some()).count();
         let added_bytes = kept_in_chunk.saturating_mul(bytes_per_snp);
-        if compact_buf.len().saturating_add(added_bytes) > owned_cap_bytes
-            || compact_buf.try_reserve(added_bytes).is_err()
-        {
-            let current_bytes = compact_buf.len();
+        let next_kept_rows = active_row_idx.len().saturating_add(kept_in_chunk);
+        let reserved_ok = next_kept_rows <= max_owned_rows
+            && try_reserve_vec_capped(&mut compact_buf, added_bytes, compact_cap_bytes)
+            && try_reserve_vec_capped(&mut active_row_idx, kept_in_chunk, idx_cap_bytes)
+            && try_reserve_vec_capped(&mut row_freq, kept_in_chunk, freq_cap_bytes)
+            && try_reserve_vec_capped(&mut row_flip, kept_in_chunk, flip_cap_bytes);
+        if !reserved_ok {
+            let needed_total_bytes = plan
+                .mask_bytes
+                .saturating_add(plan.ws_bytes)
+                .saturating_add(next_kept_rows.saturating_mul(per_row_owned));
             drop(compact_buf);
             emit_rsvd_time_debug(
                 "packed_backend/pgen_owned_fallback_stream",
                 &format!(
                     "elapsed={} reason=owned_cap_exceeded bytes={} cap={} scanned_rows={}/{}",
                     fmt_stage_secs(t_backend.elapsed().as_secs_f64()),
-                    current_bytes.saturating_add(added_bytes),
+                    needed_total_bytes,
                     owned_cap_bytes,
                     chunk_end,
                     n_snps_total,
@@ -6182,8 +6341,10 @@ mod rsvd_gpu_tests {
         }
 
         // Resident -pg on BED must hit zero-copy PackedBedStorage::Resident.
+        let mut resident_guard = crate::gload::lock_resident_test();
         let (res_bed, res_bed_token) = crate::gload::load_resident_packed_bed(&bed_prefix, 1)
             .expect("load resident bed");
+        resident_guard.register_token(res_bed_token);
         let res_bed_backend = try_build_packed_bed_backend(&make_cfg(bed_prefix.clone()))
             .expect("resident bed backend")
             .expect("resident bed backend present");
@@ -6204,6 +6365,7 @@ mod rsvd_gpu_tests {
         let (res_pgen, res_pgen_token) =
             crate::gload::load_resident_packed_bed(&format!("{pgen_prefix}.pgen"), 1)
                 .expect("load resident pgen");
+        resident_guard.register_token(res_pgen_token);
         let res_pgen_backend =
             try_build_packed_bed_backend(&make_cfg(format!("{pgen_prefix}.pgen")))
                 .expect("resident pgen backend")
@@ -6238,5 +6400,209 @@ mod rsvd_gpu_tests {
         assert!(stream_iter.next_row_raw().is_some());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_reserve_vec_capped_never_exceeds_budget_ceiling() {
+        let cap_bytes = 100usize;
+        let mut buf = Vec::<u8>::new();
+        // Grow incrementally past doubling boundaries (e.g. 40 -> 70 -> 100)
+        // and verify capacity is strictly bounded by cap_bytes (no 2x overshoot).
+        assert!(try_reserve_vec_capped(&mut buf, 40, cap_bytes));
+        buf.resize(40, 1);
+        assert!(buf.capacity() <= cap_bytes);
+
+        assert!(try_reserve_vec_capped(&mut buf, 30, cap_bytes));
+        buf.resize(70, 2);
+        assert!(
+            buf.capacity() <= cap_bytes,
+            "capacity {} exceeded cap {}",
+            buf.capacity(),
+            cap_bytes
+        );
+
+        assert!(try_reserve_vec_capped(&mut buf, 30, cap_bytes));
+        buf.resize(100, 3);
+        assert_eq!(buf.capacity(), cap_bytes);
+
+        // One byte over cap must cleanly return false without reallocating.
+        assert!(!try_reserve_vec_capped(&mut buf, 1, cap_bytes));
+        assert_eq!(buf.capacity(), cap_bytes);
+
+        // 500k samples (~125 KB/row), 1M SNPs, 64 MiB unified cap: temporary workspace
+        // (simple_snp_mask + chunk_buf + keep_rows) AND long-lived owned buffers
+        // (compact_buf + active_row_idx + row_freq + row_flip) are live simultaneously
+        // during scanning and their combined capacity must never exceed 64 MiB.
+        let cap_64mb = 64 * 1024 * 1024usize;
+        let n_samples = 500_000usize;
+        let n_snps = 1_000_000usize;
+        let bps = n_samples.div_ceil(4);
+        let plan = plan_rsvd_pgen_owned_budget(n_snps, n_samples, bps, None, cap_64mb, true)
+            .expect("500k samples fits under 64 MiB unified cap");
+        assert!(plan.chunk_rows > 0 && plan.chunk_rows < 1024);
+        assert!(
+            plan.max_owned_rows >= plan.chunk_rows,
+            "workspace share must not starve owned rows: chunk_rows={}, max_owned_rows={}",
+            plan.chunk_rows,
+            plan.max_owned_rows
+        );
+
+        // Simulate scanning with the first chunk all passing QC and continuing until
+        // owned capacity is saturated, verifying total live capacity stays <= cap_64mb.
+        let mut chunk_buf = Vec::<u8>::new();
+        chunk_buf
+            .try_reserve_exact(plan.chunk_rows * bps)
+            .expect("chunk_buf reserve");
+        let keep_rows_bytes = plan.chunk_rows * RSVD_PGEN_KEEP_ROW_BYTES;
+        let mut compact_buf = Vec::<u8>::new();
+        let mut active_row_idx = Vec::<usize>::new();
+        let mut row_freq = Vec::<f32>::new();
+        let mut row_flip = Vec::<bool>::new();
+
+        // First chunk: all rows pass QC.
+        assert!(try_reserve_vec_capped(
+            &mut compact_buf,
+            plan.chunk_rows * bps,
+            plan.compact_cap_bytes
+        ));
+        assert!(try_reserve_vec_capped(
+            &mut active_row_idx,
+            plan.chunk_rows,
+            plan.idx_cap_bytes
+        ));
+        assert!(try_reserve_vec_capped(
+            &mut row_freq,
+            plan.chunk_rows,
+            plan.freq_cap_bytes
+        ));
+        assert!(try_reserve_vec_capped(
+            &mut row_flip,
+            plan.chunk_rows,
+            plan.flip_cap_bytes
+        ));
+        compact_buf.resize(plan.chunk_rows * bps, 0);
+        active_row_idx.resize(plan.chunk_rows, 0);
+        row_freq.resize(plan.chunk_rows, 0.0);
+        row_flip.resize(plan.chunk_rows, false);
+
+        let live_after_first_chunk = plan.mask_bytes
+            + chunk_buf.capacity()
+            + keep_rows_bytes
+            + compact_buf.capacity()
+            + active_row_idx.capacity() * std::mem::size_of::<usize>()
+            + row_freq.capacity() * std::mem::size_of::<f32>()
+            + row_flip.capacity() * std::mem::size_of::<bool>();
+        assert!(
+            live_after_first_chunk <= cap_64mb,
+            "combined live capacity after first chunk ({live_after_first_chunk}) exceeded {cap_64mb}"
+        );
+
+        // Grow all the way to max_owned_rows and confirm peak live capacity still <= cap_64mb.
+        let rem_rows = plan.max_owned_rows - plan.chunk_rows;
+        assert!(try_reserve_vec_capped(
+            &mut compact_buf,
+            rem_rows * bps,
+            plan.compact_cap_bytes
+        ));
+        assert!(try_reserve_vec_capped(
+            &mut active_row_idx,
+            rem_rows,
+            plan.idx_cap_bytes
+        ));
+        assert!(try_reserve_vec_capped(
+            &mut row_freq,
+            rem_rows,
+            plan.freq_cap_bytes
+        ));
+        assert!(try_reserve_vec_capped(
+            &mut row_flip,
+            rem_rows,
+            plan.flip_cap_bytes
+        ));
+        compact_buf.resize(plan.max_owned_rows * bps, 0);
+        active_row_idx.resize(plan.max_owned_rows, 0);
+        row_freq.resize(plan.max_owned_rows, 0.0);
+        row_flip.resize(plan.max_owned_rows, false);
+
+        let live_at_max_owned = plan.mask_bytes
+            + chunk_buf.capacity()
+            + keep_rows_bytes
+            + compact_buf.capacity()
+            + active_row_idx.capacity() * std::mem::size_of::<usize>()
+            + row_freq.capacity() * std::mem::size_of::<f32>()
+            + row_flip.capacity() * std::mem::size_of::<bool>();
+        assert!(
+            live_at_max_owned <= cap_64mb,
+            "combined live capacity at max_owned_rows ({live_at_max_owned}) exceeded {cap_64mb}"
+        );
+        // One extra row past max_owned_rows must be rejected.
+        assert!(!try_reserve_vec_capped(
+            &mut compact_buf,
+            bps,
+            plan.compact_cap_bytes
+        ));
+
+        // When simple_snp_mask alone exceeds cap, or cap cannot fit 1 ws row + 1 owned row,
+        // return None before scanning.
+        assert!(plan_rsvd_pgen_owned_budget(
+            100_000_000,
+            n_samples,
+            bps,
+            None,
+            cap_64mb,
+            true,
+        )
+        .is_none());
+        assert!(plan_rsvd_pgen_owned_budget(
+            1_000,
+            n_samples,
+            bps,
+            None,
+            bps + RSVD_PGEN_KEEP_ROW_BYTES + bps,
+            false,
+        )
+        .is_none());
+
+        // PVAR simple_snp_mask must preallocate exact expected_sites capacity (avoiding
+        // Vec::push 2x transient overshoot on non-power-of-two counts) and error before
+        // appending past expected_sites.
+        let pvar_dir = std::env::temp_dir().join(format!(
+            "janusx_rsvd_pvar_mask_cap_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&pvar_dir);
+        fs::create_dir_all(&pvar_dir).expect("create temp pvar dir");
+        let pvar_prefix = pvar_dir.join("exact_cap");
+        let pvar_path = pvar_prefix.with_extension("pvar");
+        fs::write(
+            &pvar_path,
+            "#CHROM\tPOS\tID\tREF\tALT\n\
+             1\t10\ts1\tA\tG\n\
+             1\t20\ts2\tC\tT\n\
+             1\t30\ts3\tAT\tA\n\
+             1\t40\ts4\tG\tC\n\
+             1\t50\ts5\tT\tA\n",
+        )
+        .expect("write temp pvar");
+        let pgen_source = format!("{}.pgen", pvar_prefix.display());
+        let (n_sites, mask_opt) =
+            scan_pvar_site_count_and_simple_mask(&pgen_source, true, Some(5))
+                .expect("exact expected_sites scan should succeed");
+        let mask = mask_opt.expect("snps_only=true returns mask");
+        assert_eq!(n_sites, 5);
+        assert_eq!(mask, vec![true, true, false, true, true]);
+        assert_eq!(
+            mask.capacity(),
+            5,
+            "mask capacity {} must equal exact expected_sites=5 (no 2x overshoot)",
+            mask.capacity()
+        );
+        let overflow_err = scan_pvar_site_count_and_simple_mask(&pgen_source, true, Some(4))
+            .expect_err("PVAR rows exceeding expected_sites must fail before reallocating");
+        assert!(
+            overflow_err.contains("PGEN/PVAR site count mismatch"),
+            "unexpected overflow error: {overflow_err}"
+        );
+        let _ = fs::remove_dir_all(&pvar_dir);
     }
 }

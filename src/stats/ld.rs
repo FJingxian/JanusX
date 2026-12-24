@@ -1046,106 +1046,14 @@ fn select_bim_indices_for_ld(
     bimrange_map: &HashMap<String, Vec<(i64, i64)>>,
     selected_sites: Option<&HashSet<(String, i64)>>,
 ) -> Result<(usize, Vec<usize>, Vec<String>, Vec<i64>), String> {
-    if crate::gfcore::genotype_prefix_uses_pgen(raw_source) {
-        let (pvar_path, reader) = crate::pgen::open_pvar_reader(raw_source)?;
-        let pvar_label = pvar_path.display().to_string();
-        let mut chrom_col: Option<usize> = None;
-        let mut pos_col: Option<usize> = None;
-        let mut total_snps = 0usize;
-        let mut selected_idx: Vec<usize> = Vec::new();
-        let mut selected_chr: Vec<String> = Vec::new();
-        let mut selected_pos: Vec<i64> = Vec::new();
-
-        for (line_no0, line) in reader.lines().enumerate() {
-            let line_no = line_no0 + 1;
-            let l = line.map_err(|e| format!("{pvar_label}:{line_no}: {e}"))?;
-            let trimmed = l.trim();
-            if trimmed.is_empty() || trimmed.starts_with("##") {
-                continue;
-            }
-            if trimmed.starts_with('#') {
-                for (idx, field) in trimmed.split_whitespace().enumerate() {
-                    let name = field.trim_start_matches('#').to_ascii_uppercase();
-                    if name == "CHROM" {
-                        chrom_col = Some(idx);
-                    } else if name == "POS" {
-                        pos_col = Some(idx);
-                    }
-                }
-                if chrom_col.is_none() || pos_col.is_none() {
-                    return Err(format!(
-                        "{pvar_label}:{line_no}: PVAR header is missing CHROM or POS"
-                    ));
-                }
-                continue;
-            }
-            let c_idx = chrom_col.ok_or_else(|| {
-                format!("{pvar_label}:{line_no}: PVAR must include a #CHROM header")
-            })?;
-            let p_idx = pos_col.ok_or_else(|| {
-                format!("{pvar_label}:{line_no}: PVAR must include a #CHROM header")
-            })?;
-            let max_idx = c_idx.max(p_idx);
-            let mut chrom_raw: Option<&str> = None;
-            let mut pos_raw: Option<&str> = None;
-            for (idx, tok) in trimmed.split_whitespace().enumerate() {
-                if idx == c_idx {
-                    chrom_raw = Some(tok);
-                }
-                if idx == p_idx {
-                    pos_raw = Some(tok);
-                }
-                if idx >= max_idx {
-                    break;
-                }
-            }
-            let chrom_str = chrom_raw.ok_or_else(|| {
-                format!("{pvar_label}:{line_no}: PVAR row is missing CHROM")
-            })?;
-            let pos = pos_raw
-                .ok_or_else(|| format!("{pvar_label}:{line_no}: PVAR row is missing POS"))?
-                .parse::<i64>()
-                .map_err(|e| format!("{pvar_label}:{line_no}: invalid POS value: {e}"))?;
-            let chrom_norm = normalize_chr_token(chrom_str);
-            let mut keep = false;
-            if let Some(ranges) = bimrange_map.get(&chrom_norm) {
-                keep = pos_in_ranges(pos, ranges);
-            }
-            if keep {
-                if let Some(sel) = selected_sites {
-                    if !sel.contains(&(chrom_norm.clone(), pos)) {
-                        keep = false;
-                    }
-                }
-            }
-            if keep {
-                selected_idx.push(total_snps);
-                selected_chr.push(chrom_norm);
-                selected_pos.push(pos);
-            }
-            total_snps = total_snps.saturating_add(1);
-        }
-        if total_snps == 0 {
-            return Err(format!("no variant rows in {pvar_label}"));
-        }
-        return Ok((total_snps, selected_idx, selected_chr, selected_pos));
-    }
-
-    let prefix = crate::gload::normalize_plink_prefix(raw_source);
-    let bim_path = format!("{prefix}.bim");
-    let file = File::open(&bim_path).map_err(|e| format!("{bim_path}: {e}"))?;
-    let reader = BufReader::with_capacity(8 * 1024 * 1024, file);
-
+    let mut reader = crate::gfcore::BimChunkReader::open(raw_source)?;
     let mut total_snps = 0usize;
     let mut selected_idx: Vec<usize> = Vec::new();
     let mut selected_chr: Vec<String> = Vec::new();
     let mut selected_pos: Vec<i64> = Vec::new();
 
-    for (line_no0, line) in reader.lines().enumerate() {
-        let line_no = line_no0 + 1;
-        let l = line.map_err(|e| format!("{bim_path}:{}: {}", line_no, e))?;
-        let (chrom_raw, pos) = parse_bim_line_chrom_pos(&l, line_no, &bim_path)?;
-        let chrom_norm = normalize_chr_token(&chrom_raw);
+    reader.for_each_chrom_pos_i64(|chrom_str, pos| {
+        let chrom_norm = normalize_chr_token(chrom_str);
         let mut keep = false;
         if let Some(ranges) = bimrange_map.get(&chrom_norm) {
             keep = pos_in_ranges(pos, ranges);
@@ -1163,100 +1071,77 @@ fn select_bim_indices_for_ld(
             selected_pos.push(pos);
         }
         total_snps = total_snps.saturating_add(1);
-    }
+    })?;
     if total_snps == 0 {
-        return Err(format!("no variant rows in {bim_path}"));
+        return Err(format!("no variant rows in {raw_source}"));
     }
     Ok((total_snps, selected_idx, selected_chr, selected_pos))
 }
 
-fn read_selected_bed_rows(
+fn with_selected_packed_rows<T, F>(
     raw_source: &str,
     n_samples: usize,
     total_snps: usize,
     selected_idx: &[usize],
-) -> Result<Vec<u8>, String> {
+    f: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&[u8]) -> Result<T, String>,
+{
     if selected_idx.is_empty() {
-        return Ok(Vec::new());
+        return f(&[]);
     }
-    if crate::gfcore::genotype_prefix_uses_pgen(raw_source) {
-        let mut matrix = crate::gload::WindowedBedMatrix::open_pread(raw_source, 64)?;
-        if matrix.n_samples_full() != n_samples {
-            return Err(format!(
-                "{raw_source}: sample count mismatch between .psam ({n_samples}) and .pgen ({})",
-                matrix.n_samples_full()
-            ));
-        }
-        if matrix.n_source_snps() != total_snps {
-            return Err(format!(
-                "{raw_source}: variant count mismatch between .pvar ({total_snps}) and .pgen ({})",
-                matrix.n_source_snps()
-            ));
-        }
-        let bytes_per_snp = (n_samples + 3) / 4;
-        let expected_len = selected_idx.len().saturating_mul(bytes_per_snp);
-        let is_contiguous = selected_idx.windows(2).all(|w| w[1] == w[0].saturating_add(1));
-        if is_contiguous {
-            let start = selected_idx[0];
-            let end = start.saturating_add(selected_idx.len());
-            let slice = matrix.read_source_range(start, end)?;
-            if slice.len() != expected_len {
-                return Err(format!(
-                    "{raw_source}: packed slice length mismatch: got {}, expected {expected_len}",
-                    slice.len()
-                ));
-            }
-            return Ok(slice.to_vec());
-        }
-        let mut scratch = Vec::with_capacity(expected_len);
-        {
-            let packed = matrix.read_packed_rows_contiguous(selected_idx, &mut scratch)?;
-            if packed.len() != expected_len {
-                return Err(format!(
-                    "{raw_source}: packed slice length mismatch: got {}, expected {expected_len}",
-                    packed.len()
-                ));
-            }
-        }
-        return Ok(scratch);
-    }
-    let prefix = crate::gload::normalize_plink_prefix(raw_source);
-    let bed_path = format!("{prefix}.bed");
-    let mut bread = BufReader::new(File::open(&bed_path).map_err(|e| format!("{bed_path}: {e}"))?);
-    let mut header = [0u8; 3];
-    bread
-        .read_exact(&mut header)
-        .map_err(|e| format!("{bed_path}: {e}"))?;
-    if header != [0x6C, 0x1B, 0x01] {
+    let mut reader = crate::gload::PackedBedSourceReader::open(raw_source, n_samples)?;
+    if reader.n_samples_full() != n_samples {
         return Err(format!(
-            "{bed_path}: unsupported BED header (expect SNP-major 0x6C 0x1B 0x01)"
+            "{raw_source}: sample count mismatch between .fam/.psam ({n_samples}) and genotype matrix ({})",
+            reader.n_samples_full()
         ));
     }
-    let bytes_per_snp = (n_samples + 3) / 4;
-    let mut out = vec![0u8; selected_idx.len().saturating_mul(bytes_per_snp)];
-    let mut row = vec![0u8; bytes_per_snp];
-    let mut want_ptr = 0usize;
-    for ridx in 0..total_snps {
-        bread
-            .read_exact(&mut row)
-            .map_err(|e| format!("{bed_path}: row {}: {}", ridx + 1, e))?;
-        if want_ptr < selected_idx.len() && selected_idx[want_ptr] == ridx {
-            let off = want_ptr * bytes_per_snp;
-            out[off..off + bytes_per_snp].copy_from_slice(&row);
-            want_ptr = want_ptr.saturating_add(1);
-            if want_ptr >= selected_idx.len() {
-                break;
-            }
-        }
-    }
-    if want_ptr != selected_idx.len() {
+    if reader.n_snps() != total_snps {
         return Err(format!(
-            "{bed_path}: selected rows truncated: got {}, expected {}",
-            want_ptr,
-            selected_idx.len()
+            "{raw_source}: variant count mismatch between .bim/.pvar ({total_snps}) and genotype matrix ({})",
+            reader.n_snps()
         ));
     }
-    Ok(out)
+    let bytes_per_snp = reader.bytes_per_snp();
+    let expected_len = selected_idx
+        .len()
+        .checked_mul(bytes_per_snp)
+        .ok_or_else(|| format!("{raw_source}: selected packed row size overflow"))?;
+    let is_contiguous = selected_idx
+        .windows(2)
+        .all(|w| w[1] == w[0].saturating_add(1));
+    if is_contiguous {
+        let start = selected_idx[0];
+        if let Some(resident) = reader.resident_packed_bed() {
+            let packed = resident
+                .packed_bed_bytes()
+                .expect("resident_packed_bed returns unpacked 2-bit BED bytes");
+            let byte_start = start
+                .checked_mul(bytes_per_snp)
+                .ok_or_else(|| format!("{raw_source}: resident slice offset overflow"))?;
+            let byte_end = byte_start
+                .checked_add(expected_len)
+                .ok_or_else(|| format!("{raw_source}: resident slice end overflow"))?;
+            let slice = packed.get(byte_start..byte_end).ok_or_else(|| {
+                format!("{raw_source}: resident packed slice out of bounds")
+            })?;
+            return f(slice);
+        }
+        let mut out = vec![0u8; expected_len];
+        let got = reader.read_source_block(start, selected_idx.len(), &mut out)?;
+        if got != selected_idx.len() {
+            return Err(format!(
+                "{raw_source}: packed block truncated: got {got}, expected {}",
+                selected_idx.len()
+            ));
+        }
+        return f(&out);
+    }
+    let mut out = vec![0u8; expected_len];
+    reader.read_source_rows_sparse(selected_idx, &mut out)?;
+    f(&out)
 }
 
 fn ld_r2_matrix_from_packed_rows_bitwise(
@@ -5612,15 +5497,21 @@ pub fn bed_ldblock_r2_rust<'py>(
 
     let r2_vec = py
         .detach(|| -> Result<Vec<f32>, String> {
-            let packed_rows =
-                read_selected_bed_rows(raw_source, n_samples, total_snps, &selected_idx)?;
-            ld_r2_matrix_from_packed_rows(
-                &packed_rows,
-                selected_idx.len(),
-                bytes_per_snp,
+            with_selected_packed_rows(
+                raw_source,
                 n_samples,
-                threads,
-                gpu_ctx.as_ref(),
+                total_snps,
+                &selected_idx,
+                |packed_rows| {
+                    ld_r2_matrix_from_packed_rows(
+                        packed_rows,
+                        selected_idx.len(),
+                        bytes_per_snp,
+                        n_samples,
+                        threads,
+                        gpu_ctx.as_ref(),
+                    )
+                },
             )
         })
         .map_err(map_err_string_to_py)?;
@@ -5927,16 +5818,26 @@ mod tests {
         assert_eq!(pgen_chr, bed_chr);
         assert_eq!(pgen_pos, bed_pos);
 
-        let bed_rows =
-            read_selected_bed_rows(&bed_src, n_samples, bed_total, &bed_idx).expect("bed rows");
-        let pgen_rows = read_selected_bed_rows(&pgen_src, n_samples, pgen_total, &pgen_idx)
-            .expect("pgen rows");
-        let bed_r2 =
-            ld_r2_matrix_from_packed_rows(&bed_rows, bed_idx.len(), bps, n_samples, 1, None)
-                .expect("bed r2");
-        let pgen_r2 =
-            ld_r2_matrix_from_packed_rows(&pgen_rows, pgen_idx.len(), bps, n_samples, 1, None)
-                .expect("pgen r2");
+        let bed_r2 = with_selected_packed_rows(
+            &bed_src,
+            n_samples,
+            bed_total,
+            &bed_idx,
+            |bed_rows| {
+                ld_r2_matrix_from_packed_rows(bed_rows, bed_idx.len(), bps, n_samples, 1, None)
+            },
+        )
+        .expect("bed r2");
+        let pgen_r2 = with_selected_packed_rows(
+            &pgen_src,
+            n_samples,
+            pgen_total,
+            &pgen_idx,
+            |pgen_rows| {
+                ld_r2_matrix_from_packed_rows(pgen_rows, pgen_idx.len(), bps, n_samples, 1, None)
+            },
+        )
+        .expect("pgen r2");
         assert_eq!(bed_r2.len(), pgen_r2.len());
         for (a, b) in bed_r2.iter().zip(pgen_r2.iter()) {
             assert!((a - b).abs() < 1e-6, "BED vs PGEN LD mismatch: {a} vs {b}");
@@ -5994,6 +5895,148 @@ mod tests {
         .expect("pvar scan");
         assert_eq!(bed_idx, vec![0, 2]);
         assert_eq!(pgen_idx, bed_idx);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn postgwas_ld_uses_unified_reader_and_resident_snapshot() {
+        pyo3::Python::initialize();
+        let mut resident_guard = crate::gload::lock_resident_test();
+        let dir = std::env::temp_dir().join(format!(
+            "janusx_ld_unified_resident_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let bed_prefix = dir.join("ld_bed").to_string_lossy().to_string();
+        let bed_path = format!("{bed_prefix}.bed");
+        let bim_path = format!("{bed_prefix}.bim");
+        let fam_path = format!("{bed_prefix}.fam");
+        // 4 samples, 3 SNPs (including > i32::MAX coordinates): 0x38, 0x2F, 0xE0
+        fs::write(&bed_path, [0x6c, 0x1b, 0x01, 0x38, 0x2F, 0xE0]).expect("write bed");
+        fs::write(
+            &bim_path,
+            "1\trs1\t0\t100\tA\tG\n1\trs2\t0\t2500000000\tC\tT\n1\trs3\t0\t3000000000\tG\tA\n",
+        )
+        .expect("write bim");
+        fs::write(
+            &fam_path,
+            "F1\tS1\t0\t0\t0\t-9\nF2\tS2\t0\t0\t0\t-9\nF3\tS3\t0\t0\t0\t-9\nF4\tS4\t0\t0\t0\t-9\n",
+        )
+        .expect("write fam");
+
+        let pgen_prefix = dir.join("ld_pgen").to_string_lossy().to_string();
+        let pgen_path = format!("{pgen_prefix}.pgen");
+        let pvar_path = format!("{pgen_prefix}.pvar");
+        let n_snps = 3usize;
+        let n_samples = 4usize;
+        let bps = n_samples.div_ceil(4);
+        let mut meta = vec![0u8; n_snps.div_ceil(2)];
+        meta.resize(n_snps.div_ceil(2) + n_snps, bps as u8);
+        let data_offset = (12 + 8 + meta.len()) as u64;
+        let mut pgen = Vec::new();
+        pgen.extend_from_slice(&[0x6C, 0x1B, 0x10]);
+        pgen.extend_from_slice(&(n_snps as u32).to_le_bytes());
+        pgen.extend_from_slice(&(n_samples as u32).to_le_bytes());
+        pgen.push(0);
+        pgen.extend_from_slice(&data_offset.to_le_bytes());
+        pgen.extend_from_slice(&meta);
+        pgen.push(0u8 | (1u8 << 2) | (2u8 << 4) | (0u8 << 6));
+        pgen.push(2u8 | (2u8 << 2) | (1u8 << 4) | (0u8 << 6));
+        pgen.push(0u8 | (0u8 << 2) | (1u8 << 4) | (2u8 << 6));
+        fs::write(&pgen_path, &pgen).expect("write pgen");
+        fs::write(
+            &pvar_path,
+            "##fileformat=PVAR\n#CHROM\tPOS\tID\tREF\tALT\n1\t100\trs1\tA\tG\n1\t2500000000\trs2\tC\tT\n1\t3000000000\trs3\tG\tA\n",
+        )
+        .expect("write pvar");
+        fs::write(
+            format!("{pgen_prefix}.psam"),
+            "#FID\tIID\nF1\tS1\nF2\tS2\nF3\tS3\nF4\tS4\n",
+        )
+        .expect("write psam");
+
+        let bimrange_map =
+            build_bimrange_map(&["chr1".to_string()], &[100], &[3_000_000_000]).expect("bimrange");
+        let mut sel = HashSet::new();
+        sel.insert(("1".to_string(), 100));
+        sel.insert(("1".to_string(), 3_000_000_000));
+
+        let (tot_bed, idx_bed, chr_bed, pos_bed) =
+            select_bim_indices_for_ld(&bed_prefix, &bimrange_map, Some(&sel)).expect("bed idx");
+        let (tot_pgen, idx_pgen, chr_pgen, pos_pgen) =
+            select_bim_indices_for_ld(&pgen_path, &bimrange_map, Some(&sel)).expect("pgen idx");
+        assert_eq!(
+            (tot_bed, &idx_bed, &chr_bed, &pos_bed),
+            (3, &vec![0, 2], &vec!["1".to_string(), "1".to_string()], &vec![100, 3_000_000_000])
+        );
+        assert_eq!((tot_pgen, &idx_pgen, &chr_pgen, &pos_pgen), (tot_bed, &idx_bed, &chr_bed, &pos_bed));
+
+        let rows_bed = with_selected_packed_rows(&bed_prefix, 4, tot_bed, &idx_bed, |s| Ok(s.to_vec()))
+            .expect("bed rows");
+        let rows_pgen = with_selected_packed_rows(&pgen_path, 4, tot_pgen, &idx_pgen, |s| Ok(s.to_vec()))
+            .expect("pgen rows");
+        assert_eq!(rows_bed, vec![0x38, 0xE0]);
+        assert_eq!(rows_pgen, rows_bed);
+
+        // Preload BED as resident (-pg), corrupt on-disk .bed/.bim, and verify
+        // both contiguous zero-copy and sparse LD reads come from the resident snapshot.
+        let (entry_bed, token_bed) =
+            crate::gload::load_resident_packed_bed(&bed_prefix, 1).expect("load resident bed");
+        resident_guard.register_token(token_bed);
+        let resident_ptr = entry_bed.packed_bed_bytes().expect("resident bytes").as_ptr();
+        fs::write(&bed_path, b"CORRUPT_BED").expect("corrupt bed");
+        fs::write(&bim_path, b"CORRUPT_BIM").expect("corrupt bim");
+        let (tot_res, idx_res, _, _) =
+            select_bim_indices_for_ld(&bed_prefix, &bimrange_map, Some(&sel)).expect("res idx");
+        let rows_res = with_selected_packed_rows(&bed_prefix, 4, tot_res, &idx_res, |s| Ok(s.to_vec()))
+            .expect("res sparse rows");
+        assert_eq!(rows_res, rows_bed);
+        // Contiguous selection must borrow directly from resident_ptr (zero-copy).
+        let borrowed_ptr = with_selected_packed_rows(&bed_prefix, 4, tot_res, &[0, 1], |s| {
+            assert_eq!(s, &[0x38, 0x2F]);
+            Ok(s.as_ptr())
+        })
+        .expect("res contiguous zero-copy");
+        assert_eq!(borrowed_ptr, resident_ptr);
+        drop(entry_bed);
+        crate::gload::clear_resident_packed_bed(Some(token_bed));
+
+        // Preload compressed PGEN as resident (-pg), corrupt on-disk .pgen/.pvar,
+        // and verify LD still reads from the in-memory compressed PGEN snapshot.
+        let (entry_pgen, token_pgen) =
+            crate::gload::load_resident_packed_bed(&pgen_path, 1).expect("load resident pgen");
+        resident_guard.register_token(token_pgen);
+        assert!(entry_pgen.open_pgen_reader().expect("resident pgen").is_some());
+        fs::write(&pgen_path, b"CORRUPT_PGEN").expect("corrupt pgen");
+        fs::write(&pvar_path, b"CORRUPT_PVAR").expect("corrupt pvar");
+        let (tot_res_pgen, idx_res_pgen, _, _) =
+            select_bim_indices_for_ld(&pgen_path, &bimrange_map, Some(&sel)).expect("res pgen idx");
+        let rows_res_pgen =
+            with_selected_packed_rows(&pgen_path, 4, tot_res_pgen, &idx_res_pgen, |s| Ok(s.to_vec()))
+                .expect("res pgen rows");
+        assert_eq!(rows_res_pgen, rows_bed);
+        drop(entry_pgen);
+        crate::gload::clear_resident_packed_bed(Some(token_pgen));
+
+        // Invalid POS must error strictly on both .bim and .pvar (never silently parse as 0).
+        let bad_bim_prefix = dir.join("bad_bim").to_string_lossy().to_string();
+        fs::write(format!("{bad_bim_prefix}.bim"), "1\trs1\t0\tBAD_POS\tA\tG\n").expect("bad bim");
+        assert!(select_bim_indices_for_ld(&bad_bim_prefix, &bimrange_map, None).is_err());
+
+        let bad_pvar_prefix = dir.join("bad_pvar").to_string_lossy().to_string();
+        fs::write(
+            format!("{bad_pvar_prefix}.pvar"),
+            "##fileformat=PVAR\n#CHROM\tPOS\tID\tREF\tALT\n1\tBAD_POS\trs1\tA\tG\n",
+        )
+        .expect("bad pvar");
+        fs::write(format!("{bad_pvar_prefix}.pgen"), b"").expect("dummy pgen");
+        assert!(select_bim_indices_for_ld(&format!("{bad_pvar_prefix}.pgen"), &bimrange_map, None).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -2847,10 +2847,45 @@ pub fn decode_centered_block_unified<G: GenotypeMatrix>(
 }
 
 #[cfg(test)]
+static RESIDENT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct ResidentTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    tokens: Vec<u64>,
+}
+
+#[cfg(test)]
+impl ResidentTestGuard {
+    pub(crate) fn register_token(&mut self, token: u64) {
+        self.tokens.push(token);
+    }
+}
+
+#[cfg(test)]
+impl Drop for ResidentTestGuard {
+    fn drop(&mut self) {
+        for token in self.tokens.drain(..).rev() {
+            clear_resident_packed_bed(Some(token));
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn lock_resident_test() -> ResidentTestGuard {
+    let lock = RESIDENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    clear_resident_packed_bed(None);
+    ResidentTestGuard {
+        _lock: lock,
+        tokens: Vec::new(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    static RESIDENT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn write_toy_pgen_dataset(prefix: &str, n_samples: usize, n_snps: usize) -> Vec<u8> {
         let mut psam = String::from("#FID\tIID\tSEX\n");
@@ -2980,7 +3015,7 @@ mod tests {
         drop(dup);
         drop(mat);
 
-        let _resident_guard = RESIDENT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _resident_guard = lock_resident_test();
         let pgen_file_len = std::fs::metadata(format!("{prefix}.pgen"))
             .expect("stat toy pgen")
             .len() as usize;
@@ -3064,7 +3099,7 @@ mod tests {
         drop(dup);
         drop(mat);
 
-        let _resident_guard = RESIDENT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _resident_guard = lock_resident_test();
         let pgen_file_len = std::fs::metadata(format!("{prefix}.pgen"))
             .expect("stat toy var pgen")
             .len() as usize;

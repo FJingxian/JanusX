@@ -605,6 +605,103 @@ impl BimChunkReader {
         Ok(())
     }
 
+    /// Stream `(chrom, pos)` for every site in `.bim`/`.pvar` (including
+    /// resident variant metadata) with strict `i64` coordinate parsing on both
+    /// BIM and PVAR inputs. Invalid or non-integer coordinates always return
+    /// an error rather than defaulting to `0`, and coordinates above `i32::MAX`
+    /// are preserved losslessly.
+    pub(crate) fn for_each_chrom_pos_i64<F>(&mut self, mut on_site: F) -> Result<(), String>
+    where
+        F: FnMut(&str, i64),
+    {
+        let mut line = String::new();
+        while let Some(row_idx) = self.read_next_line_into(&mut line)? {
+            let line_no = row_idx + 1;
+            let trimmed = line.trim_end();
+            if let Some(columns) = self.pvar_columns {
+                let max_col = columns.chrom.max(columns.pos);
+                let mut chrom_raw: Option<&str> = None;
+                let mut pos_raw: Option<&str> = None;
+                for (idx, tok) in trimmed.split_whitespace().enumerate() {
+                    if idx == columns.chrom {
+                        chrom_raw = Some(tok);
+                    }
+                    if idx == columns.pos {
+                        pos_raw = Some(tok);
+                    }
+                    if idx >= max_col {
+                        break;
+                    }
+                }
+                let chrom = chrom_raw.ok_or_else(|| {
+                    format!("{}:{line_no}: PVAR row is missing CHROM", self.path.display())
+                })?;
+                let pos_tok = pos_raw.ok_or_else(|| {
+                    format!("{}:{line_no}: PVAR row is missing POS", self.path.display())
+                })?;
+                let pos = pos_tok.parse::<i64>().map_err(|e| {
+                    format!(
+                        "{}:{line_no}: invalid POS '{pos_tok}': {e}",
+                        self.path.display()
+                    )
+                })?;
+                on_site(chrom, pos);
+            } else {
+                let mut cols = trimmed.split_whitespace();
+                let chrom = cols.next().ok_or_else(|| {
+                    format!(
+                        "malformed BIM line {} in {}: expected 6 columns",
+                        line_no,
+                        self.path.display()
+                    )
+                })?;
+                let _snp = cols.next().ok_or_else(|| {
+                    format!(
+                        "malformed BIM line {} in {}: expected 6 columns",
+                        line_no,
+                        self.path.display()
+                    )
+                })?;
+                let _cm = cols.next().ok_or_else(|| {
+                    format!(
+                        "malformed BIM line {} in {}: expected 6 columns",
+                        line_no,
+                        self.path.display()
+                    )
+                })?;
+                let pos_tok = cols.next().ok_or_else(|| {
+                    format!(
+                        "malformed BIM line {} in {}: expected 6 columns",
+                        line_no,
+                        self.path.display()
+                    )
+                })?;
+                let _a1 = cols.next().ok_or_else(|| {
+                    format!(
+                        "malformed BIM line {} in {}: expected 6 columns",
+                        line_no,
+                        self.path.display()
+                    )
+                })?;
+                let _a2 = cols.next().ok_or_else(|| {
+                    format!(
+                        "malformed BIM line {} in {}: expected 6 columns",
+                        line_no,
+                        self.path.display()
+                    )
+                })?;
+                let pos = pos_tok.parse::<i64>().map_err(|e| {
+                    format!(
+                        "{}:{line_no}: invalid POS '{pos_tok}': {e}",
+                        self.path.display()
+                    )
+                })?;
+                on_site(chrom, pos);
+            }
+        }
+        Ok(())
+    }
+
     /// Read a sequential BIM range while materializing only rows selected by
     /// `keep`. Unselected rows are still checked for the six required BIM
     /// fields, but their String payload is never allocated.

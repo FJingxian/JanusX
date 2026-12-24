@@ -876,6 +876,46 @@ pub(crate) struct ImpEmTrackDesc {
     pub(crate) state_major: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ImpPhaseBaumSampleDesc {
+    pub(crate) cluster_offset: u64,
+    pub(crate) panel_chunk_offset: u64,
+    pub(crate) target_chunk_offset: u64,
+    pub(crate) beta_cache_offset: u64,
+    pub(crate) out_event_offset: u64,
+    pub(crate) cluster_count: u32,
+    pub(crate) state_count: u32,
+    pub(crate) event_count: u32,
+    pub(crate) n_chunks: u32,
+    pub(crate) flags: u32,
+    pub(crate) _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ImpPhaseBaumClusterDesc {
+    pub(crate) switch_prob: f32,
+    pub(crate) match_prob: f32,
+    pub(crate) mismatch_prob: f32,
+    pub(crate) marker_start: u32,
+    pub(crate) marker_end: u32,
+    pub(crate) event_slot: u32,
+    pub(crate) kind: u32,
+    pub(crate) _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ImpPhaseBaumEventOut {
+    pub(crate) v0: f32,
+    pub(crate) v1: f32,
+    pub(crate) v2: f32,
+    pub(crate) v3: f32,
+    pub(crate) swap_flag: u32,
+    pub(crate) _pad0: u32,
+}
+
 #[cfg(any(jx_metal_bed2bit, jx_cuda_bed2bit, jx_ascend_bed2bit))]
 mod gpu_ffi {
     use super::Max6BlockSummary;
@@ -1833,6 +1873,22 @@ mod gpu_ffi {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        #[cfg(jx_metal_bed2bit)]
+        pub(super) fn jx_metal_bed2bit_imp_phase_baum_batch(
+            ctx: *mut c_void,
+            samples: *const super::ImpPhaseBaumSampleDesc,
+            sample_count: u32,
+            clusters: *const super::ImpPhaseBaumClusterDesc,
+            clusters_len: usize,
+            panel_chunks: *const u64,
+            panel_chunks_len: usize,
+            target_chunks: *const u64,
+            target_chunks_len: usize,
+            out_events: *mut super::ImpPhaseBaumEventOut,
+            out_events_len: usize,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
 
         #[cfg(jx_cuda_bed2bit)]
         pub(super) fn jx_cuda_bed2bit_device_count() -> u32;
@@ -1898,6 +1954,22 @@ mod gpu_ffi {
             error_prob: f32,
             match_prob: f32,
             out_stats_f64: *mut f64,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+        #[cfg(jx_cuda_bed2bit)]
+        pub(super) fn jx_cuda_bed2bit_imp_phase_baum_batch(
+            ctx: *mut c_void,
+            samples: *const super::ImpPhaseBaumSampleDesc,
+            sample_count: u32,
+            clusters: *const super::ImpPhaseBaumClusterDesc,
+            clusters_len: usize,
+            panel_chunks: *const u64,
+            panel_chunks_len: usize,
+            target_chunks: *const u64,
+            target_chunks_len: usize,
+            out_events: *mut super::ImpPhaseBaumEventOut,
+            out_events_len: usize,
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
@@ -4251,6 +4323,87 @@ impl Bed2BitGpuContext {
                 error_prob,
                 match_prob,
             );
+            None
+        }
+    }
+
+    /// Executes exact 3-track event-coded PhaseBaum (Backward + Forward + swap/biallelic
+    /// posteriors) across a batch of target samples on Metal or CUDA. Returns `None` if unsupported.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn imp_phase_baum_batch_f32(
+        &self,
+        samples: &[ImpPhaseBaumSampleDesc],
+        clusters: &[ImpPhaseBaumClusterDesc],
+        panel_chunks: &[u64],
+        target_chunks: &[u64],
+        out_events_len: usize,
+    ) -> Option<Result<Vec<ImpPhaseBaumEventOut>, String>> {
+        #[cfg(any(jx_cuda_bed2bit, jx_metal_bed2bit))]
+        {
+            let tag = self.backend_tag();
+            if tag != "cuda" && tag != "metal" {
+                return None;
+            }
+            if samples.is_empty() {
+                return Some(Ok(Vec::new()));
+            }
+            let sample_count_u32 = match u32::try_from(samples.len()) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Some(Err(
+                        "imp_phase_baum_batch_f32: sample_count overflows u32".to_string(),
+                    ))
+                }
+            };
+            let mut out_events = vec![ImpPhaseBaumEventOut::default(); out_events_len];
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = match tag {
+                #[cfg(jx_cuda_bed2bit)]
+                "cuda" => unsafe {
+                    gpu_ffi::jx_cuda_bed2bit_imp_phase_baum_batch(
+                        self.raw,
+                        samples.as_ptr(),
+                        sample_count_u32,
+                        clusters.as_ptr(),
+                        clusters.len(),
+                        panel_chunks.as_ptr(),
+                        panel_chunks.len(),
+                        target_chunks.as_ptr(),
+                        target_chunks.len(),
+                        out_events.as_mut_ptr(),
+                        out_events.len(),
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                },
+                #[cfg(jx_metal_bed2bit)]
+                "metal" => unsafe {
+                    gpu_ffi::jx_metal_bed2bit_imp_phase_baum_batch(
+                        self.raw,
+                        samples.as_ptr(),
+                        sample_count_u32,
+                        clusters.as_ptr(),
+                        clusters.len(),
+                        panel_chunks.as_ptr(),
+                        panel_chunks.len(),
+                        target_chunks.as_ptr(),
+                        target_chunks.len(),
+                        out_events.as_mut_ptr(),
+                        out_events.len(),
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                },
+                _ => return None,
+            };
+            if rc != 0 {
+                return Some(Err(gpu_ffi::c_err_to_string(&err_buf)));
+            }
+            return Some(Ok(out_events));
+        }
+        #[cfg(not(any(jx_cuda_bed2bit, jx_metal_bed2bit)))]
+        {
+            let _ = (samples, clusters, panel_chunks, target_chunks, out_events_len);
             None
         }
     }

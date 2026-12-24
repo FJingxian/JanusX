@@ -1293,6 +1293,847 @@ pub(crate) fn update_sample_pair(
     )
 }
 
+const IMP_PHASE_BAUM_GPU_MAX_STATES: usize = 1024;
+
+static GPU_PB_PREP_NANOS: DetailAtomicU64 = DetailAtomicU64::new(0);
+static GPU_PB_LAUNCH_NANOS: DetailAtomicU64 = DetailAtomicU64::new(0);
+static GPU_PB_RECONSTRUCT_NANOS: DetailAtomicU64 = DetailAtomicU64::new(0);
+
+pub(crate) fn gpu_phase_baum_profile_nanos() -> (u64, u64, u64) {
+    (
+        GPU_PB_PREP_NANOS.load(DetailOrdering::Relaxed),
+        GPU_PB_LAUNCH_NANOS.load(DetailOrdering::Relaxed),
+        GPU_PB_RECONSTRUCT_NANOS.load(DetailOrdering::Relaxed),
+    )
+}
+
+pub(crate) fn imp_phase_gpu_enabled() -> bool {
+    if let Ok(val) = std::env::var("JX_IMP_PHASE_GPU") {
+        let trimmed = val.trim();
+        if trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("on")
+            || trimmed.eq_ignore_ascii_case("yes")
+        {
+            return true;
+        }
+        if trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("no")
+        {
+            return false;
+        }
+    }
+    super::hmm::imp_gpu_enabled()
+}
+
+pub(crate) struct PhaseBaumGpuSampleInput<'a> {
+    pub(crate) sample: usize,
+    pub(crate) cluster_template: &'a PhaseClusterTemplate,
+    pub(crate) finished: &'a [u64],
+    pub(crate) masked_heterozygotes: &'a [u64],
+    pub(crate) panel: &'a CompositePanel,
+}
+
+enum GpuSamplePrepOutcome<'a> {
+    Fallback,
+    Empty(JointPhaseUpdate),
+    Ready(StagedGpuPhaseSample<'a>),
+}
+
+struct StagedGpuPhaseSample<'a> {
+    input_index: usize,
+    sample: usize,
+    clusters: Vec<PhaseCluster>,
+    slots: Vec<usize>,
+    cluster_descs: Vec<crate::bed2bit_gpu::ImpPhaseBaumClusterDesc>,
+    donor_bits: &'a [u64],
+    target0_bits: &'a [u64],
+    target1_bits: &'a [u64],
+    target0_start: usize,
+    target1_start: usize,
+    marker_count: usize,
+    state_count: usize,
+    event_count: usize,
+    n_chunks: usize,
+    single_track: bool,
+    vram_bytes: usize,
+}
+
+struct BitmapPackJob<'a> {
+    donor_bits: &'a [u64],
+    target0_bits: &'a [u64],
+    target1_bits: &'a [u64],
+    target0_start: usize,
+    target1_start: usize,
+    marker_count: usize,
+    state_count: usize,
+    n_chunks: usize,
+}
+
+#[inline]
+fn pack_panel_chunks_tiled(
+    donor_bits: &[u64],
+    state_count: usize,
+    marker_count: usize,
+    n_chunks: usize,
+    out: &mut [u64],
+) {
+    debug_assert_eq!(out.len(), n_chunks * state_count);
+    if n_chunks == 0 || state_count == 0 {
+        return;
+    }
+    const TILE: usize = 8;
+    let full_chunks = marker_count / 64;
+    let last_word_count = marker_count - full_chunks * 64;
+    let mut tile = [[0u64; TILE]; TILE];
+
+    let mut state_base = 0usize;
+    while state_base < state_count {
+        let s_len = (state_count - state_base).min(TILE);
+        let mut ch_base = 0usize;
+        while ch_base < n_chunks {
+            let c_len = (n_chunks - ch_base).min(TILE);
+            let ch_end = ch_base + c_len;
+            let bit_base = ch_base * 64;
+
+            for si in 0..s_len {
+                let state = state_base + si;
+                let state_bit_start = state * marker_count + bit_base;
+                if ch_end <= full_chunks {
+                    let first_word = state_bit_start >> 6;
+                    let shift = state_bit_start & 63;
+                    if shift == 0 {
+                        if let Some(src) = donor_bits.get(first_word..first_word + c_len) {
+                            tile[si][..c_len].copy_from_slice(src);
+                            continue;
+                        }
+                    } else if first_word + c_len < donor_bits.len() {
+                        let src = &donor_bits[first_word..=first_word + c_len];
+                        let rshift = 64 - shift;
+                        for ci in 0..c_len {
+                            tile[si][ci] = (src[ci] >> shift) | (src[ci + 1] << rshift);
+                        }
+                        continue;
+                    }
+                    for ci in 0..c_len {
+                        tile[si][ci] = read_bit_chunk(donor_bits, state_bit_start + ci * 64, 64);
+                    }
+                } else {
+                    for ci in 0..c_len {
+                        let ch = ch_base + ci;
+                        let word_count = if ch < full_chunks { 64 } else { last_word_count };
+                        tile[si][ci] =
+                            read_bit_chunk(donor_bits, state_bit_start + ci * 64, word_count);
+                    }
+                }
+            }
+
+            for ci in 0..c_len {
+                let dst_row = &mut out[(ch_base + ci) * state_count + state_base
+                    ..(ch_base + ci) * state_count + state_base + s_len];
+                for si in 0..s_len {
+                    dst_row[si] = tile[si][ci];
+                }
+            }
+            ch_base = ch_end;
+        }
+        state_base += s_len;
+    }
+}
+
+#[inline]
+fn pack_target_chunks(
+    target0_bits: &[u64],
+    target1_bits: &[u64],
+    target0_start: usize,
+    target1_start: usize,
+    marker_count: usize,
+    n_chunks: usize,
+    out: &mut [u64],
+) {
+    debug_assert_eq!(out.len(), n_chunks * 2);
+    for ch in 0..n_chunks {
+        let word_start = ch * 64;
+        let word_count = (marker_count - word_start).min(64);
+        out[ch] = read_bit_chunk(target0_bits, target0_start + word_start, word_count);
+        out[n_chunks + ch] = read_bit_chunk(target1_bits, target1_start + word_start, word_count);
+    }
+}
+
+struct PreparedGpuPhaseSample {
+    input_index: usize,
+    sample: usize,
+    clusters: Vec<PhaseCluster>,
+    slots: Vec<usize>,
+    out_event_offset: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_single_gpu_phase_sample<'a>(
+    input_index: usize,
+    item: &'a PhaseBaumGpuSampleInput<'a>,
+    input: &PhaseWindow,
+    any_unphased_heterozygote: bool,
+    packed_target: &'a PackedHaplotypes,
+    transition_factors: &[f32],
+    config: &HMMConfig,
+    budget_bytes: usize,
+) -> Result<GpuSamplePrepOutcome<'a>, String> {
+    let marker_count = input.rows.len();
+    let state_count = item.panel.haplotypes.n_haplotypes;
+    let mask_words = marker_count.div_ceil(64);
+    if marker_count == 0
+        || state_count < 2
+        || state_count > IMP_PHASE_BAUM_GPU_MAX_STATES
+        || !item.panel.haplotypes.is_complete()
+        || !item.panel.haplotypes.is_state_major()
+        || item.panel.haplotypes.bits_per_allele != 1
+        || item.panel.haplotypes.n_markers != marker_count
+        || item.masked_heterozygotes.len() != mask_words
+        || packed_target.n_haplotypes <= item.sample * 2 + 1
+    {
+        return Ok(GpuSamplePrepOutcome::Fallback);
+    }
+    let Some((_, donor_bits, _)) = item.panel.haplotypes.state_major_biallelic_words(0) else {
+        return Ok(GpuSamplePrepOutcome::Fallback);
+    };
+    let Some((target0_start, target0_bits, _)) =
+        packed_target.state_major_biallelic_words(item.sample * 2)
+    else {
+        return Ok(GpuSamplePrepOutcome::Fallback);
+    };
+    let Some((target1_start, target1_bits, _)) =
+        packed_target.state_major_biallelic_words(item.sample * 2 + 1)
+    else {
+        return Ok(GpuSamplePrepOutcome::Fallback);
+    };
+
+    let mut clusters = Vec::new();
+    build_clusters_from_template_into(
+        item.cluster_template,
+        input,
+        item.sample,
+        item.finished,
+        any_unphased_heterozygote,
+        item.masked_heterozygotes,
+        &mut clusters,
+    )?;
+    if clusters.is_empty() {
+        return Ok(GpuSamplePrepOutcome::Empty(JointPhaseUpdate {
+            calls: Vec::new(),
+            changes: Vec::new(),
+            phase_confidences: Vec::new(),
+            unphased_heterozygote_count: 0,
+            phase_swap_count: 0,
+        }));
+    }
+    let all_events_biallelic = clusters.iter().all(|c| {
+        !matches!(
+            c.kind,
+            ClusterKind::MaskedHeterozygote | ClusterKind::Missing
+        ) || item.panel.allele_counts[c.start].max(1) <= 2
+    });
+    if !all_events_biallelic {
+        return Ok(GpuSamplePrepOutcome::Fallback);
+    }
+
+    let single_track = clusters
+        .iter()
+        .all(|c| matches!(c.kind, ClusterKind::Homozygous | ClusterKind::Missing));
+    let mut slots = vec![NO_EVENT_SLOT; clusters.len()];
+    let mut event_count = 0usize;
+    for (ci, &cluster) in clusters.iter().enumerate() {
+        if is_unphased_event(cluster)
+            || matches!(
+                cluster.kind,
+                ClusterKind::MaskedHeterozygote | ClusterKind::Missing
+            )
+        {
+            slots[ci] = event_count;
+            event_count += 1;
+        }
+    }
+
+    let n_chunks = marker_count.div_ceil(64);
+    if u32::try_from(clusters.len()).is_err()
+        || u32::try_from(state_count).is_err()
+        || u32::try_from(event_count).is_err()
+        || u32::try_from(n_chunks).is_err()
+        || u32::try_from(marker_count).is_err()
+    {
+        return Ok(GpuSamplePrepOutcome::Fallback);
+    }
+
+    let tracks_per_slot = if single_track { 1usize } else { 2usize };
+    let beta_bytes = event_count
+        .saturating_mul(tracks_per_slot)
+        .saturating_mul(state_count)
+        .saturating_mul(std::mem::size_of::<f32>());
+    let panel_bytes = n_chunks
+        .saturating_mul(state_count)
+        .saturating_mul(std::mem::size_of::<u64>());
+    let target_bytes = n_chunks
+        .saturating_mul(2)
+        .saturating_mul(std::mem::size_of::<u64>());
+    let cluster_bytes = clusters
+        .len()
+        .saturating_mul(std::mem::size_of::<crate::bed2bit_gpu::ImpPhaseBaumClusterDesc>());
+    let out_bytes = event_count
+        .saturating_mul(std::mem::size_of::<crate::bed2bit_gpu::ImpPhaseBaumEventOut>());
+    let vram_bytes = beta_bytes
+        .saturating_add(panel_bytes)
+        .saturating_add(target_bytes)
+        .saturating_add(cluster_bytes)
+        .saturating_add(out_bytes)
+        .saturating_add(std::mem::size_of::<crate::bed2bit_gpu::ImpPhaseBaumSampleDesc>());
+    if vram_bytes > budget_bytes {
+        return Ok(GpuSamplePrepOutcome::Fallback);
+    }
+
+    let mut transitions = Vec::with_capacity(clusters.len());
+    phase_transitions_into(&clusters, state_count, transition_factors, &mut transitions);
+
+    let mut cluster_descs = Vec::with_capacity(clusters.len());
+    for (ci, &cluster) in clusters.iter().enumerate() {
+        let raw_mismatch = ((cluster.end - cluster.start) as f32 * config.err as f32).min(0.5f32);
+        let mismatch_prob = raw_mismatch.max(f32::MIN_POSITIVE);
+        let match_prob = (1.0f32 - raw_mismatch).max(f32::MIN_POSITIVE);
+        let kind = match cluster.kind {
+            ClusterKind::Homozygous => 0u32,
+            ClusterKind::Heterozygous { unphased: false } => 1u32,
+            ClusterKind::Heterozygous { unphased: true } => 2u32,
+            ClusterKind::MaskedHeterozygote => 3u32,
+            ClusterKind::Missing => 4u32,
+        };
+        let event_slot = if slots[ci] == NO_EVENT_SLOT {
+            u32::MAX
+        } else {
+            slots[ci] as u32
+        };
+        cluster_descs.push(crate::bed2bit_gpu::ImpPhaseBaumClusterDesc {
+            switch_prob: transitions[ci],
+            match_prob,
+            mismatch_prob,
+            marker_start: cluster.start as u32,
+            marker_end: cluster.end as u32,
+            event_slot,
+            kind,
+            _pad0: 0,
+        });
+    }
+
+    Ok(GpuSamplePrepOutcome::Ready(StagedGpuPhaseSample {
+        input_index,
+        sample: item.sample,
+        clusters,
+        slots,
+        cluster_descs,
+        donor_bits,
+        target0_bits,
+        target1_bits,
+        target0_start,
+        target1_start,
+        marker_count,
+        state_count,
+        event_count,
+        n_chunks,
+        single_track,
+        vram_bytes,
+    }))
+}
+
+fn reconstruct_gpu_phase_update(
+    input: &PhaseWindow,
+    snapshot: &PhasedWindow,
+    prep: &PreparedGpuPhaseSample,
+    events: &[crate::bed2bit_gpu::ImpPhaseBaumEventOut],
+) -> Result<JointPhaseUpdate, String> {
+    let mut changes = Vec::new();
+    let mut phase_confidences = Vec::new();
+    let mut swap_haps = false;
+    let mut unphased_heterozygote_count = 0usize;
+    let mut phase_swap_count = 0usize;
+
+    for (cluster_index, &cluster) in prep.clusters.iter().enumerate() {
+        let marker = cluster.start;
+        let slot = prep.slots[cluster_index];
+        match cluster.kind {
+            ClusterKind::Heterozygous { unphased: true } => {
+                unphased_heterozygote_count += 1;
+                if slot == NO_EVENT_SLOT {
+                    return Err("GPU PhaseBaum missing unphased event slot".to_owned());
+                }
+                let ev = events[prep.out_event_offset + slot];
+                let swap = ev.swap_flag != 0;
+                if swap_haps != swap {
+                    phase_swap_count += 1;
+                }
+                swap_haps = swap;
+                let no_swap_f64 = f64::from(ev.v0);
+                let swap_f64 = f64::from(ev.v1);
+                let smaller = no_swap_f64.min(swap_f64);
+                let log_odds = if smaller > f64::MIN_POSITIVE {
+                    (no_swap_f64.max(swap_f64) / smaller).ln()
+                } else {
+                    f64::INFINITY
+                };
+                let snapshot_call = snapshot.rows[marker].calls.get(prep.sample).unwrap();
+                let [Some(a), Some(b)] = snapshot_call.alleles else {
+                    return Err("unphased phase event has an incomplete genotype".to_owned());
+                };
+                changes.push((
+                    marker,
+                    DiploidCall {
+                        alleles: if swap_haps {
+                            [Some(b), Some(a)]
+                        } else {
+                            [Some(a), Some(b)]
+                        },
+                        phased: true,
+                    },
+                ));
+                phase_confidences.push((marker, log_odds));
+            }
+            ClusterKind::MaskedHeterozygote => {
+                if slot == NO_EVENT_SLOT {
+                    return Err("GPU PhaseBaum missing masked-het event slot".to_owned());
+                }
+                let ev = events[prep.out_event_offset + slot];
+                let probabilities0 = [ev.v0, ev.v1];
+                let probabilities1 = [ev.v2, ev.v3];
+                let [Some(mut a), Some(mut b)] =
+                    snapshot.rows[marker].calls.get(prep.sample).unwrap().alleles
+                else {
+                    return Err("masked phase event has an incomplete genotype".to_owned());
+                };
+                if swap_haps {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                let no_swap =
+                    allele_probability(&probabilities0, a) * allele_probability(&probabilities1, b);
+                let swap =
+                    allele_probability(&probabilities0, b) * allele_probability(&probabilities1, a);
+                let no_swap_f64 = f64::from(no_swap);
+                let swap_f64 = f64::from(swap);
+                let smaller = no_swap_f64.min(swap_f64);
+                let log_odds = if smaller > f64::MIN_POSITIVE {
+                    (no_swap_f64.max(swap_f64) / smaller).ln()
+                } else {
+                    f64::INFINITY
+                };
+                changes.push((
+                    marker,
+                    DiploidCall {
+                        alleles: if swap > no_swap {
+                            [Some(b), Some(a)]
+                        } else {
+                            [Some(a), Some(b)]
+                        },
+                        phased: true,
+                    },
+                ));
+                phase_confidences.push((marker, log_odds));
+            }
+            ClusterKind::Heterozygous { unphased: false } => {
+                let mut alleles = snapshot.rows[marker].calls.get(prep.sample).unwrap().alleles;
+                if swap_haps {
+                    alleles.swap(0, 1);
+                }
+                changes.push((
+                    marker,
+                    DiploidCall {
+                        alleles,
+                        phased: true,
+                    },
+                ));
+            }
+            ClusterKind::Homozygous => {}
+            ClusterKind::Missing => {
+                if slot == NO_EVENT_SLOT {
+                    return Err("GPU PhaseBaum missing missing-GT event slot".to_owned());
+                }
+                let ev = events[prep.out_event_offset + slot];
+                let probabilities0 = [ev.v0, ev.v1];
+                let probabilities1 = [ev.v2, ev.v3];
+                let input_call = input.rows[marker].calls.get(prep.sample).unwrap();
+                let allele0 = modal_allele(&probabilities0, input, marker);
+                let allele1 = modal_allele(&probabilities1, input, marker);
+                let alleles = match input_call.alleles {
+                    [Some(a), Some(b)] => [Some(a), Some(b)],
+                    [Some(a), None] => [Some(a), Some(allele1)],
+                    [None, Some(b)] if input_call.phased => [Some(allele0), Some(b)],
+                    [None, Some(b)] => [Some(b), Some(allele1)],
+                    [None, None] => [Some(allele0), Some(allele1)],
+                };
+                changes.push((
+                    marker,
+                    DiploidCall {
+                        alleles,
+                        phased: true,
+                    },
+                ));
+            }
+        }
+    }
+
+    Ok(JointPhaseUpdate {
+        calls: Vec::new(),
+        changes,
+        phase_confidences,
+        unphased_heterozygote_count,
+        phase_swap_count,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_gpu_phase_batch(
+    ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
+    input: &PhaseWindow,
+    snapshot: &PhasedWindow,
+    sample_descs: &[crate::bed2bit_gpu::ImpPhaseBaumSampleDesc],
+    cluster_descs: &[crate::bed2bit_gpu::ImpPhaseBaumClusterDesc],
+    panel_chunks: &[u64],
+    target_chunks: &[u64],
+    total_out_events: usize,
+    prepared: &[PreparedGpuPhaseSample],
+    pool: Option<&rayon::ThreadPool>,
+    results: &mut [Option<JointPhaseUpdate>],
+) -> Result<(), String> {
+    if prepared.is_empty() {
+        return Ok(());
+    }
+    let launch_started = Instant::now();
+    let out_events = match ctx.imp_phase_baum_batch_f32(
+        sample_descs,
+        cluster_descs,
+        panel_chunks,
+        target_chunks,
+        total_out_events,
+    ) {
+        Some(Ok(events)) => events,
+        Some(Err(err)) => return Err(err),
+        None => return Err("GPU PhaseBaum backend unavailable".to_owned()),
+    };
+    GPU_PB_LAUNCH_NANOS.fetch_add(
+        launch_started.elapsed().as_nanos() as u64,
+        DetailOrdering::Relaxed,
+    );
+
+    let recon_started = Instant::now();
+    let reconstructed: Vec<(usize, JointPhaseUpdate)> = if let Some(pool) = pool {
+        use rayon::prelude::*;
+        pool.install(|| {
+            prepared
+                .par_iter()
+                .map(|prep| {
+                    let update = reconstruct_gpu_phase_update(input, snapshot, prep, &out_events)?;
+                    Ok((prep.input_index, update))
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })?
+    } else {
+        prepared
+            .iter()
+            .map(|prep| {
+                let update = reconstruct_gpu_phase_update(input, snapshot, prep, &out_events)?;
+                Ok((prep.input_index, update))
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    };
+    for (idx, update) in reconstructed {
+        results[idx] = Some(update);
+    }
+    GPU_PB_RECONSTRUCT_NANOS.fetch_add(
+        recon_started.elapsed().as_nanos() as u64,
+        DetailOrdering::Relaxed,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_update_samples_batch_gpu_inner(
+    ctx: &crate::bed2bit_gpu::Bed2BitGpuContext,
+    input: &PhaseWindow,
+    snapshot: &PhasedWindow,
+    samples: &[PhaseBaumGpuSampleInput<'_>],
+    any_unphased_heterozygote: bool,
+    packed_target: Option<&PackedHaplotypes>,
+    transition_factors: &[f32],
+    config: &HMMConfig,
+    budget_bytes: usize,
+    pool: Option<&rayon::ThreadPool>,
+) -> Result<Vec<Option<JointPhaseUpdate>>, String> {
+    let mut results: Vec<Option<JointPhaseUpdate>> = (0..samples.len()).map(|_| None).collect();
+    if samples.is_empty() {
+        return Ok(results);
+    }
+    let Some(packed_target) = packed_target else {
+        return Ok(results);
+    };
+    if !packed_target.is_complete()
+        || !packed_target.is_state_major()
+        || packed_target.bits_per_allele != 1
+        || packed_target.n_markers != input.rows.len()
+    {
+        return Ok(results);
+    }
+
+    let prep_started = Instant::now();
+    let outcomes: Vec<GpuSamplePrepOutcome> = if let Some(pool) = pool {
+        use rayon::prelude::*;
+        pool.install(|| {
+            samples
+                .par_iter()
+                .enumerate()
+                .map(|(idx, item)| {
+                    stage_single_gpu_phase_sample(
+                        idx,
+                        item,
+                        input,
+                        any_unphased_heterozygote,
+                        packed_target,
+                        transition_factors,
+                        config,
+                        budget_bytes,
+                    )
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })?
+    } else {
+        samples
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                stage_single_gpu_phase_sample(
+                    idx,
+                    item,
+                    input,
+                    any_unphased_heterozygote,
+                    packed_target,
+                    transition_factors,
+                    config,
+                    budget_bytes,
+                )
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    };
+
+    let mut ready_samples: Vec<StagedGpuPhaseSample<'_>> = Vec::with_capacity(outcomes.len());
+    for (idx, outcome) in outcomes.into_iter().enumerate() {
+        match outcome {
+            GpuSamplePrepOutcome::Fallback => {}
+            GpuSamplePrepOutcome::Empty(update) => {
+                results[idx] = Some(update);
+            }
+            GpuSamplePrepOutcome::Ready(staged) => {
+                ready_samples.push(staged);
+            }
+        }
+    }
+
+    let mut prep_elapsed_ns = prep_started.elapsed().as_nanos() as u64;
+    let mut ready_iter = ready_samples.into_iter().peekable();
+    let mut batch_items: Vec<StagedGpuPhaseSample<'_>> = Vec::new();
+    while ready_iter.peek().is_some() {
+        let pack_started = Instant::now();
+        batch_items.clear();
+        let mut total_vram_bytes = 0usize;
+        let mut total_clusters = 0usize;
+        let mut total_panel_words = 0usize;
+        let mut total_target_words = 0usize;
+        let mut total_out_events = 0usize;
+        while let Some(staged) = ready_iter.peek() {
+            if !batch_items.is_empty()
+                && total_vram_bytes.saturating_add(staged.vram_bytes) > budget_bytes
+            {
+                break;
+            }
+            let staged = ready_iter.next().expect("peeked staged sample");
+            total_vram_bytes = total_vram_bytes.saturating_add(staged.vram_bytes);
+            total_clusters = total_clusters.saturating_add(staged.cluster_descs.len());
+            total_panel_words = total_panel_words
+                .saturating_add(staged.n_chunks.saturating_mul(staged.state_count));
+            total_target_words =
+                total_target_words.saturating_add(staged.n_chunks.saturating_mul(2));
+            total_out_events = total_out_events.saturating_add(staged.event_count);
+            batch_items.push(staged);
+        }
+
+        let batch_len = batch_items.len();
+        let mut sample_descs = Vec::with_capacity(batch_len);
+        let mut cluster_descs = Vec::with_capacity(total_clusters);
+        let mut panel_chunks = vec![0u64; total_panel_words];
+        let mut target_chunks = vec![0u64; total_target_words];
+        let mut prepared = Vec::with_capacity(batch_len);
+        let mut pack_jobs = Vec::with_capacity(batch_len);
+        let mut out_event_offset = 0usize;
+        let mut panel_chunk_offset = 0usize;
+        let mut target_chunk_offset = 0usize;
+
+        {
+            let mut panel_rest = panel_chunks.as_mut_slice();
+            let mut target_rest = target_chunks.as_mut_slice();
+            for staged in batch_items.drain(..) {
+                let cluster_offset = cluster_descs.len() as u64;
+                cluster_descs.extend_from_slice(&staged.cluster_descs);
+                let p_len = staged.n_chunks * staged.state_count;
+                let t_len = staged.n_chunks * 2;
+                let (p_dst, p_tail) = panel_rest.split_at_mut(p_len);
+                panel_rest = p_tail;
+                let (t_dst, t_tail) = target_rest.split_at_mut(t_len);
+                target_rest = t_tail;
+                pack_jobs.push((
+                    BitmapPackJob {
+                        donor_bits: staged.donor_bits,
+                        target0_bits: staged.target0_bits,
+                        target1_bits: staged.target1_bits,
+                        target0_start: staged.target0_start,
+                        target1_start: staged.target1_start,
+                        marker_count: staged.marker_count,
+                        state_count: staged.state_count,
+                        n_chunks: staged.n_chunks,
+                    },
+                    p_dst,
+                    t_dst,
+                ));
+                sample_descs.push(crate::bed2bit_gpu::ImpPhaseBaumSampleDesc {
+                    cluster_offset,
+                    panel_chunk_offset: panel_chunk_offset as u64,
+                    target_chunk_offset: target_chunk_offset as u64,
+                    beta_cache_offset: 0,
+                    out_event_offset: out_event_offset as u64,
+                    cluster_count: staged.clusters.len() as u32,
+                    state_count: staged.state_count as u32,
+                    event_count: staged.event_count as u32,
+                    n_chunks: staged.n_chunks as u32,
+                    flags: u32::from(staged.single_track),
+                    _pad0: 0,
+                });
+                panel_chunk_offset += p_len;
+                target_chunk_offset += t_len;
+                prepared.push(PreparedGpuPhaseSample {
+                    input_index: staged.input_index,
+                    sample: staged.sample,
+                    clusters: staged.clusters,
+                    slots: staged.slots,
+                    out_event_offset,
+                });
+                out_event_offset += staged.event_count;
+            }
+
+            if let Some(pool) = pool {
+                use rayon::prelude::*;
+                pool.install(|| {
+                    pack_jobs.par_iter_mut().for_each(|(job, p_dst, t_dst)| {
+                        pack_panel_chunks_tiled(
+                            job.donor_bits,
+                            job.state_count,
+                            job.marker_count,
+                            job.n_chunks,
+                            p_dst,
+                        );
+                        pack_target_chunks(
+                            job.target0_bits,
+                            job.target1_bits,
+                            job.target0_start,
+                            job.target1_start,
+                            job.marker_count,
+                            job.n_chunks,
+                            t_dst,
+                        );
+                    });
+                });
+            } else {
+                for (job, p_dst, t_dst) in pack_jobs.iter_mut() {
+                    pack_panel_chunks_tiled(
+                        job.donor_bits,
+                        job.state_count,
+                        job.marker_count,
+                        job.n_chunks,
+                        p_dst,
+                    );
+                    pack_target_chunks(
+                        job.target0_bits,
+                        job.target1_bits,
+                        job.target0_start,
+                        job.target1_start,
+                        job.marker_count,
+                        job.n_chunks,
+                        t_dst,
+                    );
+                }
+            }
+        }
+
+        prep_elapsed_ns =
+            prep_elapsed_ns.saturating_add(pack_started.elapsed().as_nanos() as u64);
+
+        flush_gpu_phase_batch(
+            ctx,
+            input,
+            snapshot,
+            &sample_descs,
+            &cluster_descs,
+            &panel_chunks,
+            &target_chunks,
+            total_out_events,
+            &prepared,
+            pool,
+            &mut results,
+        )?;
+    }
+    GPU_PB_PREP_NANOS.fetch_add(prep_elapsed_ns, DetailOrdering::Relaxed);
+    Ok(results)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_update_samples_batch_gpu(
+    input: &PhaseWindow,
+    snapshot: &PhasedWindow,
+    samples: &[PhaseBaumGpuSampleInput<'_>],
+    any_unphased_heterozygote: bool,
+    packed_target: Option<&PackedHaplotypes>,
+    transition_factors: &[f32],
+    config: &HMMConfig,
+    pool: Option<&rayon::ThreadPool>,
+) -> Vec<Option<JointPhaseUpdate>> {
+    if !imp_phase_gpu_enabled() || samples.is_empty() {
+        return (0..samples.len()).map(|_| None).collect();
+    }
+    let Ok(ctx) = crate::bed2bit_gpu::Bed2BitGpuContext::global() else {
+        return (0..samples.len()).map(|_| None).collect();
+    };
+    let budget_bytes =
+        usize::try_from((ctx.gpu_budget_bytes() / 2).max(16 * 1024 * 1024)).unwrap_or(usize::MAX);
+    match try_update_samples_batch_gpu_inner(
+        &ctx,
+        input,
+        snapshot,
+        samples,
+        any_unphased_heterozygote,
+        packed_target,
+        transition_factors,
+        config,
+        budget_bytes,
+        pool,
+    ) {
+        Ok(results) => results,
+        Err(err) => {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::bed2bit_gpu::emit_native_notice(
+                    "warn",
+                    &format!("GPU PhaseBaum batch failed ({err}); falling back to CPU"),
+                );
+            }
+            (0..samples.len()).map(|_| None).collect()
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn update_sample_pair_impl(
     input: &PhaseWindow,
@@ -8439,6 +9280,274 @@ mod tests {
             drop(full_ws1);
             drop(ckpt_ws0);
             drop(ckpt_ws1);
+        }
+    }
+
+    #[test]
+    fn gpu_phase_baum_batch_matches_cpu() {
+        let strict = std::env::var("JX_IMP_GPU_STRICT_TEST")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let ctx = match crate::bed2bit_gpu::Bed2BitGpuContext::global() {
+            Ok(ctx) if matches!(ctx.backend_tag(), "cuda" | "metal") => ctx,
+            Ok(ctx) => {
+                if strict {
+                    panic!(
+                        "JX_IMP_GPU_STRICT_TEST=1 but unsupported GPU backend: {}",
+                        ctx.backend_tag()
+                    );
+                }
+                return;
+            }
+            Err(err) => {
+                if strict {
+                    panic!("JX_IMP_GPU_STRICT_TEST=1 but Metal/CUDA backend unavailable: {err}");
+                }
+                return;
+            }
+        };
+
+        const MARKERS: usize = 160;
+        for &states in &[73usize, 280usize] {
+            for &three_track in &[true, false] {
+                let mut rows = Vec::with_capacity(MARKERS);
+                let mut masked0 = vec![0u64; MARKERS.div_ceil(64)];
+                let mut masked1 = vec![0u64; MARKERS.div_ceil(64)];
+                for m in 0..MARKERS {
+                    let call0 = if !three_track {
+                        if m % 17 == 5 {
+                            DiploidCall { alleles: [None, None], phased: false }
+                        } else if m % 2 == 0 {
+                            DiploidCall { alleles: [Some(0), Some(0)], phased: true }
+                        } else {
+                            DiploidCall { alleles: [Some(1), Some(1)], phased: true }
+                        }
+                    } else if m % 19 == 4 {
+                        DiploidCall { alleles: [None, None], phased: false }
+                    } else if m % 19 == 11 {
+                        DiploidCall { alleles: [Some(0), None], phased: false }
+                    } else if m % 7 == 2 {
+                        DiploidCall { alleles: [Some(0), Some(1)], phased: false }
+                    } else if m % 7 == 5 {
+                        DiploidCall { alleles: [Some(1), Some(0)], phased: true }
+                    } else if m % 2 == 0 {
+                        DiploidCall { alleles: [Some(0), Some(0)], phased: true }
+                    } else {
+                        DiploidCall { alleles: [Some(1), Some(1)], phased: true }
+                    };
+                    let call1 = if !three_track {
+                        if m % 13 == 3 {
+                            DiploidCall { alleles: [None, None], phased: false }
+                        } else if m % 3 == 0 {
+                            DiploidCall { alleles: [Some(1), Some(1)], phased: true }
+                        } else {
+                            DiploidCall { alleles: [Some(0), Some(0)], phased: true }
+                        }
+                    } else if m % 23 == 6 {
+                        DiploidCall { alleles: [None, None], phased: false }
+                    } else if m % 23 == 14 {
+                        DiploidCall { alleles: [None, Some(1)], phased: true }
+                    } else if m % 9 == 1 {
+                        DiploidCall { alleles: [Some(1), Some(0)], phased: false }
+                    } else if m % 9 == 4 {
+                        DiploidCall { alleles: [Some(0), Some(1)], phased: true }
+                    } else if m % 3 == 0 {
+                        DiploidCall { alleles: [Some(1), Some(1)], phased: true }
+                    } else {
+                        DiploidCall { alleles: [Some(0), Some(0)], phased: true }
+                    };
+                    if three_track && m >= MARKERS - 12 && call0.alleles == [Some(0), Some(1)] && !call0.phased {
+                        masked0[m / 64] |= 1u64 << (m % 64);
+                    }
+                    if three_track && m >= MARKERS - 12 && call1.alleles == [Some(1), Some(0)] && !call1.phased {
+                        masked1[m / 64] |= 1u64 << (m % 64);
+                    }
+                    rows.push(crate::imp::types::VariantRow {
+                        meta: VariantMeta {
+                            chrom: "1".to_owned(),
+                            pos: (m as u64 + 1) * 1000,
+                            id: format!("m{m}"),
+                            ref_allele: "A".to_owned(),
+                            alt_alleles: vec!["G".to_owned()],
+                        },
+                        calls: DiploidCalls::from_calls(vec![call0, call1]),
+                    });
+                }
+                let input = PhaseWindow {
+                    chrom: "1".to_owned(),
+                    index: 0,
+                    rows,
+                    cm_positions: (0..MARKERS).map(|m| m as f64 * 0.015).collect(),
+                    incoming_overlap_len: 0,
+                    emit_start: 0,
+                    emit_end: MARKERS,
+                };
+                let snapshot = PhasedWindow {
+                    chrom: input.chrom.clone(),
+                    index: input.index,
+                    rows: input
+                        .rows
+                        .iter()
+                        .map(|row| PhasedRow {
+                            meta: row.meta.clone(),
+                            calls: DiploidCalls::from_calls(
+                                row.calls
+                                    .iter()
+                                    .map(|call| DiploidCall {
+                                        alleles: call.alleles.map(|a| a.or(Some(0))),
+                                        phased: true,
+                                    })
+                                    .collect(),
+                            ),
+                            dosage: None,
+                            ap1: None,
+                            ap2: None,
+                            gp: None,
+                            info_af: None,
+                            info_dr2: None,
+                            imputed: false,
+                        })
+                        .collect(),
+                    emit_start: 0,
+                    emit_end: MARKERS,
+                };
+                let packed_target = PackedHaplotypes::complete_biallelic_state_major(&snapshot)
+                    .unwrap()
+                    .unwrap();
+
+                let make_panel = |seed_offset: usize| {
+                    let mut haplotypes =
+                        PackedHaplotypes::empty_state_major(states, MARKERS, 1).unwrap();
+                    for m in 0..MARKERS {
+                        for s in 0..states {
+                            let v = ((m * 131 + (s + seed_offset * 17) * 977) ^ (m >> 2)) % 5;
+                            let allele = u16::from(v == 0 || v == 3);
+                            haplotypes.set_allele(m, s, Some(allele)).unwrap();
+                        }
+                    }
+                    haplotypes.mark_complete();
+                    CompositePanel {
+                        haplotypes,
+                        source_samples: vec![2; states],
+                        marker_indices: (0..MARKERS).collect(),
+                        allele_counts: vec![2; MARKERS],
+                    }
+                };
+                let panel0 = make_panel(0);
+                let panel1 = make_panel(1);
+                let template0 = build_cluster_template(&input, 0).unwrap();
+                let template1 = build_cluster_template(&input, 1).unwrap();
+                let finished = vec![0u64; MARKERS.div_ceil(64)];
+                let config = HMMConfig {
+                    ne: 1_000,
+                    recombination_intensity: 5.0,
+                    err: 0.01,
+                    em: false,
+                    burnin: 1,
+                    iterations: 1,
+                    initial_lr: 100_000.0,
+                    phase_states: states,
+                    haplotype_count: 16,
+                };
+                let transition_factors = marker_no_recombination_probabilities(
+                    &input.cm_positions,
+                    config.recombination_intensity,
+                )
+                .unwrap();
+
+                let mut cpu_ws0 = PhaseBaumWorkspace::default();
+                let mut cpu_ws1 = PhaseBaumWorkspace::default();
+                let (cpu0, cpu1) = super::update_sample_pair_impl_with_budget(
+                    &input,
+                    &snapshot,
+                    0,
+                    1,
+                    &template0,
+                    &template1,
+                    &finished,
+                    &finished,
+                    three_track,
+                    &masked0,
+                    &masked1,
+                    &panel0,
+                    &panel1,
+                    Some(&packed_target),
+                    &transition_factors,
+                    &config,
+                    &mut cpu_ws0,
+                    &mut cpu_ws1,
+                    true,
+                    None,
+                )
+                .unwrap();
+
+                let gpu_inputs = [
+                    super::PhaseBaumGpuSampleInput {
+                        sample: 0,
+                        cluster_template: &template0,
+                        finished: &finished,
+                        masked_heterozygotes: &masked0,
+                        panel: &panel0,
+                    },
+                    super::PhaseBaumGpuSampleInput {
+                        sample: 1,
+                        cluster_template: &template1,
+                        finished: &finished,
+                        masked_heterozygotes: &masked1,
+                        panel: &panel1,
+                    },
+                ];
+                let gpu_results = super::try_update_samples_batch_gpu_inner(
+                    &ctx,
+                    &input,
+                    &snapshot,
+                    &gpu_inputs,
+                    three_track,
+                    Some(&packed_target),
+                    &transition_factors,
+                    &config,
+                    64 * 1024 * 1024,
+                    None,
+                )
+                .expect("GPU PhaseBaum batch failed");
+                assert_eq!(gpu_results.len(), 2);
+                let gpu0 = gpu_results[0].as_ref().expect("sample 0 GPU result missing");
+                let gpu1 = gpu_results[1].as_ref().expect("sample 1 GPU result missing");
+
+                for (idx, (cpu, gpu)) in [(&cpu0, gpu0), (&cpu1, gpu1)].into_iter().enumerate() {
+                    assert_eq!(
+                        gpu.changes, cpu.changes,
+                        "changes mismatch for sample={idx} states={states} three_track={three_track}"
+                    );
+                    assert_eq!(
+                        gpu.phase_swap_count, cpu.phase_swap_count,
+                        "phase_swap_count mismatch for sample={idx} states={states} three_track={three_track}"
+                    );
+                    assert_eq!(
+                        gpu.unphased_heterozygote_count, cpu.unphased_heterozygote_count,
+                        "unphased_het_count mismatch for sample={idx} states={states} three_track={three_track}"
+                    );
+                    assert_eq!(gpu.phase_confidences.len(), cpu.phase_confidences.len());
+                    for ((m_g, c_g), (m_c, c_c)) in
+                        gpu.phase_confidences.iter().zip(&cpu.phase_confidences)
+                    {
+                        assert_eq!(m_g, m_c);
+                        if c_c.is_infinite() {
+                            assert!(
+                                c_g.is_infinite(),
+                                "expected inf confidence at marker={m_c}, got {c_g}"
+                            );
+                        } else {
+                            let diff = (c_g - c_c).abs();
+                            let tol = 1e-4f64.max(c_c.abs() * 1e-4);
+                            assert!(
+                                diff <= tol,
+                                "confidence mismatch at sample={idx} marker={m_c} states={states}: gpu={c_g} cpu={c_c} diff={diff}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

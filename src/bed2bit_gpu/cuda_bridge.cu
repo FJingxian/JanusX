@@ -4616,6 +4616,532 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
     }
 }
 
+struct ImpPhaseBaumSampleDesc {
+    uint64_t cluster_offset;
+    uint64_t panel_chunk_offset;
+    uint64_t target_chunk_offset;
+    uint64_t beta_cache_offset;
+    uint64_t out_event_offset;
+    uint32_t cluster_count;
+    uint32_t state_count;
+    uint32_t event_count;
+    uint32_t n_chunks;
+    uint32_t flags;
+    uint32_t _pad0;
+};
+
+struct ImpPhaseBaumClusterDesc {
+    float switch_prob;
+    float match_prob;
+    float mismatch_prob;
+    uint32_t marker_start;
+    uint32_t marker_end;
+    uint32_t event_slot;
+    uint32_t kind;
+    uint32_t _pad0;
+};
+
+struct ImpPhaseBaumEventOut {
+    float v0;
+    float v1;
+    float v2;
+    float v3;
+    uint32_t swap_flag;
+    uint32_t _pad0;
+};
+
+__device__ __forceinline__ float imp_cuda_pb_reduce_sum_f32(float v, float* red_buf) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, offset);
+    }
+    if (lane == 0u) {
+        red_buf[warp] = v;
+    }
+    __syncthreads();
+    float total = 0.0f;
+    for (uint32_t w = 0u; w < 4u; ++w) {
+        total += red_buf[w];
+    }
+    __syncthreads();
+    return total;
+}
+
+__device__ __forceinline__ float2 imp_cuda_pb_reduce_sum_f32x2(float2 v, float2* red_buf) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v.x += __shfl_down_sync(0xFFFFFFFFu, v.x, offset);
+        v.y += __shfl_down_sync(0xFFFFFFFFu, v.y, offset);
+    }
+    if (lane == 0u) {
+        red_buf[warp] = v;
+    }
+    __syncthreads();
+    float2 total = make_float2(0.0f, 0.0f);
+    for (uint32_t w = 0u; w < 4u; ++w) {
+        total.x += red_buf[w].x;
+        total.y += red_buf[w].y;
+    }
+    __syncthreads();
+    return total;
+}
+
+__device__ __forceinline__ bool imp_cuda_pb_hom_mismatch(
+    const uint64_t* __restrict__ panel_chunks,
+    const uint64_t* __restrict__ target_chunks,
+    uint64_t panel_base,
+    uint64_t target0_base,
+    uint32_t S,
+    uint32_t s,
+    uint32_t start,
+    uint32_t end
+) {
+    const uint32_t first_ch = start >> 6;
+    const uint32_t last_ch = (end - 1u) >> 6;
+    for (uint32_t ch = first_ch; ch <= last_ch; ++ch) {
+        const uint32_t lo = (ch == first_ch) ? (start & 63u) : 0u;
+        const uint32_t hi = (ch == last_ch) ? (((end - 1u) & 63u) + 1u) : 64u;
+        const uint32_t cnt = hi - lo;
+        const uint64_t mask = (cnt == 64u) ? ~0ull : (((1ull << cnt) - 1ull) << lo);
+        const uint64_t d = panel_chunks[panel_base + static_cast<uint64_t>(ch) * static_cast<uint64_t>(S) + static_cast<uint64_t>(s)];
+        const uint64_t t0 = target_chunks[target0_base + static_cast<uint64_t>(ch)];
+        if (((d ^ t0) & mask) != 0ull) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Lightweight 1-track PhaseBaum (Homozygous + Missing) with direct 1-bit panel bitmap.
+__global__ void imp_phase_baum_single_track_f32_kernel(
+    const ImpPhaseBaumSampleDesc* __restrict__ samples,
+    const ImpPhaseBaumClusterDesc* __restrict__ clusters,
+    const uint64_t* __restrict__ panel_chunks,
+    const uint64_t* __restrict__ target_chunks,
+    const uint32_t* __restrict__ sample_indices,
+    float* __restrict__ beta_cache,
+    ImpPhaseBaumEventOut* __restrict__ out_events,
+    uint32_t count,
+    uint32_t index_offset
+) {
+    const uint32_t gid = blockIdx.x;
+    if (gid >= count) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t sample_idx = sample_indices[index_offset + gid];
+    const ImpPhaseBaumSampleDesc desc = samples[sample_idx];
+    const uint32_t S = desc.state_count;
+    const uint32_t C = desc.cluster_count;
+    if (S < 2u || S > 1024u || C == 0u) return;
+    const float inv_s = 1.0f / static_cast<float>(S);
+
+    __shared__ float red_buf1[4];
+    __shared__ float2 red_buf2[4];
+
+    float b0[8];
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        uint32_t s = tid + k * 128u;
+        if (s >= S) break;
+        b0[k] = inv_s;
+    }
+
+    // 1. Exact single-track Backward pass.
+    for (int ci = static_cast<int>(C) - 1; ci >= 0; --ci) {
+        const uint32_t c = static_cast<uint32_t>(ci);
+        const ImpPhaseBaumClusterDesc cl = clusters[desc.cluster_offset + static_cast<uint64_t>(c)];
+        if (cl.event_slot != 0xFFFFFFFFu) {
+            const uint64_t dst = desc.beta_cache_offset + static_cast<uint64_t>(cl.event_slot) * static_cast<uint64_t>(S);
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                uint32_t s = tid + k * 128u;
+                if (s >= S) break;
+                beta_cache[dst + static_cast<uint64_t>(s)] = b0[k];
+            }
+        }
+        if (c > 0u) {
+            const float ps = cl.switch_prob;
+            const float shift = ps * inv_s;
+            const float match_p = cl.match_prob;
+            const float mismatch_p = cl.mismatch_prob;
+            float s0 = 0.0f;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                uint32_t s = tid + k * 128u;
+                if (s >= S) break;
+                float em = match_p;
+                if (cl.kind == 0u) {
+                    bool mm = imp_cuda_pb_hom_mismatch(
+                        panel_chunks, target_chunks, desc.panel_chunk_offset,
+                        desc.target_chunk_offset, S, s, cl.marker_start, cl.marker_end);
+                    em = mm ? mismatch_p : match_p;
+                }
+                b0[k] *= em;
+                s0 += b0[k];
+            }
+            const float sum0 = imp_cuda_pb_reduce_sum_f32(s0, red_buf1);
+            const float sc0 = (1.0f - ps) / sum0;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                uint32_t s = tid + k * 128u;
+                if (s >= S) break;
+                b0[k] = sc0 * b0[k] + shift;
+            }
+        }
+    }
+    __syncthreads();
+
+    // 2. Exact single-track Forward pass (reuse b0 registers as a0).
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        uint32_t s = tid + k * 128u;
+        if (s >= S) break;
+        b0[k] = inv_s;
+    }
+    float fsum0 = 1.0f;
+    for (uint32_t c = 0u; c < C; ++c) {
+        const ImpPhaseBaumClusterDesc cl = clusters[desc.cluster_offset + static_cast<uint64_t>(c)];
+        const float ps = cl.switch_prob;
+        const float shift = ps * inv_s;
+        const float match_p = cl.match_prob;
+        const float mismatch_p = cl.mismatch_prob;
+        const float sc0 = (1.0f - ps) / fsum0;
+        float s0 = 0.0f;
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            uint32_t s = tid + k * 128u;
+            if (s >= S) break;
+            float em = match_p;
+            if (cl.kind == 0u) {
+                bool mm = imp_cuda_pb_hom_mismatch(
+                    panel_chunks, target_chunks, desc.panel_chunk_offset,
+                    desc.target_chunk_offset, S, s, cl.marker_start, cl.marker_end);
+                em = mm ? mismatch_p : match_p;
+            }
+            float v = em * (sc0 * b0[k] + shift);
+            b0[k] = v;
+            s0 += v;
+        }
+        fsum0 = imp_cuda_pb_reduce_sum_f32(s0, red_buf1);
+
+        if (cl.kind == 4u && cl.event_slot != 0xFFFFFFFFu) {
+            const uint64_t b_base = desc.beta_cache_offset + static_cast<uint64_t>(cl.event_slot) * static_cast<uint64_t>(S);
+            const uint32_t ch = cl.marker_start >> 6;
+            const uint32_t bit = cl.marker_start & 63u;
+            const uint64_t row_base = desc.panel_chunk_offset + static_cast<uint64_t>(ch) * static_cast<uint64_t>(S);
+            float p0 = 0.0f, p1 = 0.0f;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                uint32_t s = tid + k * 128u;
+                if (s >= S) break;
+                float m0 = b0[k] * beta_cache[b_base + static_cast<uint64_t>(s)];
+                if (m0 > 0.0f && isfinite(m0)) {
+                    uint32_t da = static_cast<uint32_t>((panel_chunks[row_base + static_cast<uint64_t>(s)] >> bit) & 1ull);
+                    if (da == 0u) p0 += m0;
+                    else p1 += m0;
+                }
+            }
+            const float2 tot = imp_cuda_pb_reduce_sum_f32x2(make_float2(p0, p1), red_buf2);
+            if (tid == 0u) {
+                ImpPhaseBaumEventOut ev;
+                ev.v0 = tot.x;
+                ev.v1 = tot.y;
+                ev.v2 = tot.x;
+                ev.v3 = tot.y;
+                ev.swap_flag = 0u;
+                ev._pad0 = 0u;
+                out_events[desc.out_event_offset + static_cast<uint64_t>(cl.event_slot)] = ev;
+            }
+        }
+    }
+}
+
+// Exact 3-track event-coded PhaseBaum with direct 1-bit panel bitmap and compressed registers.
+__global__ void imp_phase_baum_three_track_f32_kernel(
+    const ImpPhaseBaumSampleDesc* __restrict__ samples,
+    const ImpPhaseBaumClusterDesc* __restrict__ clusters,
+    const uint64_t* __restrict__ panel_chunks,
+    const uint64_t* __restrict__ target_chunks,
+    const uint32_t* __restrict__ sample_indices,
+    float* __restrict__ beta_cache,
+    ImpPhaseBaumEventOut* __restrict__ out_events,
+    uint32_t count,
+    uint32_t index_offset
+) {
+    const uint32_t gid = blockIdx.x;
+    if (gid >= count) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t sample_idx = sample_indices[index_offset + gid];
+    const ImpPhaseBaumSampleDesc desc = samples[sample_idx];
+    const uint32_t S = desc.state_count;
+    const uint32_t C = desc.cluster_count;
+    if (S < 2u || S > 1024u || C == 0u) return;
+    const float inv_s = 1.0f / static_cast<float>(S);
+    const uint64_t target0_base = desc.target_chunk_offset;
+    const uint64_t target1_base = desc.target_chunk_offset + static_cast<uint64_t>(desc.n_chunks);
+
+    __shared__ float4 red_buf4[4];
+
+    float b0[8];
+    float b1[8];
+    float b2[8];
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        uint32_t s = tid + k * 128u;
+        if (s >= S) break;
+        b0[k] = inv_s;
+        b1[k] = inv_s;
+        b2[k] = inv_s;
+    }
+
+    // 1. Exact 3-track Backward pass (in-place b0/b1/b2, zero ev0/ev1/ev2 register bloat).
+    for (int ci = static_cast<int>(C) - 1; ci >= 0; --ci) {
+        const uint32_t c = static_cast<uint32_t>(ci);
+        const ImpPhaseBaumClusterDesc cl = clusters[desc.cluster_offset + static_cast<uint64_t>(c)];
+        const uint32_t kind = cl.kind;
+        const bool is_unphased = (kind == 2u);
+        const bool next_is_unphased =
+            (c + 1u < C) && (clusters[desc.cluster_offset + static_cast<uint64_t>(c + 1u)].kind == 2u);
+        const float ps = cl.switch_prob;
+        const float shift = ps * inv_s;
+        const float match_p = cl.match_prob;
+        const float mismatch_p = cl.mismatch_prob;
+
+        if (is_unphased) {
+            const uint32_t ch = cl.marker_start >> 6;
+            const uint32_t bit = cl.marker_start & 63u;
+            const uint64_t row_base = desc.panel_chunk_offset + static_cast<uint64_t>(ch) * static_cast<uint64_t>(S);
+            const uint32_t a0_t = static_cast<uint32_t>((target_chunks[target0_base + static_cast<uint64_t>(ch)] >> bit) & 1ull);
+            const uint32_t a1_t = static_cast<uint32_t>((target_chunks[target1_base + static_cast<uint64_t>(ch)] >> bit) & 1ull);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                uint32_t s = tid + k * 128u;
+                if (s >= S) break;
+                float in0 = b0[k];
+                float in1 = next_is_unphased ? in0 : b1[k];
+                float in2 = next_is_unphased ? in0 : b2[k];
+                uint32_t da = static_cast<uint32_t>((panel_chunks[row_base + static_cast<uint64_t>(s)] >> bit) & 1ull);
+                float em1 = (da == a0_t) ? match_p : mismatch_p;
+                float em2 = (da == a1_t) ? match_p : mismatch_p;
+                b0[k] = in0 * match_p;
+                b1[k] = in1 * em1;
+                b2[k] = in2 * em2;
+                s0 += b0[k];
+                s1 += b1[k];
+                s2 += b2[k];
+            }
+            const float4 sums = imp_cuda_block_reduce_sum_f32x4(make_float4(s0, s1, s2, 0.0f), red_buf4);
+            const float sc0 = (1.0f - ps) / sums.x;
+            const float sc1 = (1.0f - ps) / sums.y;
+            const float sc2 = (1.0f - ps) / sums.z;
+            const uint64_t dst = desc.beta_cache_offset + static_cast<uint64_t>(cl.event_slot) * 2ull * static_cast<uint64_t>(S);
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                uint32_t s = tid + k * 128u;
+                if (s >= S) break;
+                b0[k] = sc0 * b0[k] + shift;
+                b1[k] = sc1 * b1[k] + shift;
+                b2[k] = sc2 * b2[k] + shift;
+                if (cl.event_slot != 0xFFFFFFFFu) {
+                    beta_cache[dst + static_cast<uint64_t>(s)] = b1[k];
+                    beta_cache[dst + static_cast<uint64_t>(S) + static_cast<uint64_t>(s)] = b2[k];
+                }
+            }
+        } else {
+            if (cl.event_slot != 0xFFFFFFFFu) {
+                const uint64_t dst = desc.beta_cache_offset + static_cast<uint64_t>(cl.event_slot) * 2ull * static_cast<uint64_t>(S);
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    uint32_t s = tid + k * 128u;
+                    if (s >= S) break;
+                    beta_cache[dst + static_cast<uint64_t>(s)] = b1[k];
+                    beta_cache[dst + static_cast<uint64_t>(S) + static_cast<uint64_t>(s)] = b2[k];
+                }
+            }
+            if (next_is_unphased) {
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    uint32_t s = tid + k * 128u;
+                    if (s >= S) break;
+                    b1[k] = b0[k];
+                    b2[k] = b0[k];
+                }
+            }
+            if (c > 0u) {
+                const uint32_t ch = cl.marker_start >> 6;
+                const uint32_t bit = cl.marker_start & 63u;
+                const uint64_t row_base = desc.panel_chunk_offset + static_cast<uint64_t>(ch) * static_cast<uint64_t>(S);
+                const uint32_t a0_t = (kind == 1u) ? static_cast<uint32_t>((target_chunks[target0_base + static_cast<uint64_t>(ch)] >> bit) & 1ull) : 0u;
+                const uint32_t a1_t = (kind == 1u) ? static_cast<uint32_t>((target_chunks[target1_base + static_cast<uint64_t>(ch)] >> bit) & 1ull) : 0u;
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    uint32_t s = tid + k * 128u;
+                    if (s >= S) break;
+                    float em0 = match_p;
+                    float em1 = match_p;
+                    float em2 = match_p;
+                    if (kind == 0u) {
+                        bool mm = imp_cuda_pb_hom_mismatch(
+                            panel_chunks, target_chunks, desc.panel_chunk_offset,
+                            target0_base, S, s, cl.marker_start, cl.marker_end);
+                        float em = mm ? mismatch_p : match_p;
+                        em0 = em;
+                        em1 = em;
+                        em2 = em;
+                    } else if (kind == 1u) {
+                        uint32_t da = static_cast<uint32_t>((panel_chunks[row_base + static_cast<uint64_t>(s)] >> bit) & 1ull);
+                        em1 = (da == a0_t) ? match_p : mismatch_p;
+                        em2 = (da == a1_t) ? match_p : mismatch_p;
+                    }
+                    b0[k] *= em0;
+                    b1[k] *= em1;
+                    b2[k] *= em2;
+                    s0 += b0[k];
+                    s1 += b1[k];
+                    s2 += b2[k];
+                }
+                const float4 sums = imp_cuda_block_reduce_sum_f32x4(make_float4(s0, s1, s2, 0.0f), red_buf4);
+                const float sc0 = (1.0f - ps) / sums.x;
+                const float sc1 = (1.0f - ps) / sums.y;
+                const float sc2 = (1.0f - ps) / sums.z;
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    uint32_t s = tid + k * 128u;
+                    if (s >= S) break;
+                    b0[k] = sc0 * b0[k] + shift;
+                    b1[k] = sc1 * b1[k] + shift;
+                    b2[k] = sc2 * b2[k] + shift;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // 2. Exact 3-track Forward pass (reuse b0/b1/b2 registers as a0/a1/a2).
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        uint32_t s = tid + k * 128u;
+        if (s >= S) break;
+        b0[k] = inv_s;
+        b1[k] = inv_s;
+        b2[k] = inv_s;
+    }
+    float fsum0 = 1.0f;
+    float fsum1 = 1.0f;
+    float fsum2 = 1.0f;
+    bool swap_haps = false;
+
+    for (uint32_t c = 0u; c < C; ++c) {
+        const ImpPhaseBaumClusterDesc cl = clusters[desc.cluster_offset + static_cast<uint64_t>(c)];
+        const uint32_t kind = cl.kind;
+        const float ps = cl.switch_prob;
+        const float shift = ps * inv_s;
+        const float match_p = cl.match_prob;
+        const float mismatch_p = cl.mismatch_prob;
+
+        if (kind == 2u && cl.event_slot != 0xFFFFFFFFu) {
+            const uint64_t b_base = desc.beta_cache_offset + static_cast<uint64_t>(cl.event_slot) * 2ull * static_cast<uint64_t>(S);
+            float f0b0 = 0.0f, f0b1 = 0.0f, f1b0 = 0.0f, f1b1 = 0.0f;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                uint32_t s = tid + k * 128u;
+                if (s >= S) break;
+                float bt0 = beta_cache[b_base + static_cast<uint64_t>(s)];
+                float bt1 = beta_cache[b_base + static_cast<uint64_t>(S) + static_cast<uint64_t>(s)];
+                f0b0 += b1[k] * bt0;
+                f0b1 += b1[k] * bt1;
+                f1b0 += b2[k] * bt0;
+                f1b1 += b2[k] * bt1;
+            }
+            const float4 dots = imp_cuda_block_reduce_sum_f32x4(make_float4(f0b0, f0b1, f1b0, f1b1), red_buf4);
+            const float no_swap = dots.x * dots.w;
+            const float swap_val = dots.y * dots.z;
+            swap_haps = (swap_val > no_swap);
+            if (tid == 0u) {
+                ImpPhaseBaumEventOut ev;
+                ev.v0 = no_swap;
+                ev.v1 = swap_val;
+                ev.v2 = 0.0f;
+                ev.v3 = 0.0f;
+                ev.swap_flag = swap_haps ? 1u : 0u;
+                ev._pad0 = 0u;
+                out_events[desc.out_event_offset + static_cast<uint64_t>(cl.event_slot)] = ev;
+            }
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                uint32_t s = tid + k * 128u;
+                if (s >= S) break;
+                b1[k] = b0[k];
+                b2[k] = b0[k];
+            }
+            fsum1 = fsum0;
+            fsum2 = fsum0;
+        }
+
+        const float sc0 = (1.0f - ps) / fsum0;
+        const float sc1 = (1.0f - ps) / fsum1;
+        const float sc2 = (1.0f - ps) / fsum2;
+        const uint32_t ch = cl.marker_start >> 6;
+        const uint32_t bit = cl.marker_start & 63u;
+        const uint64_t row_base = desc.panel_chunk_offset + static_cast<uint64_t>(ch) * static_cast<uint64_t>(S);
+        const uint32_t raw_a0 = (kind == 1u || kind == 2u) ? static_cast<uint32_t>((target_chunks[target0_base + static_cast<uint64_t>(ch)] >> bit) & 1ull) : 0u;
+        const uint32_t raw_a1 = (kind == 1u || kind == 2u) ? static_cast<uint32_t>((target_chunks[target1_base + static_cast<uint64_t>(ch)] >> bit) & 1ull) : 0u;
+        const uint32_t a0_t = swap_haps ? raw_a1 : raw_a0;
+        const uint32_t a1_t = swap_haps ? raw_a0 : raw_a1;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            uint32_t s = tid + k * 128u;
+            if (s >= S) break;
+            float em0 = match_p;
+            float em1 = match_p;
+            float em2 = match_p;
+            if (kind == 0u) {
+                bool mm = imp_cuda_pb_hom_mismatch(
+                    panel_chunks, target_chunks, desc.panel_chunk_offset,
+                    target0_base, S, s, cl.marker_start, cl.marker_end);
+                float em = mm ? mismatch_p : match_p;
+                em0 = em;
+                em1 = em;
+                em2 = em;
+            } else if (kind == 1u || kind == 2u) {
+                uint32_t da = static_cast<uint32_t>((panel_chunks[row_base + static_cast<uint64_t>(s)] >> bit) & 1ull);
+                em1 = (da == a0_t) ? match_p : mismatch_p;
+                em2 = (da == a1_t) ? match_p : mismatch_p;
+            }
+            b0[k] = em0 * (sc0 * b0[k] + shift);
+            b1[k] = em1 * (sc1 * b1[k] + shift);
+            b2[k] = em2 * (sc2 * b2[k] + shift);
+            s0 += b0[k];
+            s1 += b1[k];
+            s2 += b2[k];
+        }
+        const float4 sums = imp_cuda_block_reduce_sum_f32x4(make_float4(s0, s1, s2, 0.0f), red_buf4);
+        fsum0 = sums.x;
+        fsum1 = sums.y;
+        fsum2 = sums.z;
+
+        if ((kind == 3u || kind == 4u) && cl.event_slot != 0xFFFFFFFFu) {
+            const uint64_t b_base = desc.beta_cache_offset + static_cast<uint64_t>(cl.event_slot) * 2ull * static_cast<uint64_t>(S);
+            float p0_0 = 0.0f, p0_1 = 0.0f, p1_0 = 0.0f, p1_1 = 0.0f;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                uint32_t s = tid + k * 128u;
+                if (s >= S) break;
+                float bt0 = beta_cache[b_base + static_cast<uint64_t>(s)];
+                float bt1 = beta_cache[b_base + static_cast<uint64_t>(S) + static_cast<uint64_t>(s)];
+                float b_for_0 = swap_haps ? bt1 : bt0;
+                float b_for_1 = swap_haps ? bt0 : bt1;
+                float m0 = b1[k] * b_for_0;
+                float m1 = b2[k] * b_for_1;
+                uint32_t da = static_cast<uint32_t>((panel_chunks[row_base + static_cast<uint64_t>(s)] >> bit) & 1ull);
+                if (da == 0u) {
+                    if (m0 > 0.0f && isfinite(m0)) p0_0 += m0;
+                    if (m1 > 0.0f && isfinite(m1)) p1_0 += m1;
+                } else {
+                    if (m0 > 0.0f && isfinite(m0)) p0_1 += m0;
+                    if (m1 > 0.0f && isfinite(m1)) p1_1 += m1;
+                }
+            }
+            const float4 probs = imp_cuda_block_reduce_sum_f32x4(make_float4(p0_0, p0_1, p1_0, p1_1), red_buf4);
+            if (tid == 0u) {
+                ImpPhaseBaumEventOut ev;
+                ev.v0 = probs.x;
+                ev.v1 = probs.y;
+                ev.v2 = probs.z;
+                ev.v3 = probs.w;
+                ev.swap_flag = swap_haps ? 1u : 0u;
+                ev._pad0 = 0u;
+                out_events[desc.out_event_offset + static_cast<uint64_t>(cl.event_slot)] = ev;
+            }
+        }
+    }
+}
+
 struct JxCudaBed2BitCtx {
     int device_id = 0;
     cudaStream_t stream = nullptr;
@@ -4669,6 +5195,24 @@ struct JxCudaBed2BitCtx {
     size_t cap_imp_em_scratch_fwd = 0;
     void* buf_imp_em_out = nullptr;
     size_t cap_imp_em_out = 0;
+    void* buf_imp_pb_samples = nullptr;
+    size_t cap_imp_pb_samples = 0;
+    void* buf_imp_pb_clusters = nullptr;
+    size_t cap_imp_pb_clusters = 0;
+    void* buf_imp_pb_panel_chunks = nullptr;
+    size_t cap_imp_pb_panel_chunks = 0;
+    void* buf_imp_pb_target_chunks = nullptr;
+    size_t cap_imp_pb_target_chunks = 0;
+    void* buf_imp_pb_indices = nullptr;
+    size_t cap_imp_pb_indices = 0;
+    void* buf_imp_pb_beta = nullptr;
+    size_t cap_imp_pb_beta = 0;
+    void* buf_imp_pb_out = nullptr;
+    size_t cap_imp_pb_out = 0;
+    void* pin_imp_pb_h2d = nullptr;
+    size_t cap_pin_imp_pb_h2d = 0;
+    void* pin_imp_pb_out = nullptr;
+    size_t cap_pin_imp_pb_out = 0;
 
     // One-shot Reduce -> Refine device cache metadata for max6 bitset blocks.
     bool max6_cache_valid = false;
@@ -5479,6 +6023,15 @@ void jx_cuda_bed2bit_destroy(JxCudaBed2BitCtx* ctx) {
     if (ctx->buf_imp_em_ckpt_sum) cudaFree(ctx->buf_imp_em_ckpt_sum);
     if (ctx->buf_imp_em_scratch_fwd) cudaFree(ctx->buf_imp_em_scratch_fwd);
     if (ctx->buf_imp_em_out) cudaFree(ctx->buf_imp_em_out);
+    if (ctx->buf_imp_pb_samples) cudaFree(ctx->buf_imp_pb_samples);
+    if (ctx->buf_imp_pb_clusters) cudaFree(ctx->buf_imp_pb_clusters);
+    if (ctx->buf_imp_pb_panel_chunks) cudaFree(ctx->buf_imp_pb_panel_chunks);
+    if (ctx->buf_imp_pb_target_chunks) cudaFree(ctx->buf_imp_pb_target_chunks);
+    if (ctx->buf_imp_pb_indices) cudaFree(ctx->buf_imp_pb_indices);
+    if (ctx->buf_imp_pb_beta) cudaFree(ctx->buf_imp_pb_beta);
+    if (ctx->buf_imp_pb_out) cudaFree(ctx->buf_imp_pb_out);
+    if (ctx->pin_imp_pb_h2d) cudaFreeHost(ctx->pin_imp_pb_h2d);
+    if (ctx->pin_imp_pb_out) cudaFreeHost(ctx->pin_imp_pb_out);
     if (ctx->cublas) {
         const CublasApi& cublas = load_cublas_api();
         if (cublas.destroy) cublas.destroy(ctx->cublas);
@@ -11269,6 +11822,200 @@ int jx_cuda_bed2bit_imp_em_hmm_tiled_batch(
         out_stats_f64[static_cast<size_t>(t) * 3u + 0u] = m_sum;
         out_stats_f64[static_cast<size_t>(t) * 3u + 1u] = d_sum;
         out_stats_f64[static_cast<size_t>(t) * 3u + 2u] = s_sum;
+    }
+    return 0;
+}
+
+static bool ensure_imp_pb_pinned_buffer(
+    void*& ptr,
+    size_t& cap,
+    size_t needed,
+    unsigned int flags,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (needed <= cap && ptr != nullptr) {
+        return true;
+    }
+    if (ptr != nullptr) {
+        cudaFreeHost(ptr);
+        ptr = nullptr;
+        cap = 0;
+    }
+    size_t alloc_bytes = std::max<size_t>(needed, 4096u);
+    if (!check_cuda(cudaHostAlloc(&ptr, alloc_bytes, flags), "cudaHostAlloc imp_pb", err_buf, err_cap)) {
+        return false;
+    }
+    cap = alloc_bytes;
+    return true;
+}
+
+int jx_cuda_bed2bit_imp_phase_baum_batch(
+    JxCudaBed2BitCtx* ctx,
+    const ImpPhaseBaumSampleDesc* samples,
+    uint32_t sample_count,
+    const ImpPhaseBaumClusterDesc* clusters,
+    size_t clusters_len,
+    const uint64_t* panel_chunks,
+    size_t panel_chunks_len,
+    const uint64_t* target_chunks,
+    size_t target_chunks_len,
+    ImpPhaseBaumEventOut* out_events,
+    size_t out_events_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx) {
+        write_err(err_buf, err_cap, "Null CUDA context for imp_phase_baum_batch");
+        return -1;
+    }
+    if (sample_count == 0u) {
+        return 0;
+    }
+    if (!samples || !clusters || clusters_len == 0u ||
+        !panel_chunks || panel_chunks_len == 0u ||
+        !target_chunks || target_chunks_len == 0u ||
+        (out_events_len > 0u && !out_events)) {
+        write_err(err_buf, err_cap, "Invalid arguments to cuda imp_phase_baum_batch");
+        return -2;
+    }
+
+    std::vector<ImpPhaseBaumSampleDesc> staged_samples(sample_count);
+    std::vector<uint32_t> single_indices;
+    std::vector<uint32_t> three_indices;
+    single_indices.reserve(sample_count);
+    three_indices.reserve(sample_count);
+    uint64_t total_beta_floats = 0ull;
+    for (uint32_t i = 0u; i < sample_count; ++i) {
+        const ImpPhaseBaumSampleDesc& s = samples[i];
+        if (s.state_count < 2u || s.state_count > 1024u || s.cluster_count == 0u || s.n_chunks == 0u) {
+            write_err(err_buf, err_cap, "cuda imp_phase_baum_batch sample dimensions invalid");
+            return -2;
+        }
+        const uint64_t panel_words = static_cast<uint64_t>(s.n_chunks) * static_cast<uint64_t>(s.state_count);
+        const uint64_t target_words = 2ull * static_cast<uint64_t>(s.n_chunks);
+        if (s.cluster_offset > clusters_len || s.cluster_count > clusters_len - s.cluster_offset ||
+            s.panel_chunk_offset > panel_chunks_len || panel_words > panel_chunks_len - s.panel_chunk_offset ||
+            s.target_chunk_offset > target_chunks_len || target_words > target_chunks_len - s.target_chunk_offset ||
+            s.out_event_offset > out_events_len || s.event_count > out_events_len - s.out_event_offset) {
+            write_err(err_buf, err_cap, "cuda imp_phase_baum_batch sample bounds exceeded");
+            return -2;
+        }
+        const bool is_single = (s.flags & 1u) != 0u;
+        staged_samples[i] = s;
+        staged_samples[i].beta_cache_offset = total_beta_floats;
+        const uint64_t tracks_per_slot = is_single ? 1ull : 2ull;
+        total_beta_floats += static_cast<uint64_t>(s.event_count) * tracks_per_slot * static_cast<uint64_t>(s.state_count);
+        if (is_single) {
+            single_indices.push_back(i);
+        } else {
+            three_indices.push_back(i);
+        }
+    }
+    std::vector<uint32_t> all_indices;
+    all_indices.reserve(sample_count);
+    all_indices.insert(all_indices.end(), single_indices.begin(), single_indices.end());
+    const uint32_t three_offset = static_cast<uint32_t>(all_indices.size());
+    all_indices.insert(all_indices.end(), three_indices.begin(), three_indices.end());
+
+    if (!bind_cuda_device(ctx->device_id, err_buf, err_cap)) {
+        return -3;
+    }
+    std::lock_guard<std::mutex> lock(ctx->staging_mu);
+    if (!ctx->drain_if_dirty_locked(err_buf, err_cap)) {
+        return -7;
+    }
+
+    const size_t samples_bytes = static_cast<size_t>(sample_count) * sizeof(ImpPhaseBaumSampleDesc);
+    const size_t clusters_bytes = clusters_len * sizeof(ImpPhaseBaumClusterDesc);
+    const size_t panel_bytes = panel_chunks_len * sizeof(uint64_t);
+    const size_t target_bytes = target_chunks_len * sizeof(uint64_t);
+    const size_t indices_bytes = static_cast<size_t>(sample_count) * sizeof(uint32_t);
+    const size_t beta_bytes = std::max<size_t>(static_cast<size_t>(total_beta_floats) * sizeof(float), 16u);
+    const size_t out_bytes = std::max<size_t>(out_events_len * sizeof(ImpPhaseBaumEventOut), sizeof(ImpPhaseBaumEventOut));
+
+    auto align64 = [](size_t n) -> size_t { return (n + 63u) & ~size_t(63u); };
+    const size_t off_samples = 0u;
+    const size_t off_clusters = align64(off_samples + samples_bytes);
+    const size_t off_panel = align64(off_clusters + clusters_bytes);
+    const size_t off_target = align64(off_panel + panel_bytes);
+    const size_t off_indices = align64(off_target + target_bytes);
+    const size_t total_h2d_bytes = off_indices + indices_bytes;
+
+    if (!ensure_device_buffer(ctx->buf_imp_pb_samples, ctx->cap_imp_pb_samples, samples_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_pb_clusters, ctx->cap_imp_pb_clusters, clusters_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_pb_panel_chunks, ctx->cap_imp_pb_panel_chunks, panel_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_pb_target_chunks, ctx->cap_imp_pb_target_chunks, target_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_pb_indices, ctx->cap_imp_pb_indices, indices_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_pb_beta, ctx->cap_imp_pb_beta, beta_bytes, err_buf, err_cap) ||
+        !ensure_device_buffer(ctx->buf_imp_pb_out, ctx->cap_imp_pb_out, out_bytes, err_buf, err_cap) ||
+        !ensure_imp_pb_pinned_buffer(ctx->pin_imp_pb_h2d, ctx->cap_pin_imp_pb_h2d, total_h2d_bytes, cudaHostAllocWriteCombined, err_buf, err_cap) ||
+        !ensure_imp_pb_pinned_buffer(ctx->pin_imp_pb_out, ctx->cap_pin_imp_pb_out, out_bytes, cudaHostAllocDefault, err_buf, err_cap)) {
+        return -4;
+    }
+
+    uint8_t* pin_base = static_cast<uint8_t*>(ctx->pin_imp_pb_h2d);
+    std::memcpy(pin_base + off_samples, staged_samples.data(), samples_bytes);
+    std::memcpy(pin_base + off_clusters, clusters, clusters_bytes);
+    std::memcpy(pin_base + off_panel, panel_chunks, panel_bytes);
+    std::memcpy(pin_base + off_target, target_chunks, target_bytes);
+    std::memcpy(pin_base + off_indices, all_indices.data(), indices_bytes);
+
+    if (!check_cuda(cudaMemcpyAsync(ctx->buf_imp_pb_samples, pin_base + off_samples, samples_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_pb samples", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_pb_clusters, pin_base + off_clusters, clusters_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_pb clusters", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_pb_panel_chunks, pin_base + off_panel, panel_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_pb panel", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_pb_target_chunks, pin_base + off_target, target_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_pb target", err_buf, err_cap) ||
+        !check_cuda(cudaMemcpyAsync(ctx->buf_imp_pb_indices, pin_base + off_indices, indices_bytes, cudaMemcpyHostToDevice, ctx->stream), "H2D imp_pb indices", err_buf, err_cap)) {
+        ctx->stream_dirty = true;
+        return -5;
+    }
+
+    if (!single_indices.empty()) {
+        const uint32_t n_single = static_cast<uint32_t>(single_indices.size());
+        imp_phase_baum_single_track_f32_kernel<<<n_single, 128, 0, ctx->stream>>>(
+            static_cast<const ImpPhaseBaumSampleDesc*>(ctx->buf_imp_pb_samples),
+            static_cast<const ImpPhaseBaumClusterDesc*>(ctx->buf_imp_pb_clusters),
+            static_cast<const uint64_t*>(ctx->buf_imp_pb_panel_chunks),
+            static_cast<const uint64_t*>(ctx->buf_imp_pb_target_chunks),
+            static_cast<const uint32_t*>(ctx->buf_imp_pb_indices),
+            static_cast<float*>(ctx->buf_imp_pb_beta),
+            static_cast<ImpPhaseBaumEventOut*>(ctx->buf_imp_pb_out),
+            n_single,
+            0u
+        );
+        if (!check_cuda(cudaGetLastError(), "launch imp_phase_baum_single_track_f32_kernel", err_buf, err_cap)) {
+            ctx->stream_dirty = true;
+            return -6;
+        }
+    }
+    if (!three_indices.empty()) {
+        const uint32_t n_three = static_cast<uint32_t>(three_indices.size());
+        imp_phase_baum_three_track_f32_kernel<<<n_three, 128, 0, ctx->stream>>>(
+            static_cast<const ImpPhaseBaumSampleDesc*>(ctx->buf_imp_pb_samples),
+            static_cast<const ImpPhaseBaumClusterDesc*>(ctx->buf_imp_pb_clusters),
+            static_cast<const uint64_t*>(ctx->buf_imp_pb_panel_chunks),
+            static_cast<const uint64_t*>(ctx->buf_imp_pb_target_chunks),
+            static_cast<const uint32_t*>(ctx->buf_imp_pb_indices),
+            static_cast<float*>(ctx->buf_imp_pb_beta),
+            static_cast<ImpPhaseBaumEventOut*>(ctx->buf_imp_pb_out),
+            n_three,
+            three_offset
+        );
+        if (!check_cuda(cudaGetLastError(), "launch imp_phase_baum_three_track_f32_kernel", err_buf, err_cap)) {
+            ctx->stream_dirty = true;
+            return -6;
+        }
+    }
+    if (out_events_len > 0u && !check_cuda(cudaMemcpyAsync(ctx->pin_imp_pb_out, ctx->buf_imp_pb_out, out_events_len * sizeof(ImpPhaseBaumEventOut), cudaMemcpyDeviceToHost, ctx->stream), "D2H imp_pb out", err_buf, err_cap)) {
+        ctx->stream_dirty = true;
+        return -7;
+    }
+    if (!check_cuda(cudaStreamSynchronize(ctx->stream), "sync imp_phase_baum_batch", err_buf, err_cap)) {
+        ctx->stream_dirty = true;
+        return -8;
+    }
+    if (out_events_len > 0u) {
+        std::memcpy(out_events, ctx->pin_imp_pb_out, out_events_len * sizeof(ImpPhaseBaumEventOut));
     }
     return 0;
 }

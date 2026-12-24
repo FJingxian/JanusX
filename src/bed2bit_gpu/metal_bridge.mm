@@ -1076,6 +1076,530 @@ kernel void imp_em_hmm_tiled_batch_f32(
         out_tile_stats_df[out_base + 2ul] = switch_prob_acc;
     }
 }
+
+struct MetalImpPhaseBaumSampleDesc {
+    ulong cluster_offset;
+    ulong panel_chunk_offset;
+    ulong target_chunk_offset;
+    ulong beta_cache_offset;
+    ulong out_event_offset;
+    uint cluster_count;
+    uint state_count;
+    uint event_count;
+    uint n_chunks;
+    uint flags;
+    uint _pad0;
+};
+
+struct MetalImpPhaseBaumClusterDesc {
+    float switch_prob;
+    float match_prob;
+    float mismatch_prob;
+    uint marker_start;
+    uint marker_end;
+    uint event_slot;
+    uint kind;
+    uint _pad0;
+};
+
+struct MetalImpPhaseBaumEventOut {
+    float v0;
+    float v1;
+    float v2;
+    float v3;
+    uint swap_flag;
+    uint _pad0;
+};
+
+struct MetalImpPhaseBaumParams {
+    uint count;
+    uint index_offset;
+    uint _pad0;
+    uint _pad1;
+};
+
+inline float imp_pb_reduce_sum_f32(
+    float v,
+    threadgroup float* red_buf,
+    uint simd_lane,
+    uint simd_id,
+    uint simd_count
+) {
+    v = simd_sum(v);
+    if (simd_lane == 0u) {
+        red_buf[simd_id] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint i = 0u; i < simd_count; ++i) {
+        total += red_buf[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
+}
+
+inline bool imp_pb_hom_mismatch(
+    device const ulong* panel_chunks,
+    device const ulong* target_chunks,
+    ulong panel_base,
+    ulong target0_base,
+    uint S,
+    uint s,
+    uint start,
+    uint end
+) {
+    const uint first_ch = start >> 6;
+    const uint last_ch = (end - 1u) >> 6;
+    for (uint ch = first_ch; ch <= last_ch; ++ch) {
+        const uint lo = (ch == first_ch) ? (start & 63u) : 0u;
+        const uint hi = (ch == last_ch) ? (((end - 1u) & 63u) + 1u) : 64u;
+        const uint cnt = hi - lo;
+        const ulong mask = (cnt == 64u) ? ~0ul : (((1ul << cnt) - 1ul) << lo);
+        const ulong d = panel_chunks[panel_base + ulong(ch) * ulong(S) + ulong(s)];
+        const ulong t0 = target_chunks[target0_base + ulong(ch)];
+        if (((d ^ t0) & mask) != 0ul) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Lightweight 1-track PhaseBaum (Homozygous + Missing) with direct 1-bit panel bitmap.
+kernel void imp_phase_baum_single_track_f32(
+    device const MetalImpPhaseBaumSampleDesc* samples [[buffer(0)]],
+    device const MetalImpPhaseBaumClusterDesc* clusters [[buffer(1)]],
+    device const ulong* panel_chunks [[buffer(2)]],
+    device const ulong* target_chunks [[buffer(3)]],
+    device const uint* sample_indices [[buffer(4)]],
+    device float* beta_cache [[buffer(5)]],
+    device MetalImpPhaseBaumEventOut* out_events [[buffer(6)]],
+    constant MetalImpPhaseBaumParams& p [[buffer(7)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]
+) {
+    if (gid >= p.count) return;
+    const uint sample_idx = sample_indices[p.index_offset + gid];
+    const MetalImpPhaseBaumSampleDesc desc = samples[sample_idx];
+    const uint S = desc.state_count;
+    const uint C = desc.cluster_count;
+    if (S < 2u || S > 1024u || C == 0u) return;
+    const float inv_s = 1.0f / float(S);
+
+    threadgroup float red_buf1[16];
+    threadgroup float2 red_buf2[16];
+
+    float b0[8];
+    for (uint k = 0u; k < 8u; ++k) {
+        uint s = tid + k * 128u;
+        if (s >= S) break;
+        b0[k] = inv_s;
+    }
+
+    // 1. Exact single-track Backward pass.
+    for (int ci = int(C) - 1; ci >= 0; --ci) {
+        const uint c = uint(ci);
+        const MetalImpPhaseBaumClusterDesc cl = clusters[desc.cluster_offset + ulong(c)];
+        if (cl.event_slot != 0xFFFFFFFFu) {
+            const ulong dst = desc.beta_cache_offset + ulong(cl.event_slot) * ulong(S);
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 128u;
+                if (s >= S) break;
+                beta_cache[dst + ulong(s)] = b0[k];
+            }
+        }
+        if (c > 0u) {
+            const float ps = cl.switch_prob;
+            const float shift = ps * inv_s;
+            const float match_p = cl.match_prob;
+            const float mismatch_p = cl.mismatch_prob;
+            float s0 = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 128u;
+                if (s >= S) break;
+                float em = match_p;
+                if (cl.kind == 0u) {
+                    bool mm = imp_pb_hom_mismatch(
+                        panel_chunks, target_chunks, desc.panel_chunk_offset,
+                        desc.target_chunk_offset, S, s, cl.marker_start, cl.marker_end);
+                    em = mm ? mismatch_p : match_p;
+                }
+                b0[k] *= em;
+                s0 += b0[k];
+            }
+            const float sum0 = imp_pb_reduce_sum_f32(s0, red_buf1, simd_lane, simd_id, simd_count);
+            const float sc0 = (1.0f - ps) / sum0;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 128u;
+                if (s >= S) break;
+                b0[k] = sc0 * b0[k] + shift;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // 2. Exact single-track Forward pass (reuse b0 registers as a0).
+    for (uint k = 0u; k < 8u; ++k) {
+        uint s = tid + k * 128u;
+        if (s >= S) break;
+        b0[k] = inv_s;
+    }
+    float fsum0 = 1.0f;
+    for (uint c = 0u; c < C; ++c) {
+        const MetalImpPhaseBaumClusterDesc cl = clusters[desc.cluster_offset + ulong(c)];
+        const float ps = cl.switch_prob;
+        const float shift = ps * inv_s;
+        const float match_p = cl.match_prob;
+        const float mismatch_p = cl.mismatch_prob;
+        const float sc0 = (1.0f - ps) / fsum0;
+        float s0 = 0.0f;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint s = tid + k * 128u;
+            if (s >= S) break;
+            float em = match_p;
+            if (cl.kind == 0u) {
+                bool mm = imp_pb_hom_mismatch(
+                    panel_chunks, target_chunks, desc.panel_chunk_offset,
+                    desc.target_chunk_offset, S, s, cl.marker_start, cl.marker_end);
+                em = mm ? mismatch_p : match_p;
+            }
+            float v = em * (sc0 * b0[k] + shift);
+            b0[k] = v;
+            s0 += v;
+        }
+        fsum0 = imp_pb_reduce_sum_f32(s0, red_buf1, simd_lane, simd_id, simd_count);
+
+        if (cl.kind == 4u && cl.event_slot != 0xFFFFFFFFu) {
+            const ulong b_base = desc.beta_cache_offset + ulong(cl.event_slot) * ulong(S);
+            const uint ch = cl.marker_start >> 6;
+            const uint bit = cl.marker_start & 63u;
+            const ulong row_base = desc.panel_chunk_offset + ulong(ch) * ulong(S);
+            float p0 = 0.0f, p1 = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 128u;
+                if (s >= S) break;
+                float m0 = b0[k] * beta_cache[b_base + ulong(s)];
+                if (m0 > 0.0f && isfinite(m0)) {
+                    uint da = uint((panel_chunks[row_base + ulong(s)] >> bit) & 1ul);
+                    if (da == 0u) p0 += m0;
+                    else p1 += m0;
+                }
+            }
+            float2 sum_p = simd_sum(float2(p0, p1));
+            if (simd_lane == 0u) red_buf2[simd_id] = sum_p;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float2 tot = float2(0.0f);
+            for (uint i = 0u; i < simd_count; ++i) tot += red_buf2[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                MetalImpPhaseBaumEventOut ev;
+                ev.v0 = tot.x;
+                ev.v1 = tot.y;
+                ev.v2 = tot.x;
+                ev.v3 = tot.y;
+                ev.swap_flag = 0u;
+                ev._pad0 = 0u;
+                out_events[desc.out_event_offset + ulong(cl.event_slot)] = ev;
+            }
+        }
+    }
+}
+
+// Exact 3-track event-coded PhaseBaum with direct 1-bit panel bitmap and compressed registers.
+kernel void imp_phase_baum_three_track_f32(
+    device const MetalImpPhaseBaumSampleDesc* samples [[buffer(0)]],
+    device const MetalImpPhaseBaumClusterDesc* clusters [[buffer(1)]],
+    device const ulong* panel_chunks [[buffer(2)]],
+    device const ulong* target_chunks [[buffer(3)]],
+    device const uint* sample_indices [[buffer(4)]],
+    device float* beta_cache [[buffer(5)]],
+    device MetalImpPhaseBaumEventOut* out_events [[buffer(6)]],
+    constant MetalImpPhaseBaumParams& p [[buffer(7)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]
+) {
+    if (gid >= p.count) return;
+    const uint sample_idx = sample_indices[p.index_offset + gid];
+    const MetalImpPhaseBaumSampleDesc desc = samples[sample_idx];
+    const uint S = desc.state_count;
+    const uint C = desc.cluster_count;
+    if (S < 2u || S > 1024u || C == 0u) return;
+    const float inv_s = 1.0f / float(S);
+    const ulong target0_base = desc.target_chunk_offset;
+    const ulong target1_base = desc.target_chunk_offset + ulong(desc.n_chunks);
+
+    threadgroup float4 red_buf4[16];
+
+    float b0[8];
+    float b1[8];
+    float b2[8];
+    for (uint k = 0u; k < 8u; ++k) {
+        uint s = tid + k * 128u;
+        if (s >= S) break;
+        b0[k] = inv_s;
+        b1[k] = inv_s;
+        b2[k] = inv_s;
+    }
+
+    // 1. Exact 3-track Backward pass (in-place b0/b1/b2, zero ev0/ev1/ev2 register bloat).
+    for (int ci = int(C) - 1; ci >= 0; --ci) {
+        const uint c = uint(ci);
+        const MetalImpPhaseBaumClusterDesc cl = clusters[desc.cluster_offset + ulong(c)];
+        const uint kind = cl.kind;
+        const bool is_unphased = (kind == 2u);
+        const bool next_is_unphased =
+            (c + 1u < C) && (clusters[desc.cluster_offset + ulong(c + 1u)].kind == 2u);
+        const float ps = cl.switch_prob;
+        const float shift = ps * inv_s;
+        const float match_p = cl.match_prob;
+        const float mismatch_p = cl.mismatch_prob;
+
+        if (is_unphased) {
+            const uint ch = cl.marker_start >> 6;
+            const uint bit = cl.marker_start & 63u;
+            const ulong row_base = desc.panel_chunk_offset + ulong(ch) * ulong(S);
+            const uint a0_t = uint((target_chunks[target0_base + ulong(ch)] >> bit) & 1ul);
+            const uint a1_t = uint((target_chunks[target1_base + ulong(ch)] >> bit) & 1ul);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 128u;
+                if (s >= S) break;
+                float in0 = b0[k];
+                float in1 = next_is_unphased ? in0 : b1[k];
+                float in2 = next_is_unphased ? in0 : b2[k];
+                uint da = uint((panel_chunks[row_base + ulong(s)] >> bit) & 1ul);
+                float em1 = (da == a0_t) ? match_p : mismatch_p;
+                float em2 = (da == a1_t) ? match_p : mismatch_p;
+                b0[k] = in0 * match_p;
+                b1[k] = in1 * em1;
+                b2[k] = in2 * em2;
+                s0 += b0[k];
+                s1 += b1[k];
+                s2 += b2[k];
+            }
+            const float4 sums = imp_tg_reduce_sum_f32x4(float4(s0, s1, s2, 0.0f), red_buf4, simd_lane, simd_id, simd_count);
+            const float sc0 = (1.0f - ps) / sums.x;
+            const float sc1 = (1.0f - ps) / sums.y;
+            const float sc2 = (1.0f - ps) / sums.z;
+            const ulong dst = desc.beta_cache_offset + ulong(cl.event_slot) * 2ul * ulong(S);
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 128u;
+                if (s >= S) break;
+                b0[k] = sc0 * b0[k] + shift;
+                b1[k] = sc1 * b1[k] + shift;
+                b2[k] = sc2 * b2[k] + shift;
+                if (cl.event_slot != 0xFFFFFFFFu) {
+                    beta_cache[dst + ulong(s)] = b1[k];
+                    beta_cache[dst + ulong(S) + ulong(s)] = b2[k];
+                }
+            }
+        } else {
+            if (cl.event_slot != 0xFFFFFFFFu) {
+                const ulong dst = desc.beta_cache_offset + ulong(cl.event_slot) * 2ul * ulong(S);
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint s = tid + k * 128u;
+                    if (s >= S) break;
+                    beta_cache[dst + ulong(s)] = b1[k];
+                    beta_cache[dst + ulong(S) + ulong(s)] = b2[k];
+                }
+            }
+            if (next_is_unphased) {
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint s = tid + k * 128u;
+                    if (s >= S) break;
+                    b1[k] = b0[k];
+                    b2[k] = b0[k];
+                }
+            }
+            if (c > 0u) {
+                const uint ch = cl.marker_start >> 6;
+                const uint bit = cl.marker_start & 63u;
+                const ulong row_base = desc.panel_chunk_offset + ulong(ch) * ulong(S);
+                const uint a0_t = (kind == 1u) ? uint((target_chunks[target0_base + ulong(ch)] >> bit) & 1ul) : 0u;
+                const uint a1_t = (kind == 1u) ? uint((target_chunks[target1_base + ulong(ch)] >> bit) & 1ul) : 0u;
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint s = tid + k * 128u;
+                    if (s >= S) break;
+                    float em0 = match_p;
+                    float em1 = match_p;
+                    float em2 = match_p;
+                    if (kind == 0u) {
+                        bool mm = imp_pb_hom_mismatch(
+                            panel_chunks, target_chunks, desc.panel_chunk_offset,
+                            target0_base, S, s, cl.marker_start, cl.marker_end);
+                        float em = mm ? mismatch_p : match_p;
+                        em0 = em;
+                        em1 = em;
+                        em2 = em;
+                    } else if (kind == 1u) {
+                        uint da = uint((panel_chunks[row_base + ulong(s)] >> bit) & 1ul);
+                        em1 = (da == a0_t) ? match_p : mismatch_p;
+                        em2 = (da == a1_t) ? match_p : mismatch_p;
+                    }
+                    b0[k] *= em0;
+                    b1[k] *= em1;
+                    b2[k] *= em2;
+                    s0 += b0[k];
+                    s1 += b1[k];
+                    s2 += b2[k];
+                }
+                const float4 sums = imp_tg_reduce_sum_f32x4(float4(s0, s1, s2, 0.0f), red_buf4, simd_lane, simd_id, simd_count);
+                const float sc0 = (1.0f - ps) / sums.x;
+                const float sc1 = (1.0f - ps) / sums.y;
+                const float sc2 = (1.0f - ps) / sums.z;
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint s = tid + k * 128u;
+                    if (s >= S) break;
+                    b0[k] = sc0 * b0[k] + shift;
+                    b1[k] = sc1 * b1[k] + shift;
+                    b2[k] = sc2 * b2[k] + shift;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // 2. Exact 3-track Forward pass (reuse b0/b1/b2 registers as a0/a1/a2).
+    for (uint k = 0u; k < 8u; ++k) {
+        uint s = tid + k * 128u;
+        if (s >= S) break;
+        b0[k] = inv_s;
+        b1[k] = inv_s;
+        b2[k] = inv_s;
+    }
+    float fsum0 = 1.0f;
+    float fsum1 = 1.0f;
+    float fsum2 = 1.0f;
+    bool swap_haps = false;
+
+    for (uint c = 0u; c < C; ++c) {
+        const MetalImpPhaseBaumClusterDesc cl = clusters[desc.cluster_offset + ulong(c)];
+        const uint kind = cl.kind;
+        const float ps = cl.switch_prob;
+        const float shift = ps * inv_s;
+        const float match_p = cl.match_prob;
+        const float mismatch_p = cl.mismatch_prob;
+
+        if (kind == 2u && cl.event_slot != 0xFFFFFFFFu) {
+            const ulong b_base = desc.beta_cache_offset + ulong(cl.event_slot) * 2ul * ulong(S);
+            float f0b0 = 0.0f, f0b1 = 0.0f, f1b0 = 0.0f, f1b1 = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 128u;
+                if (s >= S) break;
+                float bt0 = beta_cache[b_base + ulong(s)];
+                float bt1 = beta_cache[b_base + ulong(S) + ulong(s)];
+                f0b0 += b1[k] * bt0;
+                f0b1 += b1[k] * bt1;
+                f1b0 += b2[k] * bt0;
+                f1b1 += b2[k] * bt1;
+            }
+            const float4 dots = imp_tg_reduce_sum_f32x4(float4(f0b0, f0b1, f1b0, f1b1), red_buf4, simd_lane, simd_id, simd_count);
+            const float no_swap = dots.x * dots.w;
+            const float swap_val = dots.y * dots.z;
+            swap_haps = (swap_val > no_swap);
+            if (tid == 0u) {
+                MetalImpPhaseBaumEventOut ev;
+                ev.v0 = no_swap;
+                ev.v1 = swap_val;
+                ev.v2 = 0.0f;
+                ev.v3 = 0.0f;
+                ev.swap_flag = swap_haps ? 1u : 0u;
+                ev._pad0 = 0u;
+                out_events[desc.out_event_offset + ulong(cl.event_slot)] = ev;
+            }
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 128u;
+                if (s >= S) break;
+                b1[k] = b0[k];
+                b2[k] = b0[k];
+            }
+            fsum1 = fsum0;
+            fsum2 = fsum0;
+        }
+
+        const float sc0 = (1.0f - ps) / fsum0;
+        const float sc1 = (1.0f - ps) / fsum1;
+        const float sc2 = (1.0f - ps) / fsum2;
+        const uint ch = cl.marker_start >> 6;
+        const uint bit = cl.marker_start & 63u;
+        const ulong row_base = desc.panel_chunk_offset + ulong(ch) * ulong(S);
+        const uint raw_a0 = (kind == 1u || kind == 2u) ? uint((target_chunks[target0_base + ulong(ch)] >> bit) & 1ul) : 0u;
+        const uint raw_a1 = (kind == 1u || kind == 2u) ? uint((target_chunks[target1_base + ulong(ch)] >> bit) & 1ul) : 0u;
+        const uint a0_t = swap_haps ? raw_a1 : raw_a0;
+        const uint a1_t = swap_haps ? raw_a0 : raw_a1;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint s = tid + k * 128u;
+            if (s >= S) break;
+            float em0 = match_p;
+            float em1 = match_p;
+            float em2 = match_p;
+            if (kind == 0u) {
+                bool mm = imp_pb_hom_mismatch(
+                    panel_chunks, target_chunks, desc.panel_chunk_offset,
+                    target0_base, S, s, cl.marker_start, cl.marker_end);
+                float em = mm ? mismatch_p : match_p;
+                em0 = em;
+                em1 = em;
+                em2 = em;
+            } else if (kind == 1u || kind == 2u) {
+                uint da = uint((panel_chunks[row_base + ulong(s)] >> bit) & 1ul);
+                em1 = (da == a0_t) ? match_p : mismatch_p;
+                em2 = (da == a1_t) ? match_p : mismatch_p;
+            }
+            b0[k] = em0 * (sc0 * b0[k] + shift);
+            b1[k] = em1 * (sc1 * b1[k] + shift);
+            b2[k] = em2 * (sc2 * b2[k] + shift);
+            s0 += b0[k];
+            s1 += b1[k];
+            s2 += b2[k];
+        }
+        const float4 sums = imp_tg_reduce_sum_f32x4(float4(s0, s1, s2, 0.0f), red_buf4, simd_lane, simd_id, simd_count);
+        fsum0 = sums.x;
+        fsum1 = sums.y;
+        fsum2 = sums.z;
+
+        if ((kind == 3u || kind == 4u) && cl.event_slot != 0xFFFFFFFFu) {
+            const ulong b_base = desc.beta_cache_offset + ulong(cl.event_slot) * 2ul * ulong(S);
+            float p0_0 = 0.0f, p0_1 = 0.0f, p1_0 = 0.0f, p1_1 = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint s = tid + k * 128u;
+                if (s >= S) break;
+                float bt0 = beta_cache[b_base + ulong(s)];
+                float bt1 = beta_cache[b_base + ulong(S) + ulong(s)];
+                float b_for_0 = swap_haps ? bt1 : bt0;
+                float b_for_1 = swap_haps ? bt0 : bt1;
+                float m0 = b1[k] * b_for_0;
+                float m1 = b2[k] * b_for_1;
+                uint da = uint((panel_chunks[row_base + ulong(s)] >> bit) & 1ul);
+                if (da == 0u) {
+                    if (m0 > 0.0f && isfinite(m0)) p0_0 += m0;
+                    if (m1 > 0.0f && isfinite(m1)) p1_0 += m1;
+                } else {
+                    if (m0 > 0.0f && isfinite(m0)) p0_1 += m0;
+                    if (m1 > 0.0f && isfinite(m1)) p1_1 += m1;
+                }
+            }
+            const float4 probs = imp_tg_reduce_sum_f32x4(float4(p0_0, p0_1, p1_0, p1_1), red_buf4, simd_lane, simd_id, simd_count);
+            if (tid == 0u) {
+                MetalImpPhaseBaumEventOut ev;
+                ev.v0 = probs.x;
+                ev.v1 = probs.y;
+                ev.v2 = probs.z;
+                ev.v3 = probs.w;
+                ev.swap_flag = swap_haps ? 1u : 0u;
+                ev._pad0 = 0u;
+                out_events[desc.out_event_offset + ulong(cl.event_slot)] = ev;
+            }
+        }
+    }
+}
 )METAL";
 
 // Strict IEEE-754 (fastMathEnabled = NO) MSL kernels for full-iteration resident PCG.
@@ -1597,6 +2121,8 @@ struct JxMetalBed2BitCtx {
     id<MTLComputePipelineState> pso_pcg_step_update_p = nil;
     id<MTLComputePipelineState> pso_imp_em_hmm_batch = nil;
     id<MTLComputePipelineState> pso_imp_em_hmm_tiled_batch = nil;
+    id<MTLComputePipelineState> pso_imp_phase_baum_single = nil;
+    id<MTLComputePipelineState> pso_imp_phase_baum_three = nil;
     std::string device_name;
     uint64_t max_working_set_bytes = 0;
 
@@ -1617,6 +2143,22 @@ struct JxMetalBed2BitCtx {
     size_t cap_imp_em_scratch_fwd = 0;
     id<MTLBuffer> buf_imp_em_out = nil;
     size_t cap_imp_em_out = 0;
+
+    // Reusable staging/scratch buffers for batched imp PhaseBaum.
+    id<MTLBuffer> buf_imp_pb_samples = nil;
+    size_t cap_imp_pb_samples = 0;
+    id<MTLBuffer> buf_imp_pb_clusters = nil;
+    size_t cap_imp_pb_clusters = 0;
+    id<MTLBuffer> buf_imp_pb_panel_chunks = nil;
+    size_t cap_imp_pb_panel_chunks = 0;
+    id<MTLBuffer> buf_imp_pb_target_chunks = nil;
+    size_t cap_imp_pb_target_chunks = 0;
+    id<MTLBuffer> buf_imp_pb_indices = nil;
+    size_t cap_imp_pb_indices = 0;
+    id<MTLBuffer> buf_imp_pb_beta = nil;
+    size_t cap_imp_pb_beta = 0;
+    id<MTLBuffer> buf_imp_pb_out = nil;
+    size_t cap_imp_pb_out = 0;
 
     // Reusable shared-memory staging buffers (guarded by mutex).
     mutable std::mutex staging_mu;
@@ -2562,6 +3104,10 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
                     make_pso(device, imp_em_lib, "imp_em_hmm_batch_f32", nullptr, 0u);
                 ctx->pso_imp_em_hmm_tiled_batch =
                     make_pso(device, imp_em_lib, "imp_em_hmm_tiled_batch_f32", nullptr, 0u);
+                ctx->pso_imp_phase_baum_single =
+                    make_pso(device, imp_em_lib, "imp_phase_baum_single_track_f32", nullptr, 0u);
+                ctx->pso_imp_phase_baum_three =
+                    make_pso(device, imp_em_lib, "imp_phase_baum_three_track_f32", nullptr, 0u);
             }
         }
         return ctx;
@@ -8525,6 +9071,192 @@ int jx_metal_bed2bit_imp_em_hmm_tiled_batch(
             out_stats_f64[static_cast<size_t>(t) * 3u + 0u] = m_sum;
             out_stats_f64[static_cast<size_t>(t) * 3u + 1u] = d_sum;
             out_stats_f64[static_cast<size_t>(t) * 3u + 2u] = s_sum;
+        }
+        return 0;
+    }
+}
+
+struct ImpPhaseBaumSampleDesc {
+    uint64_t cluster_offset;
+    uint64_t panel_chunk_offset;
+    uint64_t target_chunk_offset;
+    uint64_t beta_cache_offset;
+    uint64_t out_event_offset;
+    uint32_t cluster_count;
+    uint32_t state_count;
+    uint32_t event_count;
+    uint32_t n_chunks;
+    uint32_t flags;
+    uint32_t _pad0;
+};
+
+struct ImpPhaseBaumClusterDesc {
+    float switch_prob;
+    float match_prob;
+    float mismatch_prob;
+    uint32_t marker_start;
+    uint32_t marker_end;
+    uint32_t event_slot;
+    uint32_t kind;
+    uint32_t _pad0;
+};
+
+struct ImpPhaseBaumEventOut {
+    float v0;
+    float v1;
+    float v2;
+    float v3;
+    uint32_t swap_flag;
+    uint32_t _pad0;
+};
+
+int jx_metal_bed2bit_imp_phase_baum_batch(
+    JxMetalBed2BitCtx* ctx,
+    const ImpPhaseBaumSampleDesc* samples,
+    uint32_t sample_count,
+    const ImpPhaseBaumClusterDesc* clusters,
+    size_t clusters_len,
+    const uint64_t* panel_chunks,
+    size_t panel_chunks_len,
+    const uint64_t* target_chunks,
+    size_t target_chunks_len,
+    ImpPhaseBaumEventOut* out_events,
+    size_t out_events_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!ctx) {
+        write_err(err_buf, err_cap, "Null Metal context for imp_phase_baum_batch");
+        return -1;
+    }
+    if (sample_count == 0u) {
+        return 0;
+    }
+    if (!samples || !clusters || clusters_len == 0u ||
+        !panel_chunks || panel_chunks_len == 0u ||
+        !target_chunks || target_chunks_len == 0u ||
+        (out_events_len > 0u && !out_events)) {
+        write_err(err_buf, err_cap, "Invalid arguments to imp_phase_baum_batch");
+        return -2;
+    }
+    if (ctx->pso_imp_phase_baum_single == nil || ctx->pso_imp_phase_baum_three == nil) {
+        write_err(err_buf, err_cap, "Metal imp_phase_baum_batch pipelines unavailable");
+        return -3;
+    }
+
+    std::vector<ImpPhaseBaumSampleDesc> staged_samples(sample_count);
+    std::vector<uint32_t> single_indices;
+    std::vector<uint32_t> three_indices;
+    single_indices.reserve(sample_count);
+    three_indices.reserve(sample_count);
+    uint64_t total_beta_floats = 0ull;
+    for (uint32_t i = 0u; i < sample_count; ++i) {
+        const ImpPhaseBaumSampleDesc& s = samples[i];
+        if (s.state_count < 2u || s.state_count > 1024u || s.cluster_count == 0u || s.n_chunks == 0u) {
+            write_err(err_buf, err_cap, "imp_phase_baum_batch sample dimensions invalid");
+            return -2;
+        }
+        const uint64_t panel_words = static_cast<uint64_t>(s.n_chunks) * static_cast<uint64_t>(s.state_count);
+        const uint64_t target_words = 2ull * static_cast<uint64_t>(s.n_chunks);
+        if (s.cluster_offset > clusters_len || s.cluster_count > clusters_len - s.cluster_offset ||
+            s.panel_chunk_offset > panel_chunks_len || panel_words > panel_chunks_len - s.panel_chunk_offset ||
+            s.target_chunk_offset > target_chunks_len || target_words > target_chunks_len - s.target_chunk_offset ||
+            s.out_event_offset > out_events_len || s.event_count > out_events_len - s.out_event_offset) {
+            write_err(err_buf, err_cap, "imp_phase_baum_batch sample bounds exceeded");
+            return -2;
+        }
+        const bool is_single = (s.flags & 1u) != 0u;
+        staged_samples[i] = s;
+        staged_samples[i].beta_cache_offset = total_beta_floats;
+        const uint64_t tracks_per_slot = is_single ? 1ull : 2ull;
+        total_beta_floats += static_cast<uint64_t>(s.event_count) * tracks_per_slot * static_cast<uint64_t>(s.state_count);
+        if (is_single) {
+            single_indices.push_back(i);
+        } else {
+            three_indices.push_back(i);
+        }
+    }
+    std::vector<uint32_t> all_indices;
+    all_indices.reserve(sample_count);
+    all_indices.insert(all_indices.end(), single_indices.begin(), single_indices.end());
+    const uint32_t three_offset = static_cast<uint32_t>(all_indices.size());
+    all_indices.insert(all_indices.end(), three_indices.begin(), three_indices.end());
+
+    const size_t samples_bytes = static_cast<size_t>(sample_count) * sizeof(ImpPhaseBaumSampleDesc);
+    const size_t clusters_bytes = clusters_len * sizeof(ImpPhaseBaumClusterDesc);
+    const size_t panel_bytes = panel_chunks_len * sizeof(uint64_t);
+    const size_t target_bytes = target_chunks_len * sizeof(uint64_t);
+    const size_t indices_bytes = static_cast<size_t>(sample_count) * sizeof(uint32_t);
+    const size_t beta_bytes = std::max<size_t>(static_cast<size_t>(total_beta_floats) * sizeof(float), 16u);
+    const size_t out_bytes = std::max<size_t>(out_events_len * sizeof(ImpPhaseBaumEventOut), sizeof(ImpPhaseBaumEventOut));
+
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(ctx->staging_mu);
+        if (!ensure_shared_buffer(ctx->device, ctx->buf_imp_pb_samples, ctx->cap_imp_pb_samples, samples_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_pb_clusters, ctx->cap_imp_pb_clusters, clusters_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_pb_panel_chunks, ctx->cap_imp_pb_panel_chunks, panel_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_pb_target_chunks, ctx->cap_imp_pb_target_chunks, target_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_pb_indices, ctx->cap_imp_pb_indices, indices_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_pb_beta, ctx->cap_imp_pb_beta, beta_bytes, err_buf, err_cap) ||
+            !ensure_shared_buffer(ctx->device, ctx->buf_imp_pb_out, ctx->cap_imp_pb_out, out_bytes, err_buf, err_cap)) {
+            return -4;
+        }
+
+        std::memcpy([ctx->buf_imp_pb_samples contents], staged_samples.data(), samples_bytes);
+        std::memcpy([ctx->buf_imp_pb_clusters contents], clusters, clusters_bytes);
+        std::memcpy([ctx->buf_imp_pb_panel_chunks contents], panel_chunks, panel_bytes);
+        std::memcpy([ctx->buf_imp_pb_target_chunks contents], target_chunks, target_bytes);
+        std::memcpy([ctx->buf_imp_pb_indices contents], all_indices.data(), indices_bytes);
+
+        struct MetalImpPhaseBaumParamsHost {
+            uint32_t count;
+            uint32_t index_offset;
+            uint32_t _pad0;
+            uint32_t _pad1;
+        };
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create command buffer for imp_phase_baum_batch");
+            return -5;
+        }
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            write_err(err_buf, err_cap, "Metal failed to create compute encoder for imp_phase_baum_batch");
+            return -5;
+        }
+        [enc setBuffer:ctx->buf_imp_pb_samples offset:0 atIndex:0];
+        [enc setBuffer:ctx->buf_imp_pb_clusters offset:0 atIndex:1];
+        [enc setBuffer:ctx->buf_imp_pb_panel_chunks offset:0 atIndex:2];
+        [enc setBuffer:ctx->buf_imp_pb_target_chunks offset:0 atIndex:3];
+        [enc setBuffer:ctx->buf_imp_pb_indices offset:0 atIndex:4];
+        [enc setBuffer:ctx->buf_imp_pb_beta offset:0 atIndex:5];
+        [enc setBuffer:ctx->buf_imp_pb_out offset:0 atIndex:6];
+        if (!single_indices.empty()) {
+            MetalImpPhaseBaumParamsHost params{static_cast<uint32_t>(single_indices.size()), 0u, 0u, 0u};
+            [enc setComputePipelineState:ctx->pso_imp_phase_baum_single];
+            [enc setBytes:&params length:sizeof(params) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(single_indices.size(), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        if (!three_indices.empty()) {
+            MetalImpPhaseBaumParamsHost params{static_cast<uint32_t>(three_indices.size()), three_offset, 0u, 0u};
+            [enc setComputePipelineState:ctx->pso_imp_phase_baum_three];
+            [enc setBytes:&params length:sizeof(params) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(three_indices.size(), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            NSError* err = [cb error];
+            const char* msg = err ? [[err localizedDescription] UTF8String] : "Metal command buffer failed";
+            write_err(err_buf, err_cap, msg ? msg : "Metal command buffer failed");
+            return -6;
+        }
+        if (out_events_len > 0u) {
+            std::memcpy(out_events, [ctx->buf_imp_pb_out contents], out_events_len * sizeof(ImpPhaseBaumEventOut));
         }
         return 0;
     }

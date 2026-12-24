@@ -1229,6 +1229,26 @@ inline float imp_pb_reduce_sum_f32(
     return total;
 }
 
+inline float4 imp_pb_reduce_sum_f32x4(
+    float4 v,
+    threadgroup float4* red_buf,
+    uint simd_lane,
+    uint simd_id,
+    uint simd_count
+) {
+    v = float4(simd_sum(v.x), simd_sum(v.y), simd_sum(v.z), simd_sum(v.w));
+    if (simd_lane == 0u) {
+        red_buf[simd_id] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 total = float4(0.0f);
+    for (uint i = 0u; i < simd_count; ++i) {
+        total += red_buf[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
+}
+
 inline bool imp_pb_hom_mismatch(
     device const ulong* panel_chunks,
     device const ulong* target_chunks,
@@ -1398,38 +1418,38 @@ kernel void imp_phase_baum_single_track_f32(
     }
 }
 
-// Exact 3-track event-coded PhaseBaum with direct 1-bit panel bitmap and compressed registers.
-kernel void imp_phase_baum_three_track_f32(
-    device const MetalImpPhaseBaumSampleDesc* samples [[buffer(0)]],
-    device const MetalImpPhaseBaumClusterDesc* clusters [[buffer(1)]],
-    device const ulong* panel_chunks [[buffer(2)]],
-    device const ulong* target_chunks [[buffer(3)]],
-    device const uint* sample_indices [[buffer(4)]],
-    device float* beta_cache [[buffer(5)]],
-    device MetalImpPhaseBaumEventOut* out_events [[buffer(6)]],
-    constant MetalImpPhaseBaumParams& p [[buffer(7)]],
-    uint gid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint simd_lane [[thread_index_in_simdgroup]],
-    uint simd_id [[simdgroup_index_in_threadgroup]],
-    uint simd_count [[simdgroups_per_threadgroup]]
+// Exact 3-track event-coded PhaseBaum with direct 1-bit panel bitmap and MAX_K register specialization.
+template <uint MAX_K>
+inline void imp_phase_baum_three_track_impl(
+    device const MetalImpPhaseBaumSampleDesc* samples,
+    device const MetalImpPhaseBaumClusterDesc* clusters,
+    device const ulong* panel_chunks,
+    device const ulong* target_chunks,
+    device const uint* sample_indices,
+    device float* beta_cache,
+    device MetalImpPhaseBaumEventOut* out_events,
+    constant MetalImpPhaseBaumParams& p,
+    threadgroup float4* red_buf4,
+    uint gid,
+    uint tid,
+    uint simd_lane,
+    uint simd_id,
+    uint simd_count
 ) {
     if (gid >= p.count) return;
     const uint sample_idx = sample_indices[p.index_offset + gid];
     const MetalImpPhaseBaumSampleDesc desc = samples[sample_idx];
     const uint S = desc.state_count;
     const uint C = desc.cluster_count;
-    if (S < 2u || S > 1024u || C == 0u) return;
+    if (S < 2u || S > MAX_K * 128u || C == 0u) return;
     const float inv_s = 1.0f / float(S);
     const ulong target0_base = desc.target_chunk_offset;
     const ulong target1_base = desc.target_chunk_offset + ulong(desc.n_chunks);
 
-    threadgroup float4 red_buf4[16];
-
-    float b0[8];
-    float b1[8];
-    float b2[8];
-    for (uint k = 0u; k < 8u; ++k) {
+    float b0[MAX_K];
+    float b1[MAX_K];
+    float b2[MAX_K];
+    for (uint k = 0u; k < MAX_K; ++k) {
         uint s = tid + k * 128u;
         if (s >= S) break;
         b0[k] = inv_s;
@@ -1457,7 +1477,7 @@ kernel void imp_phase_baum_three_track_f32(
             const uint a0_t = uint((target_chunks[target0_base + ulong(ch)] >> bit) & 1ul);
             const uint a1_t = uint((target_chunks[target1_base + ulong(ch)] >> bit) & 1ul);
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
-            for (uint k = 0u; k < 8u; ++k) {
+            for (uint k = 0u; k < MAX_K; ++k) {
                 uint s = tid + k * 128u;
                 if (s >= S) break;
                 float in0 = b0[k];
@@ -1473,12 +1493,12 @@ kernel void imp_phase_baum_three_track_f32(
                 s1 += b1[k];
                 s2 += b2[k];
             }
-            const float4 sums = imp_tg_reduce_sum_f32x4(float4(s0, s1, s2, 0.0f), red_buf4, simd_lane, simd_id, simd_count);
+            const float4 sums = imp_pb_reduce_sum_f32x4(float4(s0, s1, s2, 0.0f), red_buf4, simd_lane, simd_id, simd_count);
             const float sc0 = (1.0f - ps) / sums.x;
             const float sc1 = (1.0f - ps) / sums.y;
             const float sc2 = (1.0f - ps) / sums.z;
             const ulong dst = desc.beta_cache_offset + ulong(cl.event_slot) * 2ul * ulong(S);
-            for (uint k = 0u; k < 8u; ++k) {
+            for (uint k = 0u; k < MAX_K; ++k) {
                 uint s = tid + k * 128u;
                 if (s >= S) break;
                 b0[k] = sc0 * b0[k] + shift;
@@ -1492,7 +1512,7 @@ kernel void imp_phase_baum_three_track_f32(
         } else {
             if (cl.event_slot != 0xFFFFFFFFu) {
                 const ulong dst = desc.beta_cache_offset + ulong(cl.event_slot) * 2ul * ulong(S);
-                for (uint k = 0u; k < 8u; ++k) {
+                for (uint k = 0u; k < MAX_K; ++k) {
                     uint s = tid + k * 128u;
                     if (s >= S) break;
                     beta_cache[dst + ulong(s)] = b1[k];
@@ -1500,7 +1520,7 @@ kernel void imp_phase_baum_three_track_f32(
                 }
             }
             if (next_is_unphased) {
-                for (uint k = 0u; k < 8u; ++k) {
+                for (uint k = 0u; k < MAX_K; ++k) {
                     uint s = tid + k * 128u;
                     if (s >= S) break;
                     b1[k] = b0[k];
@@ -1514,7 +1534,7 @@ kernel void imp_phase_baum_three_track_f32(
                 const uint a0_t = (kind == 1u) ? uint((target_chunks[target0_base + ulong(ch)] >> bit) & 1ul) : 0u;
                 const uint a1_t = (kind == 1u) ? uint((target_chunks[target1_base + ulong(ch)] >> bit) & 1ul) : 0u;
                 float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
-                for (uint k = 0u; k < 8u; ++k) {
+                for (uint k = 0u; k < MAX_K; ++k) {
                     uint s = tid + k * 128u;
                     if (s >= S) break;
                     float em0 = match_p;
@@ -1540,11 +1560,11 @@ kernel void imp_phase_baum_three_track_f32(
                     s1 += b1[k];
                     s2 += b2[k];
                 }
-                const float4 sums = imp_tg_reduce_sum_f32x4(float4(s0, s1, s2, 0.0f), red_buf4, simd_lane, simd_id, simd_count);
+                const float4 sums = imp_pb_reduce_sum_f32x4(float4(s0, s1, s2, 0.0f), red_buf4, simd_lane, simd_id, simd_count);
                 const float sc0 = (1.0f - ps) / sums.x;
                 const float sc1 = (1.0f - ps) / sums.y;
                 const float sc2 = (1.0f - ps) / sums.z;
-                for (uint k = 0u; k < 8u; ++k) {
+                for (uint k = 0u; k < MAX_K; ++k) {
                     uint s = tid + k * 128u;
                     if (s >= S) break;
                     b0[k] = sc0 * b0[k] + shift;
@@ -1557,7 +1577,7 @@ kernel void imp_phase_baum_three_track_f32(
     threadgroup_barrier(mem_flags::mem_device);
 
     // 2. Exact 3-track Forward pass (reuse b0/b1/b2 registers as a0/a1/a2).
-    for (uint k = 0u; k < 8u; ++k) {
+    for (uint k = 0u; k < MAX_K; ++k) {
         uint s = tid + k * 128u;
         if (s >= S) break;
         b0[k] = inv_s;
@@ -1580,7 +1600,7 @@ kernel void imp_phase_baum_three_track_f32(
         if (kind == 2u && cl.event_slot != 0xFFFFFFFFu) {
             const ulong b_base = desc.beta_cache_offset + ulong(cl.event_slot) * 2ul * ulong(S);
             float f0b0 = 0.0f, f0b1 = 0.0f, f1b0 = 0.0f, f1b1 = 0.0f;
-            for (uint k = 0u; k < 8u; ++k) {
+            for (uint k = 0u; k < MAX_K; ++k) {
                 uint s = tid + k * 128u;
                 if (s >= S) break;
                 float bt0 = beta_cache[b_base + ulong(s)];
@@ -1590,7 +1610,7 @@ kernel void imp_phase_baum_three_track_f32(
                 f1b0 += b2[k] * bt0;
                 f1b1 += b2[k] * bt1;
             }
-            const float4 dots = imp_tg_reduce_sum_f32x4(float4(f0b0, f0b1, f1b0, f1b1), red_buf4, simd_lane, simd_id, simd_count);
+            const float4 dots = imp_pb_reduce_sum_f32x4(float4(f0b0, f0b1, f1b0, f1b1), red_buf4, simd_lane, simd_id, simd_count);
             const float no_swap = dots.x * dots.w;
             const float swap_val = dots.y * dots.z;
             swap_haps = (swap_val > no_swap);
@@ -1604,7 +1624,7 @@ kernel void imp_phase_baum_three_track_f32(
                 ev._pad0 = 0u;
                 out_events[desc.out_event_offset + ulong(cl.event_slot)] = ev;
             }
-            for (uint k = 0u; k < 8u; ++k) {
+            for (uint k = 0u; k < MAX_K; ++k) {
                 uint s = tid + k * 128u;
                 if (s >= S) break;
                 b1[k] = b0[k];
@@ -1625,7 +1645,7 @@ kernel void imp_phase_baum_three_track_f32(
         const uint a0_t = swap_haps ? raw_a1 : raw_a0;
         const uint a1_t = swap_haps ? raw_a0 : raw_a1;
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
-        for (uint k = 0u; k < 8u; ++k) {
+        for (uint k = 0u; k < MAX_K; ++k) {
             uint s = tid + k * 128u;
             if (s >= S) break;
             float em0 = match_p;
@@ -1651,7 +1671,7 @@ kernel void imp_phase_baum_three_track_f32(
             s1 += b1[k];
             s2 += b2[k];
         }
-        const float4 sums = imp_tg_reduce_sum_f32x4(float4(s0, s1, s2, 0.0f), red_buf4, simd_lane, simd_id, simd_count);
+        const float4 sums = imp_pb_reduce_sum_f32x4(float4(s0, s1, s2, 0.0f), red_buf4, simd_lane, simd_id, simd_count);
         fsum0 = sums.x;
         fsum1 = sums.y;
         fsum2 = sums.z;
@@ -1659,7 +1679,7 @@ kernel void imp_phase_baum_three_track_f32(
         if ((kind == 3u || kind == 4u) && cl.event_slot != 0xFFFFFFFFu) {
             const ulong b_base = desc.beta_cache_offset + ulong(cl.event_slot) * 2ul * ulong(S);
             float p0_0 = 0.0f, p0_1 = 0.0f, p1_0 = 0.0f, p1_1 = 0.0f;
-            for (uint k = 0u; k < 8u; ++k) {
+            for (uint k = 0u; k < MAX_K; ++k) {
                 uint s = tid + k * 128u;
                 if (s >= S) break;
                 float bt0 = beta_cache[b_base + ulong(s)];
@@ -1677,7 +1697,7 @@ kernel void imp_phase_baum_three_track_f32(
                     if (m1 > 0.0f && isfinite(m1)) p1_1 += m1;
                 }
             }
-            const float4 probs = imp_tg_reduce_sum_f32x4(float4(p0_0, p0_1, p1_0, p1_1), red_buf4, simd_lane, simd_id, simd_count);
+            const float4 probs = imp_pb_reduce_sum_f32x4(float4(p0_0, p0_1, p1_0, p1_1), red_buf4, simd_lane, simd_id, simd_count);
             if (tid == 0u) {
                 MetalImpPhaseBaumEventOut ev;
                 ev.v0 = probs.x;
@@ -1690,6 +1710,69 @@ kernel void imp_phase_baum_three_track_f32(
             }
         }
     }
+}
+
+kernel void imp_phase_baum_three_track_k3_f32(
+    device const MetalImpPhaseBaumSampleDesc* samples [[buffer(0)]],
+    device const MetalImpPhaseBaumClusterDesc* clusters [[buffer(1)]],
+    device const ulong* panel_chunks [[buffer(2)]],
+    device const ulong* target_chunks [[buffer(3)]],
+    device const uint* sample_indices [[buffer(4)]],
+    device float* beta_cache [[buffer(5)]],
+    device MetalImpPhaseBaumEventOut* out_events [[buffer(6)]],
+    constant MetalImpPhaseBaumParams& p [[buffer(7)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float4 red_buf4[16];
+    imp_phase_baum_three_track_impl<3u>(
+        samples, clusters, panel_chunks, target_chunks, sample_indices, beta_cache, out_events, p,
+        red_buf4, gid, tid, simd_lane, simd_id, simd_count);
+}
+
+kernel void imp_phase_baum_three_track_k4_f32(
+    device const MetalImpPhaseBaumSampleDesc* samples [[buffer(0)]],
+    device const MetalImpPhaseBaumClusterDesc* clusters [[buffer(1)]],
+    device const ulong* panel_chunks [[buffer(2)]],
+    device const ulong* target_chunks [[buffer(3)]],
+    device const uint* sample_indices [[buffer(4)]],
+    device float* beta_cache [[buffer(5)]],
+    device MetalImpPhaseBaumEventOut* out_events [[buffer(6)]],
+    constant MetalImpPhaseBaumParams& p [[buffer(7)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float4 red_buf4[16];
+    imp_phase_baum_three_track_impl<4u>(
+        samples, clusters, panel_chunks, target_chunks, sample_indices, beta_cache, out_events, p,
+        red_buf4, gid, tid, simd_lane, simd_id, simd_count);
+}
+
+kernel void imp_phase_baum_three_track_f32(
+    device const MetalImpPhaseBaumSampleDesc* samples [[buffer(0)]],
+    device const MetalImpPhaseBaumClusterDesc* clusters [[buffer(1)]],
+    device const ulong* panel_chunks [[buffer(2)]],
+    device const ulong* target_chunks [[buffer(3)]],
+    device const uint* sample_indices [[buffer(4)]],
+    device float* beta_cache [[buffer(5)]],
+    device MetalImpPhaseBaumEventOut* out_events [[buffer(6)]],
+    constant MetalImpPhaseBaumParams& p [[buffer(7)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_count [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float4 red_buf4[16];
+    imp_phase_baum_three_track_impl<8u>(
+        samples, clusters, panel_chunks, target_chunks, sample_indices, beta_cache, out_events, p,
+        red_buf4, gid, tid, simd_lane, simd_id, simd_count);
 }
 
 struct MetalImpImputeClusterDesc {
@@ -2736,6 +2819,8 @@ struct JxMetalBed2BitCtx {
     id<MTLComputePipelineState> pso_imp_em_hmm_batch = nil;
     id<MTLComputePipelineState> pso_imp_em_hmm_tiled_batch = nil;
     id<MTLComputePipelineState> pso_imp_phase_baum_single = nil;
+    id<MTLComputePipelineState> pso_imp_phase_baum_three_k3 = nil;
+    id<MTLComputePipelineState> pso_imp_phase_baum_three_k4 = nil;
     id<MTLComputePipelineState> pso_imp_phase_baum_three = nil;
     id<MTLComputePipelineState> pso_imp_impute_fused = nil;
     std::string device_name;
@@ -3755,6 +3840,10 @@ JxMetalBed2BitCtx* jx_metal_bed2bit_create(
                     make_pso(device, imp_em_lib, "imp_em_hmm_tiled_batch_f32", nullptr, 0u);
                 ctx->pso_imp_phase_baum_single =
                     make_pso(device, imp_em_lib, "imp_phase_baum_single_track_f32", nullptr, 0u);
+                ctx->pso_imp_phase_baum_three_k3 =
+                    make_pso(device, imp_em_lib, "imp_phase_baum_three_track_k3_f32", nullptr, 0u);
+                ctx->pso_imp_phase_baum_three_k4 =
+                    make_pso(device, imp_em_lib, "imp_phase_baum_three_track_k4_f32", nullptr, 0u);
                 ctx->pso_imp_phase_baum_three =
                     make_pso(device, imp_em_lib, "imp_phase_baum_three_track_f32", nullptr, 0u);
                 ctx->pso_imp_impute_fused =
@@ -9806,6 +9895,7 @@ int jx_metal_bed2bit_imp_phase_baum_batch(
     single_indices.reserve(sample_count);
     three_indices.reserve(sample_count);
     uint64_t total_beta_floats = 0ull;
+    uint32_t max_three_states = 0u;
     for (uint32_t i = 0u; i < sample_count; ++i) {
         const ImpPhaseBaumSampleDesc& s = samples[i];
         if (s.state_count < 2u || s.state_count > 1024u || s.cluster_count == 0u || s.n_chunks == 0u) {
@@ -9830,6 +9920,9 @@ int jx_metal_bed2bit_imp_phase_baum_batch(
             single_indices.push_back(i);
         } else {
             three_indices.push_back(i);
+            if (s.state_count > max_three_states) {
+                max_three_states = s.state_count;
+            }
         }
     }
     std::vector<uint32_t> all_indices;
@@ -9901,7 +9994,13 @@ int jx_metal_bed2bit_imp_phase_baum_batch(
         }
         if (!three_indices.empty()) {
             MetalImpPhaseBaumParamsHost params{static_cast<uint32_t>(three_indices.size()), three_offset, 0u, 0u};
-            [enc setComputePipelineState:ctx->pso_imp_phase_baum_three];
+            id<MTLComputePipelineState> three_pso = ctx->pso_imp_phase_baum_three;
+            if (max_three_states <= 384u && ctx->pso_imp_phase_baum_three_k3 != nil) {
+                three_pso = ctx->pso_imp_phase_baum_three_k3;
+            } else if (max_three_states <= 512u && ctx->pso_imp_phase_baum_three_k4 != nil) {
+                three_pso = ctx->pso_imp_phase_baum_three_k4;
+            }
+            [enc setComputePipelineState:three_pso];
             [enc setBytes:&params length:sizeof(params) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(three_indices.size(), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];

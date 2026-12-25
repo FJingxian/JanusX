@@ -1884,6 +1884,43 @@ impl ExactBlockGsScratch {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static VI_SCHED_OVERRIDE: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn with_vi_sched_override<R>(dot_tasks: usize, axpy_tasks: usize, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<(usize, usize)>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            VI_SCHED_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = VI_SCHED_OVERRIDE.with(|c| c.replace(Some((dot_tasks.max(1), axpy_tasks.max(1)))));
+    let _guard = Guard(prev);
+    f()
+}
+
+#[inline]
+fn resolve_block_gs_task_counts(pool: Option<&Arc<rayon::ThreadPool>>) -> (usize, usize) {
+    #[cfg(test)]
+    if let Some((d, a)) = VI_SCHED_OVERRIDE.with(|c| c.get()) {
+        return (d.max(1), a.max(1));
+    }
+    let threads = pool
+        .map(|p| p.current_num_threads())
+        .unwrap_or_else(rayon::current_num_threads)
+        .max(1);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let cap = 4usize;
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let cap = 8usize;
+    let dot_tasks = threads.min(cap);
+    let axpy_tasks = threads.min(cap);
+    (dot_tasks, axpy_tasks)
+}
+
 #[inline]
 fn run_in_pool<R: Send>(pool: Option<&Arc<rayon::ThreadPool>>, f: impl FnOnce() -> R + Send) -> R {
     if let Some(p) = pool {
@@ -2875,7 +2912,10 @@ pub fn bayesr_vi_core_impl<B: BayesMarkerBackend>(
 
     #[cfg(test)]
     let t_init_stats = vi_profile_enabled().then(std::time::Instant::now);
-    let fused_2bit_spec = backend.fused_2bit_spec();
+    let mut fused_2bit_spec = backend.fused_2bit_spec();
+    if let Some(ref mut spec) = fused_2bit_spec {
+        spec.ensure_luts_f64();
+    }
     let (x2, mean_x, msx) = if let Some(ref spec) = fused_2bit_spec {
         let (x2, mean_x) = compute_x2_mean_x_2bit(backend, spec, n, p)?;
         let msx = x2.iter().sum::<f64>() / (n as f64) - mean_x.iter().map(|v| v * v).sum::<f64>();
@@ -3475,8 +3515,9 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
     if let (Some(gram), Some(scratch)) = (block_gram_cache, block_gs_scratch) {
         let par_pool: Option<Arc<rayon::ThreadPool>> = backend.thread_pool().cloned();
         let block_size = gram.block_size;
-        let axpy_chunk_samples = ((n.div_ceil(8)).max(256) + 3) & !3;
-        let dot_chunk_rows = (block_size / 8).max(4);
+        let (dot_tasks, axpy_tasks) = resolve_block_gs_task_counts(par_pool.as_ref());
+        let axpy_chunk_samples = ((n.div_ceil(axpy_tasks)).max(256) + 3) & !3;
+        let dot_chunk_rows = ((block_size.div_ceil(dot_tasks)).max(4) + 3) & !3;
 
         if let (Some(m_dense), Some(order)) = (dense_matrix, scan_indices) {
             for (blk_idx, block_indices) in order.chunks(block_size).enumerate() {
@@ -3610,6 +3651,21 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                 }
             }
         } else if let Some(spec) = fused_2bit_spec {
+            let use_unique_subset_fast =
+                !spec.full_sample_fast && !spec.unique_subset_even_mask.is_empty();
+            let use_full_simd_dot = spec.full_sample_fast || use_unique_subset_fast;
+            if use_unique_subset_fast {
+                if scratch.residual_padded_f64.len() != spec.n_samples_total {
+                    scratch
+                        .residual_padded_f64
+                        .resize(spec.n_samples_total, 0.0);
+                } else {
+                    scratch.residual_padded_f64.fill(0.0);
+                }
+                for (i, &s) in spec.sample_indices.iter().enumerate() {
+                    scratch.residual_padded_f64[s] = state.residual[i];
+                }
+            }
             let mut blk_idx = 0usize;
             backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
                 let chunk_rows = row_end - row_start;
@@ -3621,21 +3677,6 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                     // Phase 1: Parallel 2-bit block dot products.
                     #[cfg(test)]
                     let t_p1 = prof_on.then(std::time::Instant::now);
-                    let use_unique_subset_fast =
-                        !spec.full_sample_fast && !spec.unique_subset_even_mask.is_empty();
-                    let use_full_simd_dot = spec.full_sample_fast || use_unique_subset_fast;
-                    if use_unique_subset_fast {
-                        if scratch.residual_padded_f64.len() != spec.n_samples_total {
-                            scratch
-                                .residual_padded_f64
-                                .resize(spec.n_samples_total, 0.0);
-                        } else {
-                            scratch.residual_padded_f64.fill(0.0);
-                        }
-                        for (i, &s) in spec.sample_indices.iter().enumerate() {
-                            scratch.residual_padded_f64[s] = state.residual[i];
-                        }
-                    }
                     let dot_residual_ref: &[f64] = if use_unique_subset_fast {
                         &scratch.residual_padded_f64
                     } else {
@@ -3821,7 +3862,7 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                             };
                             let target_len = target_residual.len();
                             let chunk_sz = if use_unique_subset_fast {
-                                ((target_len.div_ceil(8)).max(256) + 3) & !3
+                                ((target_len.div_ceil(axpy_tasks)).max(256) + 3) & !3
                             } else {
                                 axpy_chunk_samples
                             };
@@ -3896,8 +3937,10 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                                 }
                             }
                             if use_unique_subset_fast {
-                                for (i, &s) in spec.sample_indices.iter().enumerate() {
-                                    state.residual[i] = scratch.residual_padded_f64[s];
+                                for &s in &spec.non_train_indices {
+                                    if s < spec.n_samples_total {
+                                        scratch.residual_padded_f64[s] = 0.0;
+                                    }
                                 }
                             }
                         } else {
@@ -3963,6 +4006,11 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                 }
                 Ok(())
             })?;
+            if use_unique_subset_fast {
+                for (i, &s) in spec.sample_indices.iter().enumerate() {
+                    state.residual[i] = scratch.residual_padded_f64[s];
+                }
+            }
         } else {
             let mut blk_idx = 0usize;
             backend.for_each_block(|row_start, row_end, marker_block| {
@@ -4893,7 +4941,10 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
 
     #[cfg(test)]
     let t_init_stats = vi_profile_enabled().then(std::time::Instant::now);
-    let fused_2bit_spec = backend.fused_2bit_spec();
+    let mut fused_2bit_spec = backend.fused_2bit_spec();
+    if let Some(ref mut spec) = fused_2bit_spec {
+        spec.ensure_luts_f64();
+    }
     let (x2, mean_x, msx) = if let Some(ref spec) = fused_2bit_spec {
         let (x2, mean_x) = compute_x2_mean_x_2bit(backend, spec, n, p)?;
         let msx = x2.iter().sum::<f64>() / (n as f64) - mean_x.iter().map(|v| v * v).sum::<f64>();
@@ -13539,6 +13590,12 @@ mod tests {
                 None,
             )
             .unwrap();
+            // Production fused_2bit_spec() must reject duplicate sample_indices and return None
+            // (routing to decoded fallback), distinct from manual spec multiplicity checks below.
+            assert!(
+                b_d.fused_2bit_spec().is_none(),
+                "production fused_2bit_spec must return None for duplicate sample_indices"
+            );
             let (ref_dx2, ref_dmn) =
                 compute_x2_mean_x_2bit_serial_ref(&mut b_d, &spec_dup, dup_sub.len(), p).unwrap();
             let (got_dx2, got_dmn) =
@@ -13997,8 +14054,13 @@ mod tests {
                         );
                     });
                     times.push(t0.elapsed().as_secs_f64() * 1e3);
-                    max_err = strict_max_abs_diff(&u_buf, &u_ref).expect("finite dot");
+                    let iter_err = strict_max_abs_diff(&u_buf, &u_ref).expect("finite dot");
+                    max_err = max_err.max(iter_err);
                 }
+                assert!(
+                    max_err < 1e-10,
+                    "{name} T={threads} cumulative max_err={max_err:.3e} >= 1e-10"
+                );
                 times.sort_by(|a, b| a.total_cmp(b));
                 let med = times[repeats / 2];
                 if threads == 8 && name == "dot_scalar_ref" {
@@ -14115,8 +14177,13 @@ mod tests {
                         });
                     }
                     times.push(t0.elapsed().as_secs_f64() * 1e3);
-                    max_err = strict_max_abs_diff(&r_buf, &r_ref).expect("finite axpy");
+                    let iter_err = strict_max_abs_diff(&r_buf, &r_ref).expect("finite axpy");
+                    max_err = max_err.max(iter_err);
                 }
+                assert!(
+                    max_err < 1e-10,
+                    "{name} T={threads} cumulative max_err={max_err:.3e} >= 1e-10"
+                );
                 times.sort_by(|a, b| a.total_cmp(b));
                 let med = times[repeats / 2];
                 if threads == 8 && name == "axpy_scalar_ref" {
@@ -14187,5 +14254,543 @@ mod tests {
             sub_times[0],
             sub_ser_ms / sub_med
         );
+    }
+
+    #[test]
+    #[ignore = "P1.3a-2c scheduling, BlockGS, sweep-count & 80% CV subset sweep (n=10000, p=100000)"]
+    fn test_30_p13a2c_scheduling_and_scaling_sweep() {
+        use rand::Rng;
+
+        struct EnvRestoreGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestoreGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+        let _env_lock = crate::bayes::BAYES_FUSED_2BIT_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _fused_guard = EnvRestoreGuard {
+            key: "JX_BAYES_FUSED_2BIT",
+            prev: std::env::var_os("JX_BAYES_FUSED_2BIT"),
+        };
+        std::env::set_var("JX_BAYES_FUSED_2BIT", "1");
+
+        let n_total = 10_000usize;
+        let p = 100_000usize;
+        let bps = n_total.div_ceil(4);
+        let mut rng = StdRng::seed_from_u64(3001);
+        let mut packed = vec![0u8; p * bps];
+        let row_flip = vec![false; p];
+        let mut row_mean = vec![0.0_f32; p];
+        let mut row_inv_sd = vec![0.0_f32; p];
+        for j in 0..p {
+            let mut s = (j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5A5A_A5A5;
+            let row = &mut packed[j * bps..(j + 1) * bps];
+            let mut sum = 0u64;
+            let mut sum_sq = 0u64;
+            for (bi, byte) in row.iter_mut().enumerate() {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let mut v = (s >> 56) as u8;
+                for shift in [0u8, 2, 4, 6] {
+                    if ((v >> shift) & 3) == 1 {
+                        v ^= 1 << shift;
+                    }
+                }
+                *byte = v;
+                let base = bi * 4;
+                for k in 0..4 {
+                    if base + k < n_total {
+                        let code = (v >> (k * 2)) & 3;
+                        let d = match code {
+                            0 => 0u64,
+                            2 => 1u64,
+                            3 => 2u64,
+                            _ => 0u64,
+                        };
+                        sum += d;
+                        sum_sq += d * d;
+                    }
+                }
+            }
+            let mean = (sum as f64) / (n_total as f64);
+            let var = (sum_sq as f64) / (n_total as f64) - mean * mean;
+            row_mean[j] = mean as f32;
+            row_inv_sd[j] = if var > 1e-12 {
+                (1.0 / var.sqrt()) as f32
+            } else {
+                0.0
+            };
+        }
+        let y_full: Vec<f64> = (0..n_total).map(|_| rng.random_range(-1.5..1.5)).collect();
+        let x_full = vec![1.0_f64; n_total];
+        let all_samples: Vec<usize> = (0..n_total).collect();
+        let sub_samples: Vec<usize> = (0..n_total).filter(|i| i % 5 != 0).collect();
+        let y_sub: Vec<f64> = sub_samples.iter().map(|&s| y_full[s]).collect();
+        let x_sub = vec![1.0_f64; sub_samples.len()];
+        let pool8 = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(8)
+                .build()
+                .expect("pool8"),
+        );
+
+        let run_case = |label: &str,
+                        samples: &[usize],
+                        y: &[f64],
+                        x: &[f64],
+                        block_gs: Option<usize>,
+                        accel: HyperparamAccel,
+                        max_iter: usize,
+                        dot_k: usize,
+                        axpy_k: usize| {
+            let mut src = BayesPackedSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp: bps,
+            };
+            let mut backend = PackedBayesBackend::new(
+                &mut src,
+                n_total,
+                p,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                None,
+                samples,
+                Some(4096),
+                Some(&pool8),
+            )
+            .expect("backend");
+            let cfg = BayesRViConfig {
+                max_iter,
+                block_gs_size: block_gs,
+                hyperparam_accel: accel,
+                elbo_abs_tol: 0.0,
+                elbo_rel_tol: 0.0,
+                beta_tol: 0.0,
+                ..BayesRViConfig::default()
+            };
+            let (res, prof, wall_ms) = with_vi_sched_override(dot_k, axpy_k, || {
+                VI_PROFILE.with(|c| *c.borrow_mut() = Some(BayesRViProfileTimings::default()));
+                let t0 = std::time::Instant::now();
+                let res = bayesr_vi_core_impl(&mut backend, None, y, x, 1, &cfg).expect("vi");
+                let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+                let prof = VI_PROFILE.with(|c| c.borrow_mut().take().unwrap_or_default());
+                (res, prof, wall_ms)
+            });
+            let sw = res.full_sweeps.max(1) as f64;
+            let p1_sw = (prof.phase1_dot_ns as f64 / 1e6) / sw;
+            let p2_sw = (prof.phase2_gs_ns as f64 / 1e6) / sw;
+            let p3_sw = (prof.phase3_axpy_ns as f64 / 1e6) / sw;
+            let estep_sw = (prof.estep_total_ns as f64 / 1e6) / sw;
+            let gram_ms = prof.gram_precompute_ns as f64 / 1e6;
+            let init_ms = prof.init_stats_ns as f64 / 1e6;
+            println!(
+                "{label:<28} | sw={:2} B={:3} K=({dot_k},{axpy_k}) | tot={wall_ms:7.1}ms | init={init_ms:5.1} gram={gram_ms:6.1} | /sw: p1={p1_sw:5.1} p2={p2_sw:4.1} p3={p3_sw:5.1} estep={estep_sw:6.1}ms | gmem={:5.1}MiB",
+                res.full_sweeps,
+                prof.effective_block_size,
+                (res.gram_cache_bytes as f64) / (1024.0 * 1024.0)
+            );
+            (res, prof, wall_ms, estep_sw)
+        };
+
+        let assert_block_contract = |tag: &str,
+                                     expected_b: usize,
+                                     expected_fixed_sweeps: Option<usize>,
+                                     expect_squarem: bool,
+                                     seq_res: &BayesRViResult,
+                                     blk_res: &BayesRViResult,
+                                     blk_prof: &BayesRViProfileTimings|
+         -> f64 {
+            assert_eq!(
+                blk_prof.backend,
+                Some(ViProfileBackend::Fused2Bit),
+                "{tag}: expected Fused2Bit backend, got {:?}",
+                blk_prof.backend
+            );
+            assert_eq!(
+                blk_prof.effective_block_size, expected_b,
+                "{tag}: effective_block_size mismatch"
+            );
+            assert!(
+                blk_res.gram_cache_bytes > 0 && blk_prof.gram_precompute_ns > 0,
+                "{tag}: expected Gram cache hit (bytes={}, ns={})",
+                blk_res.gram_cache_bytes,
+                blk_prof.gram_precompute_ns
+            );
+            let max_db = strict_max_abs_diff(&seq_res.beta, &blk_res.beta)
+                .unwrap_or_else(|e| panic!("{tag}: non-finite beta: {e}"));
+            assert!(max_db < 1e-10, "{tag}: max_db={max_db:.3e}");
+            assert!(
+                blk_res.max_elbo_drop.is_finite() && blk_res.max_elbo_drop <= 1e-8,
+                "{tag}: max_elbo_drop={:.3e}",
+                blk_res.max_elbo_drop
+            );
+            assert_eq!(
+                blk_res.full_sweeps, seq_res.full_sweeps,
+                "{tag}: full_sweeps mismatch"
+            );
+            if let Some(exp_sw) = expected_fixed_sweeps {
+                assert_eq!(
+                    blk_res.full_sweeps, exp_sw,
+                    "{tag}: expected {exp_sw} sweeps"
+                );
+            }
+            assert_eq!(
+                blk_res.stop_reason, seq_res.stop_reason,
+                "{tag}: stop_reason mismatch"
+            );
+            if expect_squarem {
+                assert!(
+                    blk_res.squarem_trial_sweeps > 0,
+                    "{tag}: expected SQUAREM trial sweeps > 0"
+                );
+                assert_eq!(
+                    blk_res.squarem_trial_sweeps, seq_res.squarem_trial_sweeps,
+                    "{tag}: squarem_trial_sweeps mismatch"
+                );
+                assert_eq!(
+                    blk_res.squarem_accepted_steps, seq_res.squarem_accepted_steps,
+                    "{tag}: squarem_accepted_steps mismatch"
+                );
+                assert_eq!(
+                    blk_res.squarem_rejected_steps, seq_res.squarem_rejected_steps,
+                    "{tag}: squarem_rejected_steps mismatch"
+                );
+            }
+            max_db
+        };
+
+        println!("\n=== P1.3a-2c Part 1: Dot(4/6/8) x AXPY(2/4/6/8) Concurrency Grid (Full CAVI 10k x 100k, B=128, sw=5) ===");
+        let (ref5, _, seq5_ms, _) = run_case(
+            "Full Seq(CAVI)",
+            &all_samples,
+            &y_full,
+            &x_full,
+            None,
+            HyperparamAccel::None,
+            5,
+            8,
+            8,
+        );
+        let mut best_k = (8usize, 8usize);
+        let mut best_estep = f64::INFINITY;
+        for &dk in &[4usize, 6, 8] {
+            for &ak in &[2usize, 4, 6, 8] {
+                let (res, prof, _, estep_sw) = run_case(
+                    &format!("Full B=128 K=({dk},{ak})"),
+                    &all_samples,
+                    &y_full,
+                    &x_full,
+                    Some(128),
+                    HyperparamAccel::None,
+                    5,
+                    dk,
+                    ak,
+                );
+                assert_block_contract(
+                    &format!("Part1 K=({dk},{ak})"),
+                    128,
+                    Some(5),
+                    false,
+                    &ref5,
+                    &res,
+                    &prof,
+                );
+                if estep_sw < best_estep {
+                    best_estep = estep_sw;
+                    best_k = (dk, ak);
+                }
+            }
+        }
+        println!("--> Best concurrency on Full B=128: K={best_k:?} (estep/sw={best_estep:.1}ms, Seq5={seq5_ms:.1}ms)");
+
+        println!("\n=== P1.3a-2c Part 2: BlockGS(64/128/256/512) x Sweeps(5/20/50) (Full CAVI 10k x 100k, K={best_k:?}) ===");
+        for &sweeps in &[5usize, 20, 50] {
+            let (seq_res, _, seq_ms, _) = run_case(
+                &format!("Full Seq(CAVI) sw={sweeps}"),
+                &all_samples,
+                &y_full,
+                &x_full,
+                None,
+                HyperparamAccel::None,
+                sweeps,
+                best_k.0,
+                best_k.1,
+            );
+            for &b in &[64usize, 128, 256, 512] {
+                let (blk_res, blk_prof, blk_ms, _) = run_case(
+                    &format!("Full B={b} sw={sweeps}"),
+                    &all_samples,
+                    &y_full,
+                    &x_full,
+                    Some(b),
+                    HyperparamAccel::None,
+                    sweeps,
+                    best_k.0,
+                    best_k.1,
+                );
+                let max_db = assert_block_contract(
+                    &format!("Part2 B={b} sw={sweeps}"),
+                    b,
+                    Some(sweeps),
+                    false,
+                    &seq_res,
+                    &blk_res,
+                    &blk_prof,
+                );
+                println!(
+                    "    -> vs Seq(CAVI,sw={sweeps}): {:.2}x (max_db={max_db:.2e}, elbo_drop={:.2e}, stop={:?})",
+                    seq_ms / blk_ms,
+                    blk_res.max_elbo_drop,
+                    blk_res.stop_reason
+                );
+            }
+        }
+
+        println!("\n=== P1.3a-2c Part 3: 80% CV Unique Subset CAVI (8k/10k x 100k, sw=5/20, K={best_k:?}) ===");
+        for &sweeps in &[5usize, 20] {
+            let (ref_sub, _, seq_ms, _) = run_case(
+                &format!("Sub80 Seq(CAVI) sw={sweeps}"),
+                &sub_samples,
+                &y_sub,
+                &x_sub,
+                None,
+                HyperparamAccel::None,
+                sweeps,
+                best_k.0,
+                best_k.1,
+            );
+            for &b in &[128usize, 256] {
+                let (blk_sub, blk_prof, blk_ms, _) = run_case(
+                    &format!("Sub80 B={b} sw={sweeps}"),
+                    &sub_samples,
+                    &y_sub,
+                    &x_sub,
+                    Some(b),
+                    HyperparamAccel::None,
+                    sweeps,
+                    best_k.0,
+                    best_k.1,
+                );
+                let max_db = assert_block_contract(
+                    &format!("Part3 Sub80 B={b} sw={sweeps}"),
+                    b,
+                    Some(sweeps),
+                    false,
+                    &ref_sub,
+                    &blk_sub,
+                    &blk_prof,
+                );
+                println!(
+                    "    -> vs Sub80 Seq(CAVI,sw={sweeps}): {:.2}x (max_db={max_db:.2e}, elbo_drop={:.2e})",
+                    seq_ms / blk_ms,
+                    blk_sub.max_elbo_drop
+                );
+            }
+        }
+
+        println!("\n=== P1.3a-2c Part 4: SQUAREM (HyperparamAccel::SquaremPi) Full & 80% CV Subset (B=128, max_iter=20, K={best_k:?}) ===");
+        for (tag, samples, y, x) in [
+            ("Full", &all_samples[..], &y_full[..], &x_full[..]),
+            ("Sub80", &sub_samples[..], &y_sub[..], &x_sub[..]),
+        ] {
+            let (seq_sq, _, seq_ms, _) = run_case(
+                &format!("{tag} Seq+SQ it=20"),
+                samples,
+                y,
+                x,
+                None,
+                HyperparamAccel::SquaremPi,
+                20,
+                best_k.0,
+                best_k.1,
+            );
+            let (blk_sq, blk_prof, blk_ms, _) = run_case(
+                &format!("{tag} B=128+SQ it=20"),
+                samples,
+                y,
+                x,
+                Some(128),
+                HyperparamAccel::SquaremPi,
+                20,
+                best_k.0,
+                best_k.1,
+            );
+            let max_db = assert_block_contract(
+                &format!("Part4 {tag} B=128+SQ"),
+                128,
+                None,
+                true,
+                &seq_sq,
+                &blk_sq,
+                &blk_prof,
+            );
+            println!(
+                "    -> {tag} B=128+SQ vs Seq+SQ: {:.2}x | full_sw={} sq_trials={} sq_acc={} sq_rej={} max_db={max_db:.2e} max_elbo_drop={:.2e} stop={:?}",
+                seq_ms / blk_ms,
+                blk_sq.full_sweeps,
+                blk_sq.squarem_trial_sweeps,
+                blk_sq.squarem_accepted_steps,
+                blk_sq.squarem_rejected_steps,
+                blk_sq.max_elbo_drop,
+                blk_sq.stop_reason
+            );
+        }
+    }
+
+    #[test]
+    fn test_31_p13a2c_subset_squarem_rollback_and_residual_parity() {
+        use rand::Rng;
+
+        struct EnvRestoreGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestoreGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+        let _env_lock = crate::bayes::BAYES_FUSED_2BIT_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _fused_guard = EnvRestoreGuard {
+            key: "JX_BAYES_FUSED_2BIT",
+            prev: std::env::var_os("JX_BAYES_FUSED_2BIT"),
+        };
+        std::env::set_var("JX_BAYES_FUSED_2BIT", "1");
+
+        // Non-multiple-of-4 n_total with 80% unique CV subset to exercise hoisted scatter/gather,
+        // non-train zeroing, and SQUAREM trial / accept / reject residual rebuild.
+        let n_total = 257usize;
+        let p = 192usize;
+        let bps = n_total.div_ceil(4);
+        let mut rng = StdRng::seed_from_u64(3101);
+        let mut packed = vec![0u8; p * bps];
+        let row_flip = vec![false; p];
+        let mut row_mean = vec![0.0_f32; p];
+        let mut row_inv_sd = vec![0.0_f32; p];
+        for j in 0..p {
+            let row = &mut packed[j * bps..(j + 1) * bps];
+            let mut sum = 0u64;
+            let mut sum_sq = 0u64;
+            for (bi, byte) in row.iter_mut().enumerate() {
+                let mut v = rng.random::<u8>();
+                for shift in [0u8, 2, 4, 6] {
+                    if ((v >> shift) & 3) == 1 {
+                        v ^= 1 << shift;
+                    }
+                }
+                *byte = v;
+                let base = bi * 4;
+                for k in 0..4 {
+                    if base + k < n_total {
+                        let d = match (v >> (k * 2)) & 3 {
+                            0 => 0u64,
+                            2 => 1u64,
+                            3 => 2u64,
+                            _ => 0u64,
+                        };
+                        sum += d;
+                        sum_sq += d * d;
+                    }
+                }
+            }
+            let mean = (sum as f64) / (n_total as f64);
+            let var = (sum_sq as f64) / (n_total as f64) - mean * mean;
+            row_mean[j] = mean as f32;
+            row_inv_sd[j] = if var > 1e-12 {
+                (1.0 / var.sqrt()) as f32
+            } else {
+                0.0
+            };
+        }
+        let sub_samples: Vec<usize> = (0..n_total).filter(|i| i % 5 != 0).collect();
+        let y_sub: Vec<f64> = (0..sub_samples.len())
+            .map(|_| rng.random_range(-2.0..2.0))
+            .collect();
+        let x_sub = vec![1.0_f64; sub_samples.len()];
+
+        let run = |block_gs: Option<usize>| {
+            let mut src = BayesPackedSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp: bps,
+            };
+            let mut backend = PackedBayesBackend::new(
+                &mut src,
+                n_total,
+                p,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                None,
+                &sub_samples,
+                Some(64),
+                None,
+            )
+            .expect("backend");
+            let cfg = BayesRViConfig {
+                max_iter: 30,
+                block_gs_size: block_gs,
+                hyperparam_accel: HyperparamAccel::SquaremPi,
+                elbo_abs_tol: 0.0,
+                elbo_rel_tol: 0.0,
+                beta_tol: 0.0,
+                ..BayesRViConfig::default()
+            };
+            VI_PROFILE.with(|c| *c.borrow_mut() = Some(BayesRViProfileTimings::default()));
+            let res = bayesr_vi_core_impl(&mut backend, None, &y_sub, &x_sub, 1, &cfg).expect("vi");
+            let prof = VI_PROFILE.with(|c| c.borrow_mut().take().unwrap_or_default());
+            (res, prof)
+        };
+
+        let (seq_res, _) = run(None);
+        let (blk_res, blk_prof) = run(Some(32));
+
+        assert_eq!(blk_prof.backend, Some(ViProfileBackend::Fused2Bit));
+        assert_eq!(blk_prof.effective_block_size, 32);
+        assert!(blk_res.gram_cache_bytes > 0 && blk_prof.gram_precompute_ns > 0);
+        let max_db = strict_max_abs_diff(&seq_res.beta, &blk_res.beta).expect("finite beta");
+        assert!(max_db < 1e-10, "Sub80 SQUAREM max_db={max_db:.3e}");
+        assert!(
+            blk_res.max_elbo_drop.is_finite() && blk_res.max_elbo_drop <= 1e-8,
+            "Sub80 SQUAREM max_elbo_drop={:.3e}",
+            blk_res.max_elbo_drop
+        );
+        assert!(
+            blk_res.squarem_trial_sweeps > 0,
+            "expected SQUAREM trial sweeps > 0"
+        );
+        assert!(
+            blk_res.squarem_rejected_steps > 0,
+            "expected SQUAREM rejection rollback to be exercised"
+        );
+        assert!(
+            blk_res.squarem_rejected_steps > 0,
+            "expected SQUAREM rejection rollback to be exercised"
+        );
+        assert_eq!(blk_res.full_sweeps, seq_res.full_sweeps);
+        assert_eq!(blk_res.squarem_trial_sweeps, seq_res.squarem_trial_sweeps);
+        assert_eq!(
+            blk_res.squarem_accepted_steps,
+            seq_res.squarem_accepted_steps
+        );
+        assert_eq!(
+            blk_res.squarem_rejected_steps,
+            seq_res.squarem_rejected_steps
+        );
+        assert_eq!(blk_res.stop_reason, seq_res.stop_reason);
     }
 }

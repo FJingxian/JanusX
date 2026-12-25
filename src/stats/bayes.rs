@@ -2698,6 +2698,25 @@ impl Bayes2BitDirectSpec {
             .collect()
     }
 
+    /// Lazily materialize FP64 LUTs on demand (used by BayesR VI SIMD kernels so
+    /// Gibbs models do not pay the 32 * p byte overhead).
+    #[inline]
+    pub(crate) fn ensure_luts_f64(&mut self) {
+        if self.luts_f64.len() != self.luts.len() {
+            self.luts_f64 = Self::luts_to_f64(&self.luts);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lut_f64(&self, j: usize) -> [f64; 4] {
+        if let Some(&lut) = self.luts_f64.get(j) {
+            lut
+        } else {
+            let lut = self.luts[j];
+            [lut[0] as f64, lut[1] as f64, lut[2] as f64, lut[3] as f64]
+        }
+    }
+
     #[inline]
     pub(crate) fn build_unique_subset_even_mask(
         n_samples_total: usize,
@@ -3480,7 +3499,8 @@ pub(crate) fn compute_x2_mean_x_2bit<B: BayesMarkerBackend>(
                         } else {
                             count_c023_subset(row, &spec.sample_indices)
                         };
-                        let (sq, mn) = finalize_x2_mean_x_f64(c0, c2, c3, &spec.luts_f64[j], inv_n);
+                        let lut64 = spec.lut_f64(j);
+                        let (sq, mn) = finalize_x2_mean_x_f64(c0, c2, c3, &lut64, inv_n);
                         *x2_dst = sq;
                         *mean_dst = mn;
                     });
@@ -3501,7 +3521,8 @@ pub(crate) fn compute_x2_mean_x_2bit<B: BayesMarkerBackend>(
                 } else {
                     count_c023_subset(row, &spec.sample_indices)
                 };
-                let (sq, mn) = finalize_x2_mean_x_f64(c0, c2, c3, &spec.luts_f64[j], inv_n);
+                let lut64 = spec.lut_f64(j);
+                let (sq, mn) = finalize_x2_mean_x_f64(c0, c2, c3, &lut64, inv_n);
                 x2_chunk[offset] = sq;
                 mean_chunk[offset] = mn;
             }
@@ -4128,7 +4149,6 @@ impl BayesMarkerBackend for PackedBayesBackend<'_, '_> {
                 self.row_inv_sd[j],
             ));
         }
-        let luts_f64 = Bayes2BitDirectSpec::luts_to_f64(&luts);
         let unique_subset_even_mask = Bayes2BitDirectSpec::build_unique_subset_even_mask(
             self.n_samples_total,
             self.full_sample_fast,
@@ -4142,7 +4162,7 @@ impl BayesMarkerBackend for PackedBayesBackend<'_, '_> {
             non_train_indices,
             train_mask,
             luts,
-            luts_f64,
+            luts_f64: Vec::new(),
             unique_subset_even_mask,
         })
     }

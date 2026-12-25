@@ -38,8 +38,9 @@ use crate::bayes::{
     PackedBayesBackend,
 };
 use crate::blas::{
-    cblas_dsyrk_dispatch, AccelerateWorkerThreadGuard, CblasInt, OpenBlasThreadGuard,
-    CBLAS_COL_MAJOR, CBLAS_TRANS, CBLAS_UPPER,
+    cblas_dgemm_dispatch, cblas_dsyrk_dispatch, lapack_dsyevd_dispatch,
+    AccelerateWorkerThreadGuard, CblasInt, OpenBlasThreadGuard, CBLAS_COL_MAJOR, CBLAS_NO_TRANS,
+    CBLAS_TRANS, CBLAS_UPPER,
 };
 use crate::stats_common::{get_cached_pool, parse_index_vec_i64_value_error};
 
@@ -62,6 +63,13 @@ const SQUAREM_LOG_VAR_MIN: f64 = -27.631_021_115_928_547;
 const SQUAREM_LOG_VAR_MAX: f64 = 20.0;
 const SQUAREM_COOLDOWN_REJECT_TRIGGER: usize = 2;
 const SQUAREM_COOLDOWN_SKIP_CYCLES: usize = 2;
+const HYBRID_VI_MAX_N: usize = 6_000;
+const HYBRID_VI_MAX_MEM_BYTES: usize = 1_536 * 1024 * 1024;
+const HYBRID_VI_CYCLE1_MAX_ITER: usize = 25;
+const HYBRID_VI_CYCLE2_MAX_ITER: usize = 40;
+const HYBRID_VI_TOL: f64 = 1.0e-3;
+const HYBRID_VI_ELBO_REL_TOL: f64 = 1.0e-5;
+const HYBRID_VI_CHUNK_ROWS: usize = 2048;
 
 /// Independent solver dispatch selector for BayesR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +80,8 @@ pub enum BayesRSolver {
     Vi,
     /// GPU-native Active-set Variational BayesR (planned for P1).
     ActiveVi,
+    /// Whitened Hybrid GBLUP + Multi-Order Sparse BayesR-VI (`FB1+M2`).
+    HybridVi,
 }
 
 impl BayesRSolver {
@@ -80,8 +90,11 @@ impl BayesRSolver {
             "gibbs" => Ok(Self::Gibbs),
             "vi" | "cavi" | "full_vi" | "full-vi" => Ok(Self::Vi),
             "active_vi" | "active-vi" | "activevi" => Ok(Self::ActiveVi),
+            "hybrid_vi" | "hybrid-vi" | "hybridvi" | "whitened_vi" | "whitened-vi" => {
+                Ok(Self::HybridVi)
+            }
             other => Err(format!(
-                "Unknown BayesR solver '{other}'; expected one of 'gibbs', 'vi', 'active_vi'"
+                "Unknown BayesR solver '{other}'; expected one of 'gibbs', 'vi', 'active_vi', 'hybrid_vi'"
             )),
         }
     }
@@ -91,6 +104,7 @@ impl BayesRSolver {
             Self::Gibbs => "gibbs",
             Self::Vi => "vi",
             Self::ActiveVi => "active_vi",
+            Self::HybridVi => "hybrid_vi",
         }
     }
 }
@@ -5583,8 +5597,685 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
     })
 }
 
+/// Solve small symmetric positive-definite system `A x = b` via Cholesky
+/// decomposition, returning `(x, ln|A|)`.
+fn solve_spd_cholesky_with_logdet(
+    a: &[f64],
+    b: &[f64],
+    q: usize,
+) -> Result<(Vec<f64>, f64), String> {
+    let mut l = vec![0.0_f64; q * q];
+    let mut logdet = 0.0_f64;
+    for i in 0..q {
+        for j in 0..=i {
+            let mut sum = a[i * q + j];
+            for k in 0..j {
+                sum -= l[i * q + k] * l[j * q + k];
+            }
+            if i == j {
+                if !(sum.is_finite() && sum > 0.0) {
+                    return Err(
+                        "HybridVi REML covariate Gram matrix is not positive definite".to_string(),
+                    );
+                }
+                let diag = sum.sqrt();
+                l[i * q + j] = diag;
+                logdet += 2.0 * diag.ln();
+            } else {
+                l[i * q + j] = sum / l[j * q + j];
+            }
+        }
+    }
+    let mut z = vec![0.0_f64; q];
+    for i in 0..q {
+        let mut sum = b[i];
+        for k in 0..i {
+            sum -= l[i * q + k] * z[k];
+        }
+        z[i] = sum / l[i * q + i];
+    }
+    let mut x = vec![0.0_f64; q];
+    for i in (0..q).rev() {
+        let mut sum = z[i];
+        for k in (i + 1)..q {
+            sum -= l[k * q + i] * x[k];
+        }
+        x[i] = sum / l[i * q + i];
+    }
+    Ok((x, logdet))
+}
+
+/// Exact 1D profile REML over `h2 in [1e-5, 0.99999]` in GRM eigenspace.
+/// Supports arbitrary fixed-effect covariates `utx` (`n x q`, row-major).
+fn fit_hybrid_reml_1d(
+    d: &[f64],
+    uty: &[f64],
+    utx: &[f64],
+    q: usize,
+) -> Result<(f64, Vec<f64>, f64, f64), String> {
+    let n = d.len();
+    let df = (n.saturating_sub(q)).max(1) as f64;
+    let eval_ll = |h2: f64| -> Result<(f64, Vec<f64>, f64), String> {
+        let mut logdet_v = 0.0_f64;
+        if q == 1 {
+            let mut sum_w11 = INV_VAR_B_FIXED;
+            let mut sum_w1y = 0.0_f64;
+            for i in 0..n {
+                let vi = (h2 * d[i] + (1.0 - h2)).max(VAR_FLOOR);
+                let wi = 1.0 / vi;
+                logdet_v += vi.ln();
+                let x0 = utx[i];
+                sum_w11 += wi * x0 * x0;
+                sum_w1y += wi * x0 * uty[i];
+            }
+            let alpha0 = sum_w1y / sum_w11.max(VAR_FLOOR);
+            let mut rss_w = 0.0_f64;
+            for i in 0..n {
+                let vi = (h2 * d[i] + (1.0 - h2)).max(VAR_FLOOR);
+                let ri = uty[i] - alpha0 * utx[i];
+                rss_w += ri * ri / vi;
+            }
+            let sigma_p2 = (rss_w / df).max(VAR_FLOOR);
+            let ll = -0.5 * (logdet_v + sum_w11.max(VAR_FLOOR).ln() + df * sigma_p2.ln());
+            Ok((ll, vec![alpha0], sigma_p2))
+        } else {
+            let mut a = vec![0.0_f64; q * q];
+            let mut b = vec![0.0_f64; q];
+            for k in 0..q {
+                a[k * q + k] = INV_VAR_B_FIXED;
+            }
+            for i in 0..n {
+                let vi = (h2 * d[i] + (1.0 - h2)).max(VAR_FLOOR);
+                let wi = 1.0 / vi;
+                logdet_v += vi.ln();
+                let x_row = &utx[i * q..(i + 1) * q];
+                let yi = uty[i];
+                for r in 0..q {
+                    let wxr = wi * x_row[r];
+                    b[r] += wxr * yi;
+                    for c in 0..=r {
+                        a[r * q + c] += wxr * x_row[c];
+                    }
+                }
+            }
+            for r in 0..q {
+                for c in (r + 1)..q {
+                    a[r * q + c] = a[c * q + r];
+                }
+            }
+            let (alpha, logdet_a) = solve_spd_cholesky_with_logdet(&a, &b, q)?;
+            let mut rss_w = 0.0_f64;
+            for i in 0..n {
+                let vi = (h2 * d[i] + (1.0 - h2)).max(VAR_FLOOR);
+                let x_row = &utx[i * q..(i + 1) * q];
+                let mut pred = 0.0_f64;
+                for k in 0..q {
+                    pred += x_row[k] * alpha[k];
+                }
+                let ri = uty[i] - pred;
+                rss_w += ri * ri / vi;
+            }
+            let sigma_p2 = (rss_w / df).max(VAR_FLOOR);
+            let ll = -0.5 * (logdet_v + logdet_a + df * sigma_p2.ln());
+            Ok((ll, alpha, sigma_p2))
+        }
+    };
+
+    let grid_n = 50usize;
+    let mut best_h2 = 0.5_f64;
+    let mut best_ll = f64::NEG_INFINITY;
+    for g in 0..=grid_n {
+        let h2 = 1.0e-4 + (0.999 - 1.0e-4) * (g as f64) / (grid_n as f64);
+        let (ll, _, _) = eval_ll(h2)?;
+        if ll > best_ll {
+            best_ll = ll;
+            best_h2 = h2;
+        }
+    }
+    let step = (0.999 - 1.0e-4) / (grid_n as f64);
+    let mut lo = (best_h2 - step).max(1.0e-5);
+    let mut hi = (best_h2 + step).min(0.99999);
+    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut c = hi - phi * (hi - lo);
+    let mut d_pt = lo + phi * (hi - lo);
+    let mut fc = eval_ll(c)?.0;
+    let mut fd = eval_ll(d_pt)?.0;
+    for _ in 0..40 {
+        if fc < fd {
+            lo = c;
+            c = d_pt;
+            fc = fd;
+            d_pt = lo + phi * (hi - lo);
+            fd = eval_ll(d_pt)?.0;
+        } else {
+            hi = d_pt;
+            d_pt = c;
+            fd = fc;
+            c = hi - phi * (hi - lo);
+            fc = eval_ll(c)?.0;
+        }
+    }
+    let h2_opt = 0.5 * (lo + hi);
+    let (_, alpha_opt, sigma_p2) = eval_ll(h2_opt)?;
+    Ok((
+        h2_opt,
+        alpha_opt,
+        (h2_opt * sigma_p2).max(VAR_FLOOR),
+        ((1.0 - h2_opt) * sigma_p2).max(VAR_FLOOR),
+    ))
+}
+
+/// Whitened Hybrid GBLUP + Multi-Order Sparse BayesR-VI (`FB1+M2`).
+///
+/// For `n <= HYBRID_VI_MAX_N` (6,000) within memory budget, performs:
+/// 1. Exact GRM `K = (1/P) Z Z^T`, eigendecomposition `K = U diag(d) U^T`, and
+///    rotated genotypes `Z_rot = U^T Z`.
+/// 2. Two outer cycles of 1D profile REML whitening + `K = 4` Rayon-parallel
+///    scan-order BayesR-VI chains (`Forward`, `Reverse`, `Permuted(101)`,
+///    `Permuted(202)`) with `SquaremPi` acceleration.
+/// 3. Final polygenic BLUP on the sparse residual, returning a single combined
+///    `(alpha, beta_total)` vector compatible with standard linear prediction.
+///
+/// Automatically falls back to `bayesr_vi_core_impl` (ExactBlockGS) when
+/// `n > HYBRID_VI_MAX_N`, `n < 4`, `q >= n`, or dense workspace exceeds budget.
+#[allow(clippy::too_many_arguments)]
+pub fn bayesr_vi_hybrid_core_impl<B: BayesMarkerBackend>(
+    backend: &mut B,
+    dense_matrix: Option<&[f32]>,
+    y: &[f64],
+    x: &[f64],
+    q: usize,
+    config: &BayesRViConfig,
+) -> Result<BayesRViResult, String> {
+    let n = backend.n_samples();
+    let p = backend.n_markers();
+    if n <= 1 {
+        return Err("BayesR VI requires n > 1".to_string());
+    }
+    if p == 0 {
+        return Err("BayesR VI requires at least 1 marker".to_string());
+    }
+    if y.len() != n {
+        return Err("BayesR VI phenotype length does not match genotype samples".to_string());
+    }
+    if q == 0 || x.len() != n.saturating_mul(q) {
+        return Err("BayesR VI covariate dimensions are incompatible".to_string());
+    }
+    let mem_needed = n
+        .saturating_mul(p)
+        .saturating_mul(12)
+        .saturating_add(n.saturating_mul(n).saturating_mul(8));
+    if n < 4 || n > HYBRID_VI_MAX_N || q >= n || mem_needed > HYBRID_VI_MAX_MEM_BYTES {
+        return bayesr_vi_core_impl(backend, dense_matrix, y, x, q, config);
+    }
+
+    // 1. Chunked GRM K = (1/P) Z Z^T in col-major (n x n, upper triangle).
+    let inv_p = 1.0 / (p as f64);
+    let mut k_mat = vec![0.0_f64; n * n];
+    let mut chunk_f64: Vec<f64> = Vec::new();
+    let mut first_chunk = true;
+    if let Some(m_dense) = dense_matrix {
+        let mut row_start = 0usize;
+        while row_start < p {
+            let chunk_rows = (p - row_start).min(HYBRID_VI_CHUNK_ROWS);
+            let elems = chunk_rows * n;
+            chunk_f64.resize(elems, 0.0);
+            let src = &m_dense[row_start * n..(row_start + chunk_rows) * n];
+            for (dst, &v) in chunk_f64.iter_mut().zip(src.iter()) {
+                *dst = v as f64;
+            }
+            let beta = if first_chunk { 0.0 } else { 1.0 };
+            unsafe {
+                cblas_dsyrk_dispatch(
+                    CBLAS_COL_MAJOR,
+                    CBLAS_UPPER,
+                    CBLAS_NO_TRANS,
+                    n as CblasInt,
+                    chunk_rows as CblasInt,
+                    inv_p,
+                    chunk_f64.as_ptr(),
+                    n as CblasInt,
+                    beta,
+                    k_mat.as_mut_ptr(),
+                    n as CblasInt,
+                );
+            }
+            first_chunk = false;
+            row_start += chunk_rows;
+        }
+    } else {
+        backend.for_each_block(|row_start, row_end, marker_block| {
+            let chunk_rows = row_end - row_start;
+            let elems = chunk_rows * n;
+            chunk_f64.resize(elems, 0.0);
+            for (dst, &v) in chunk_f64.iter_mut().zip(marker_block[..elems].iter()) {
+                *dst = v as f64;
+            }
+            let beta = if first_chunk { 0.0 } else { 1.0 };
+            unsafe {
+                cblas_dsyrk_dispatch(
+                    CBLAS_COL_MAJOR,
+                    CBLAS_UPPER,
+                    CBLAS_NO_TRANS,
+                    n as CblasInt,
+                    chunk_rows as CblasInt,
+                    inv_p,
+                    chunk_f64.as_ptr(),
+                    n as CblasInt,
+                    beta,
+                    k_mat.as_mut_ptr(),
+                    n as CblasInt,
+                );
+            }
+            first_chunk = false;
+            Ok(())
+        })?;
+    }
+
+    // 2. Eigendecomposition K = U diag(d) U^T via LAPACK dsyevd.
+    let mut d = vec![0.0_f64; n];
+    let jobz = b'V' as std::os::raw::c_char;
+    let uplo = b'U' as std::os::raw::c_char;
+    let n_i = n as CblasInt;
+    let mut info: CblasInt = 0;
+    let mut work_q = [0.0_f64; 1];
+    let mut iwork_q = [0 as CblasInt; 1];
+    let lwork_q: CblasInt = -1;
+    let liwork_q: CblasInt = -1;
+    unsafe {
+        lapack_dsyevd_dispatch(
+            &jobz,
+            &uplo,
+            &n_i,
+            k_mat.as_mut_ptr(),
+            &n_i,
+            d.as_mut_ptr(),
+            work_q.as_mut_ptr(),
+            &lwork_q,
+            iwork_q.as_mut_ptr(),
+            &liwork_q,
+            &mut info,
+        )
+        .map_err(|e| format!("HybridVi dsyevd workspace query failed: {e}"))?;
+    }
+    if info != 0 {
+        return Err(format!(
+            "HybridVi dsyevd workspace query returned info={info}"
+        ));
+    }
+    let lwork = (work_q[0] as CblasInt).max(1);
+    let liwork = iwork_q[0].max(1);
+    let mut work = vec![0.0_f64; lwork as usize];
+    let mut iwork = vec![0 as CblasInt; liwork as usize];
+    unsafe {
+        lapack_dsyevd_dispatch(
+            &jobz,
+            &uplo,
+            &n_i,
+            k_mat.as_mut_ptr(),
+            &n_i,
+            d.as_mut_ptr(),
+            work.as_mut_ptr(),
+            &lwork,
+            iwork.as_mut_ptr(),
+            &liwork,
+            &mut info,
+        )
+        .map_err(|e| format!("HybridVi dsyevd failed: {e}"))?;
+    }
+    if info != 0 {
+        return Err(format!("HybridVi dsyevd failed with info={info}"));
+    }
+    drop(work);
+    drop(iwork);
+    for v in &mut d {
+        if !v.is_finite() || *v < 0.0 {
+            *v = 0.0;
+        }
+    }
+
+    // 3. Rotate phenotypes, covariates, intercept vector, and genotypes: Z_rot = U^T Z.
+    let mut uty = vec![0.0_f64; n];
+    let mut ut1 = vec![0.0_f64; n];
+    let mut utx = vec![0.0_f64; n * q];
+    for i in 0..n {
+        let u_col = &k_mat[i * n..(i + 1) * n];
+        let mut sy = 0.0_f64;
+        let mut s1 = 0.0_f64;
+        for r in 0..n {
+            let ur = u_col[r];
+            sy += ur * y[r];
+            s1 += ur;
+            let x_row = &x[r * q..(r + 1) * q];
+            let utx_row = &mut utx[i * q..(i + 1) * q];
+            for k in 0..q {
+                utx_row[k] += ur * x_row[k];
+            }
+        }
+        uty[i] = sy;
+        ut1[i] = s1;
+    }
+
+    let mut z_rot = vec![0.0_f64; n * p];
+    if let Some(m_dense) = dense_matrix {
+        let mut row_start = 0usize;
+        while row_start < p {
+            let chunk_rows = (p - row_start).min(HYBRID_VI_CHUNK_ROWS);
+            let elems = chunk_rows * n;
+            chunk_f64.resize(elems, 0.0);
+            let src = &m_dense[row_start * n..(row_start + chunk_rows) * n];
+            for (dst, &v) in chunk_f64.iter_mut().zip(src.iter()) {
+                *dst = v as f64;
+            }
+            unsafe {
+                cblas_dgemm_dispatch(
+                    CBLAS_COL_MAJOR,
+                    CBLAS_TRANS,
+                    CBLAS_NO_TRANS,
+                    n as CblasInt,
+                    chunk_rows as CblasInt,
+                    n as CblasInt,
+                    1.0,
+                    k_mat.as_ptr(),
+                    n as CblasInt,
+                    chunk_f64.as_ptr(),
+                    n as CblasInt,
+                    0.0,
+                    z_rot[row_start * n..].as_mut_ptr(),
+                    n as CblasInt,
+                );
+            }
+            row_start += chunk_rows;
+        }
+    } else {
+        backend.for_each_block(|row_start, row_end, marker_block| {
+            let chunk_rows = row_end - row_start;
+            let elems = chunk_rows * n;
+            chunk_f64.resize(elems, 0.0);
+            for (dst, &v) in chunk_f64.iter_mut().zip(marker_block[..elems].iter()) {
+                *dst = v as f64;
+            }
+            unsafe {
+                cblas_dgemm_dispatch(
+                    CBLAS_COL_MAJOR,
+                    CBLAS_TRANS,
+                    CBLAS_NO_TRANS,
+                    n as CblasInt,
+                    chunk_rows as CblasInt,
+                    n as CblasInt,
+                    1.0,
+                    k_mat.as_ptr(),
+                    n as CblasInt,
+                    chunk_f64.as_ptr(),
+                    n as CblasInt,
+                    0.0,
+                    z_rot[row_start * n..].as_mut_ptr(),
+                    n as CblasInt,
+                );
+            }
+            Ok(())
+        })?;
+    }
+    drop(chunk_f64);
+    drop(k_mat);
+
+    // 4. Two outer cycles of Whitened Multi-Order (K=4) Sparse BayesR-VI.
+    let par_pool: Option<Arc<rayon::ThreadPool>> = backend.thread_pool().cloned();
+    let orders = [
+        ScanOrder::Forward,
+        ScanOrder::Reverse,
+        ScanOrder::Permuted(101),
+        ScanOrder::Permuted(202),
+    ];
+    let c1_iter = HYBRID_VI_CYCLE1_MAX_ITER.min(config.max_iter).max(1);
+    let c2_iter = HYBRID_VI_CYCLE2_MAX_ITER.min(config.max_iter).max(1);
+    let eff_tol = HYBRID_VI_TOL.max(config.beta_tol).max(config.elbo_abs_tol);
+    let eff_elbo_rel_tol = HYBRID_VI_ELBO_REL_TOL.max(config.elbo_rel_tol);
+
+    let mut m_w = vec![0.0_f32; n * p];
+    let mut w = vec![0.0_f64; n];
+    let mut y_w = vec![0.0_f64; n];
+    let mut x_w = vec![0.0_f64; n * q];
+
+    let run_whitened_k4 = |h2: f64,
+                           max_it: usize,
+                           w_buf: &mut [f64],
+                           y_w_buf: &mut [f64],
+                           x_w_buf: &mut [f64],
+                           m_w_buf: &mut [f32]|
+     -> Result<Vec<BayesRViResult>, String> {
+        for i in 0..n {
+            let wi = 1.0 / (h2 * d[i] + (1.0 - h2)).max(VAR_FLOOR).sqrt();
+            w_buf[i] = wi;
+            y_w_buf[i] = wi * uty[i];
+            for k in 0..q {
+                x_w_buf[i * q + k] = wi * utx[i * q + k];
+            }
+        }
+        run_in_pool(par_pool.as_ref(), || {
+            m_w_buf.par_chunks_mut(n).enumerate().for_each(|(j, dst)| {
+                let src = &z_rot[j * n..(j + 1) * n];
+                for i in 0..n {
+                    dst[i] = (w_buf[i] * src[i]) as f32;
+                }
+            });
+            orders
+                .par_iter()
+                .map(|&ord| {
+                    let chain_cfg = BayesRViConfig {
+                        max_iter: max_it,
+                        max_total_sweeps: None,
+                        elbo_abs_tol: eff_tol,
+                        elbo_rel_tol: eff_elbo_rel_tol,
+                        beta_tol: eff_tol,
+                        prior_ss_e: None,
+                        initial_sigma_e2: None,
+                        initial_sigma_lambda2: None,
+                        scan_order: ord,
+                        hyperparam_accel: HyperparamAccel::SquaremPi,
+                        block_gs_size: None,
+                        ..config.clone()
+                    };
+                    bayesr_vi_dense_dispatch(
+                        BayesRSolver::Vi,
+                        m_w_buf,
+                        y_w_buf,
+                        x_w_buf,
+                        q,
+                        &chain_cfg,
+                    )
+                })
+                .collect()
+        })
+    };
+
+    // Cycle 1
+    let (h2_1, _, _, _) = fit_hybrid_reml_1d(&d, &uty, &utx, q)?;
+    let c1_chains = run_whitened_k4(h2_1, c1_iter, &mut w, &mut y_w, &mut x_w, &mut m_w)?;
+    let inv_k = 1.0 / (c1_chains.len() as f64);
+    let mut beta_sp1 = vec![0.0_f64; p];
+    let mut c1_sweeps = 0usize;
+    let mut c1_rows = 0usize;
+    for res in &c1_chains {
+        c1_sweeps = c1_sweeps.max(res.full_sweeps);
+        c1_rows = c1_rows.saturating_add(res.genotype_rows_read);
+        for j in 0..p {
+            beta_sp1[j] += res.beta[j] * inv_k;
+        }
+    }
+
+    // Cycle 2
+    let mut uty_rem = uty.clone();
+    for j in 0..p {
+        let bj = beta_sp1[j];
+        if bj != 0.0 {
+            let col = &z_rot[j * n..(j + 1) * n];
+            for i in 0..n {
+                uty_rem[i] -= col[i] * bj;
+            }
+        }
+    }
+    let (h2_2, _, _, _) = fit_hybrid_reml_1d(&d, &uty_rem, &utx, q)?;
+    let c2_chains = run_whitened_k4(h2_2, c2_iter, &mut w, &mut y_w, &mut x_w, &mut m_w)?;
+    drop(m_w);
+
+    let mut beta_sp2 = vec![0.0_f64; p];
+    let mut varbeta = vec![0.0_f64; p];
+    let mut second_moment = vec![0.0_f64; p];
+    let mut pip = vec![0.0_f64; p];
+    let mut component_prob = vec![0.0_f64; p * BAYESR_VI_COMPONENTS];
+    let mut cond_mean = vec![0.0_f64; p * BAYESR_VI_COMPONENTS];
+    let mut cond_var = vec![0.0_f64; p * BAYESR_VI_COMPONENTS];
+    let mut pi_avg = [0.0_f64; BAYESR_VI_COMPONENTS];
+    let mut sigma_lambda2_avg = 0.0_f64;
+    let mut elbo_avg = 0.0_f64;
+    let mut max_elbo_drop = 0.0_f64;
+    let mut c2_sweeps = 0usize;
+    let mut c2_rows = 0usize;
+    let mut any_converged = false;
+    let mut sq_acc = 0usize;
+    let mut sq_rej = 0usize;
+    let mut sq_trial = 0usize;
+    let mut sq_inv = 0usize;
+    let mut sq_bytes = 0usize;
+
+    for res in &c2_chains {
+        c2_sweeps = c2_sweeps.max(res.full_sweeps);
+        c2_rows = c2_rows.saturating_add(res.genotype_rows_read);
+        any_converged |= res.converged;
+        max_elbo_drop = max_elbo_drop.max(res.max_elbo_drop);
+        elbo_avg += res.elbo * inv_k;
+        sigma_lambda2_avg += res.sigma_lambda2 * inv_k;
+        sq_acc += res.squarem_accepted_steps;
+        sq_rej += res.squarem_rejected_steps;
+        sq_trial += res.squarem_trial_sweeps;
+        sq_inv += res.squarem_invalid_proposals;
+        sq_bytes = sq_bytes.max(res.squarem_backup_bytes);
+        for k in 0..BAYESR_VI_COMPONENTS {
+            pi_avg[k] += res.pi[k] * inv_k;
+        }
+        for j in 0..p {
+            beta_sp2[j] += res.beta[j] * inv_k;
+            varbeta[j] += res.varbeta[j] * inv_k;
+            second_moment[j] += res.second_moment[j] * inv_k;
+            pip[j] += res.pip[j] * inv_k;
+        }
+        for idx in 0..(p * BAYESR_VI_COMPONENTS) {
+            component_prob[idx] += res.component_prob[idx] * inv_k;
+            cond_mean[idx] += res.cond_mean[idx] * inv_k;
+            cond_var[idx] += res.cond_var[idx] * inv_k;
+        }
+    }
+
+    // 5. Final polygenic BLUP on sparse residual + single combined effect vector.
+    let mut uty_poly = uty.clone();
+    for j in 0..p {
+        let bj = beta_sp2[j];
+        if bj != 0.0 {
+            let col = &z_rot[j * n..(j + 1) * n];
+            for i in 0..n {
+                uty_poly[i] -= col[i] * bj;
+            }
+        }
+    }
+    let (_, alpha_fin, sigma_u2, sigma_e2) = fit_hybrid_reml_1d(&d, &uty_poly, &utx, q)?;
+    let mut c_vec = vec![0.0_f64; n];
+    for i in 0..n {
+        let mut x_alpha = 0.0_f64;
+        let utx_row = &utx[i * q..(i + 1) * q];
+        for k in 0..q {
+            x_alpha += utx_row[k] * alpha_fin[k];
+        }
+        let vi = (sigma_u2 * d[i] + sigma_e2).max(VAR_FLOOR);
+        c_vec[i] = (sigma_u2 / vi) * (uty_poly[i] - x_alpha);
+    }
+
+    let mut beta_total = vec![0.0_f64; p];
+    for j in 0..p {
+        let col = &z_rot[j * n..(j + 1) * n];
+        let mut dot = 0.0_f64;
+        for i in 0..n {
+            dot += col[i] * c_vec[i];
+        }
+        beta_total[j] = beta_sp2[j] + inv_p * dot;
+    }
+
+    // Exact genetic variance of g = Z beta_total in orthogonalized eigenspace.
+    let mut g_rot = vec![0.0_f64; n];
+    for j in 0..p {
+        let bj = beta_total[j];
+        if bj != 0.0 {
+            let col = &z_rot[j * n..(j + 1) * n];
+            for i in 0..n {
+                g_rot[i] += col[i] * bj;
+            }
+        }
+    }
+    let g_norm2 = ddot_f64(&g_rot, &g_rot);
+    let g_sum = ddot_f64(&ut1, &g_rot);
+    let var_g = ((g_norm2 - g_sum * g_sum / (n as f64)) / ((n - 1) as f64)).max(0.0);
+    let vare = sigma_e2.max(VAR_FLOOR);
+    let h2_mean = if var_g + vare > 0.0 {
+        var_g / (var_g + vare)
+    } else {
+        0.0
+    };
+
+    let total_sweeps = c1_sweeps.saturating_add(c2_sweeps);
+    let stop_reason = if any_converged {
+        BayesRViStopReason::Converged
+    } else {
+        BayesRViStopReason::MaxFullSweeps
+    };
+
+    Ok(BayesRViResult {
+        beta: beta_total,
+        alpha: alpha_fin,
+        varbeta,
+        second_moment,
+        vare,
+        var_g,
+        h2_mean,
+        pip,
+        component_prob,
+        cond_mean,
+        cond_var,
+        pi: pi_avg,
+        sigma_lambda2: sigma_lambda2_avg,
+        elbo: elbo_avg,
+        elbo_trace: c2_chains[0].elbo_trace.clone(),
+        elbo_sweep_indices: c2_chains[0].elbo_sweep_indices.clone(),
+        max_elbo_drop,
+        converged: any_converged,
+        stop_reason,
+        max_full_sweeps: c1_iter.saturating_add(c2_iter),
+        max_total_sweeps: c1_iter.saturating_add(c2_iter),
+        actual_iterations: total_sweeps,
+        full_sweeps: total_sweeps,
+        active_sweeps: 0,
+        final_active_size: p,
+        mean_active_size: p as f64,
+        reentry_count: 0,
+        cache_refreshes: 0,
+        genotype_rows_read: c1_rows.saturating_add(c2_rows),
+        cache_bytes_peak: 0,
+        hyperparam_accel: HyperparamAccel::SquaremPi,
+        squarem_accepted_steps: sq_acc,
+        squarem_rejected_steps: sq_rej,
+        squarem_trial_sweeps: sq_trial,
+        squarem_invalid_proposals: sq_inv,
+        squarem_backup_bytes: sq_bytes,
+        gram_cache_bytes: 0,
+        gram_popcount_blocks: 0,
+        gram_dsyrk_missing_blocks: 0,
+        gram_dsyrk_subset_blocks: 0,
+        gram_dsyrk_large_n_blocks: 0,
+        solver: BayesRSolver::HybridVi,
+    })
+}
+
 /// Dispatch helper enforcing explicit solver separation between Gibbs, VI (P0),
-/// and ActiveVI (P1.1 CPU dynamic active set).
+/// ActiveVI (P1.1 CPU dynamic active set), and HybridVi (Whitened FB1+M2).
 pub fn bayesr_vi_dense_dispatch(
     solver: BayesRSolver,
     m: &[f32],
@@ -5611,6 +6302,15 @@ pub fn bayesr_vi_dense_dispatch(
                 .ok_or_else(|| "BayesR VI M has incompatible dimensions".to_string())?;
             let mut backend = DenseBayesBackend::new(m, n, p)?;
             bayesr_vi_active_core_impl(&mut backend, Some(m), y, x, q, config)
+        }
+        BayesRSolver::HybridVi => {
+            let n = y.len();
+            let p = m
+                .len()
+                .checked_div(n)
+                .ok_or_else(|| "BayesR VI M has incompatible dimensions".to_string())?;
+            let mut backend = DenseBayesBackend::new(m, n, p)?;
+            bayesr_vi_hybrid_core_impl(&mut backend, Some(m), y, x, q, config)
         }
         BayesRSolver::Gibbs => Err(
             "BayesRSolver::Gibbs must be dispatched to the existing bayesr Gibbs entry points"
@@ -5667,12 +6367,16 @@ pub fn bayesr_vi_packed_core_impl_with_solver<'a>(
             BayesRSolver::ActiveVi => {
                 bayesr_vi_active_core_impl(&mut dense_backend, Some(&m_dense), y, x, q, config)
             }
+            BayesRSolver::HybridVi => {
+                bayesr_vi_hybrid_core_impl(&mut dense_backend, Some(&m_dense), y, x, q, config)
+            }
             BayesRSolver::Gibbs => unreachable!(),
         };
     }
     match solver {
         BayesRSolver::Vi => bayesr_vi_core_impl(&mut backend, None, y, x, q, config),
         BayesRSolver::ActiveVi => bayesr_vi_active_core_impl(&mut backend, None, y, x, q, config),
+        BayesRSolver::HybridVi => bayesr_vi_hybrid_core_impl(&mut backend, None, y, x, q, config),
         BayesRSolver::Gibbs => unreachable!(),
     }
 }
@@ -14792,5 +15496,163 @@ mod tests {
             seq_res.squarem_rejected_steps
         );
         assert_eq!(blk_res.stop_reason, seq_res.stop_reason);
+    }
+
+    #[test]
+    fn test_32_hybrid_vi_dense_and_packed_parity_and_covariates() {
+        let n = 120usize;
+        let p = 180usize;
+        let mut rng = StdRng::seed_from_u64(202605);
+        // Generate correlated 2-bit genotypes (codes 0, 2, 3 -> dosage 0, 1, 2)
+        let bps = n.div_ceil(4);
+        let mut packed = vec![0u8; p * bps];
+        let mut raw_dosage = vec![0.0_f64; p * n];
+        for j in 0..p {
+            let af = 0.15 + 0.35 * rng.random::<f64>();
+            for i in 0..n {
+                let d = if j > 0 && j % 6 != 0 && rng.random::<f64>() < 0.7 {
+                    raw_dosage[(j - 1) * n + i]
+                } else {
+                    let a1 = if rng.random::<f64>() < af { 1.0 } else { 0.0 };
+                    let a2 = if rng.random::<f64>() < af { 1.0 } else { 0.0 };
+                    a1 + a2
+                };
+                raw_dosage[j * n + i] = d;
+                let code: u8 = match d as u8 {
+                    0 => 0,
+                    1 => 2,
+                    _ => 3,
+                };
+                packed[j * bps + (i >> 2)] |= code << ((i & 3) << 1);
+            }
+        }
+        let mut row_flip = vec![false; p];
+        let mut row_mean = vec![0.0_f32; p];
+        let mut row_inv_sd = vec![0.0_f32; p];
+        let mut m_dense = vec![0.0_f32; p * n];
+        for j in 0..p {
+            let row = &raw_dosage[j * n..(j + 1) * n];
+            let mean = row.iter().sum::<f64>() / (n as f64);
+            let var = row.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (n as f64);
+            let inv_sd = if var > 1e-12 { 1.0 / var.sqrt() } else { 1.0 };
+            row_flip[j] = false;
+            row_mean[j] = mean as f32;
+            row_inv_sd[j] = inv_sd as f32;
+            for i in 0..n {
+                m_dense[j * n + i] = ((row[i] - mean) * inv_sd) as f32;
+            }
+        }
+
+        // Mixed polygenic + 4 QTL phenotype with q=3 covariates
+        let q = 3usize;
+        let mut x = vec![0.0_f64; n * q];
+        for i in 0..n {
+            x[i * q] = 1.0;
+            x[i * q + 1] = rng.sample(StandardNormal);
+            x[i * q + 2] = rng.sample(StandardNormal);
+        }
+        let alpha_true = [2.5, -0.8, 1.2];
+        let mut beta_true = vec![0.0_f64; p];
+        for j in 0..p {
+            beta_true[j] = 0.04 * rng.sample::<f64, _>(StandardNormal);
+        }
+        for &qtl in &[10usize, 50, 100, 150] {
+            beta_true[qtl] += 0.9;
+        }
+        let mut y = vec![0.0_f64; n];
+        for i in 0..n {
+            let mut yi = alpha_true[0] * x[i * q]
+                + alpha_true[1] * x[i * q + 1]
+                + alpha_true[2] * x[i * q + 2];
+            for j in 0..p {
+                yi += (m_dense[j * n + i] as f64) * beta_true[j];
+            }
+            yi += 0.8 * rng.sample::<f64, _>(StandardNormal);
+            y[i] = yi;
+        }
+
+        let cfg = BayesRViConfig::default();
+        let dense_res = bayesr_vi_dense_dispatch(BayesRSolver::HybridVi, &m_dense, &y, &x, q, &cfg)
+            .expect("dense HybridVi failed");
+        assert_eq!(dense_res.solver, BayesRSolver::HybridVi);
+        assert_eq!(dense_res.alpha.len(), q);
+        assert_eq!(dense_res.beta.len(), p);
+        assert!(dense_res.beta.iter().all(|v| v.is_finite()));
+        assert!(dense_res.alpha.iter().all(|v| v.is_finite()));
+        assert!(dense_res.h2_mean > 0.0 && dense_res.h2_mean < 1.0);
+        assert!(dense_res.vare.is_finite() && dense_res.vare > 0.0);
+
+        let sample_idx: Vec<usize> = (0..n).collect();
+        let mut source = BayesPackedSource::Resident {
+            packed_flat: &packed,
+            bytes_per_snp: bps,
+        };
+        let packed_res = bayesr_vi_packed_core_impl_with_solver(
+            BayesRSolver::HybridVi,
+            &mut source,
+            n,
+            &y,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            None,
+            &sample_idx,
+            &x,
+            q,
+            &cfg,
+            Some(64),
+            None,
+        )
+        .expect("packed HybridVi failed");
+        assert_eq!(packed_res.solver, BayesRSolver::HybridVi);
+        let max_beta_diff = dense_res
+            .beta
+            .iter()
+            .zip(packed_res.beta.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_beta_diff < 1e-6,
+            "dense vs packed HybridVi beta diff too large: {max_beta_diff:.3e}"
+        );
+        let max_alpha_diff = dense_res
+            .alpha
+            .iter()
+            .zip(packed_res.alpha.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_alpha_diff < 1e-6,
+            "dense vs packed HybridVi alpha diff too large: {max_alpha_diff:.3e}"
+        );
+    }
+
+    #[test]
+    fn test_33_hybrid_vi_parse_and_fallback_contract() {
+        assert_eq!(
+            BayesRSolver::parse("hybrid_vi").unwrap(),
+            BayesRSolver::HybridVi
+        );
+        assert_eq!(
+            BayesRSolver::parse("whitened-vi").unwrap(),
+            BayesRSolver::HybridVi
+        );
+        assert_eq!(BayesRSolver::HybridVi.as_str(), "hybrid_vi");
+
+        // Tiny n < 4 must gracefully fall back to standard Vi without error
+        let n = 3usize;
+        let m = vec![
+            -1.0_f32, 0.0, 1.0, 1.0, -1.0, 0.0, 0.0, 1.0, -1.0, -1.0, 1.0, 0.0, 1.0, 0.0, -1.0,
+        ];
+        let y = vec![0.5, 1.0, 1.5];
+        let x = vec![1.0; n];
+        let cfg = BayesRViConfig {
+            max_iter: 20,
+            ..BayesRViConfig::default()
+        };
+        let res = bayesr_vi_dense_dispatch(BayesRSolver::HybridVi, &m, &y, &x, 1, &cfg)
+            .expect("tiny-n HybridVi fallback failed");
+        assert_eq!(res.solver, BayesRSolver::Vi);
+        assert!(res.beta.iter().all(|v| v.is_finite()));
     }
 }

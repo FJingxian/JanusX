@@ -12,6 +12,7 @@ Supported models
   - BayesB : Bayesian variable selection model (via pyBLUP.bayes)
   - BayesC : Bayesian variable selection model with shared variance (via pyBLUP.bayes)
   - BayesR : Four-component Bayesian mixture model (via pyBLUP.bayes)
+  - BayesRV: Four-component variational BayesR (VI) mixture model (via pyBLUP.bayes)
   - GBDT   : Native 2-bit GPU/NPU histogram gradient boosting regression with inner tuning
   - SVM    : RBF-support vector regression with compact inner tuning
   - ENET   : ElasticNet regression with compact inner tuning
@@ -323,6 +324,7 @@ _BAYES_NATIVE_SPECS: dict[str, _BayesNativeSpec] = {
     "BayesB": _BayesNativeSpec("bayesb_stream_bed", "bayesb_packed", True),
     "BayesC": _BayesNativeSpec("bayesc_stream_bed", "bayesc_packed", True),
     "BayesR": _BayesNativeSpec("bayesr_stream_bed", "bayesr_packed"),
+    "BayesRV": _BayesNativeSpec("bayesr_vi_stream_bed", "bayesr_vi_packed"),
 }
 
 _BAYES_DEFAULT_COUNTS = 5.0
@@ -1116,7 +1118,7 @@ def _looks_like_packed_ctx(obj: typing.Any) -> bool:
     )
 
 
-_GS_BAYES_METHODS = frozenset({"BayesA", "BayesB", "BayesC", "BayesR"})
+_GS_BAYES_METHODS = frozenset({"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"})
 
 
 def _select_gs_packed_context(
@@ -1414,7 +1416,7 @@ def _methods_need_raw_additive_dense(methods: list[str]) -> bool:
 
 def _methods_need_rrblup_standardization(methods: list[str]) -> bool:
     return any(
-        (str(m) in {"rrBLUP", "BayesA", "BayesB", "BayesC", "BayesR"})
+        (str(m) in {"rrBLUP", "BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"})
         or _is_blup_method(str(m))
         for m in methods
     )
@@ -1484,7 +1486,7 @@ def _is_binary_jxmodel_artifact_supported(method: str) -> bool:
 
 def _is_text_effect_jxmodel_supported(method: str) -> bool:
     m = str(method).strip()
-    return bool(_is_blup_method(m) or (m in {"BayesA", "BayesB", "BayesC", "BayesR"}))
+    return bool(_is_blup_method(m) or (m in {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"}))
 
 
 def _is_effect_export_supported(method: str) -> bool:
@@ -1493,7 +1495,7 @@ def _is_effect_export_supported(method: str) -> bool:
         _is_blup_method(m)
         or _is_gblup_method(m)
         or (m == "rrBLUP")
-        or (m in {"BayesA", "BayesB", "BayesC", "BayesR"})
+        or (m in {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"})
         or (m in _ML_METHOD_MAP and m != "KRR")
     )
 
@@ -1537,7 +1539,7 @@ def _known_jxmodel_methods() -> set[str]:
     return (
         {BLUP_METHOD}
         | _GBLUP_METHOD_SET
-        | {"rrBLUP", "BayesA", "BayesB", "BayesC", "BayesR"}
+        | {"rrBLUP", "BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"}
         | set(_ML_METHOD_MAP.keys())
     )
 
@@ -2536,7 +2538,7 @@ def _extract_pip_vector_from_model_state(
             continue
         if int(vec.size) <= 0:
             continue
-        if method in {"bayesb", "bayesc", "bayesr"}:
+        if method in {"bayesb", "bayesc", "bayesr", "bayesrv"}:
             # PIP is marker-wise: it must align with beta and every value is
             # a probability.  Reject stale/old states that stored a scalar
             # diagnostic such as n_active_mean in this field.
@@ -2555,7 +2557,7 @@ def _extract_bayesr_component_prob_from_model_state(
 ) -> tuple[np.ndarray | None, str]:
     """Return BayesR's marker-by-component Rao--Blackwell probabilities."""
     method = str(model_state.get("method", "")).strip().lower()
-    if method != "bayesr":
+    if method not in {"bayesr", "bayesrv"}:
         return None, "not_bayesr"
     raw = model_state.get("component_prob", None)
     if raw is None:
@@ -4675,7 +4677,7 @@ def _resolve_gs_auto_decode_memory_gb(
 
     for method_name in methods:
         method_key = str(method_name)
-        if method_key in {"BayesA", "BayesB", "BayesC", "BayesR"}:
+        if method_key in {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"}:
             _push_candidate(
                 _memory_gb_for_target_decode_shape(
                     n_total,
@@ -9190,7 +9192,7 @@ def GSapi(
     Y: np.ndarray,
     Xtrain: typing.Any,
     Xtest: typing.Any,
-    method: typing.Literal["GBLUP", "rrBLUP", "BayesA", "BayesB", "BayesC", "BayesR", "GBDT", "SVM", "ENET", "PLS", "KRR"],
+    method: typing.Literal["GBLUP", "rrBLUP", "BayesA", "BayesB", "BayesC", "BayesR", "BayesRV", "GBDT", "SVM", "ENET", "PLS", "KRR"],
     n_jobs: int = 1,
     seed: int = 42,
     force_fast: bool = False,
@@ -11483,7 +11485,7 @@ def GSapi(
             )
         return pred_train, pred_test, model.pve
 
-    if method in ("BayesA", "BayesB", "BayesC", "BayesR"):
+    if method in ("BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"):
         resolved_bayes_r2: float | None = None
         if bayes_auto_r2 is not None:
             try:
@@ -11625,45 +11627,74 @@ def GSapi(
                     "resident" if use_packed_resident_native else "stream"
                 )
                 bayes_n_iter, _ = _bayes_mcmc_defaults(method)
-                bayes_posterior_target = int(bayes_posterior)
-                packed_kwargs: dict[str, typing.Any] = {
-                    "y": y_vec,
-                    "n_samples": int(n_total_samples),
-                    "row_flip": np.ascontiguousarray(
-                        np.asarray(row_flip, dtype=np.bool_).reshape(-1),
-                        dtype=np.bool_,
-                    ),
-                    "row_maf": maf,
-                    "row_mean": np.ascontiguousarray(
-                        np.asarray(row_mean, dtype=np.float32).reshape(-1),
-                        dtype=np.float32,
-                    ),
-                    "row_inv_sd": np.ascontiguousarray(
-                        np.asarray(row_inv_sd, dtype=np.float32).reshape(-1),
-                        dtype=np.float32,
-                    ),
-                    "sample_indices": train_abs,
-                    "x": None,
-                    "n_iter": int(bayes_n_iter),
-                    "burnin": (
-                        None if bayes_burnin is None else int(bayes_burnin)
-                    ),
-                    "adaptive_burnin": True,
-                    "posterior_samples": int(bayes_posterior_target),
-                    "r2": float(r2_used),
-                    "threads": int(max(0, int(n_jobs))),
-                    "chains": (
-                        None if bayes_chains is None else int(max(1, int(bayes_chains)))
-                    ),
-                    "seed": (
-                        int(seed)
-                        if _resolve_bayes_chain_count(
-                            None if bayes_chains is None else int(max(1, int(bayes_chains))),
-                            int(max(1, int(n_jobs))),
-                        ) > 1
-                        else None
-                    ),
-                }
+                bayes_posterior_target = 0 if str(method) == "BayesRV" else int(bayes_posterior)
+                if str(method) == "BayesRV":
+                    packed_kwargs: dict[str, typing.Any] = {
+                        "y": y_vec,
+                        "n_samples": int(n_total_samples),
+                        "row_flip": np.ascontiguousarray(
+                            np.asarray(row_flip, dtype=np.bool_).reshape(-1),
+                            dtype=np.bool_,
+                        ),
+                        "row_maf": maf,
+                        "row_mean": np.ascontiguousarray(
+                            np.asarray(row_mean, dtype=np.float32).reshape(-1),
+                            dtype=np.float32,
+                        ),
+                        "row_inv_sd": np.ascontiguousarray(
+                            np.asarray(row_inv_sd, dtype=np.float32).reshape(-1),
+                            dtype=np.float32,
+                        ),
+                        "sample_indices": train_abs,
+                        "x": None,
+                        "max_iter": int(bayes_n_iter),
+                        "elbo_tol": 1e-6,
+                        "beta_tol": 1e-6,
+                        "r2": float(r2_used),
+                        "threads": int(max(0, int(n_jobs))),
+                        "solver": "hybrid_vi",
+                        "hyperparam_accel": "squarem_pi",
+                        "block_gs_size": 128,
+                    }
+                else:
+                    packed_kwargs = {
+                        "y": y_vec,
+                        "n_samples": int(n_total_samples),
+                        "row_flip": np.ascontiguousarray(
+                            np.asarray(row_flip, dtype=np.bool_).reshape(-1),
+                            dtype=np.bool_,
+                        ),
+                        "row_maf": maf,
+                        "row_mean": np.ascontiguousarray(
+                            np.asarray(row_mean, dtype=np.float32).reshape(-1),
+                            dtype=np.float32,
+                        ),
+                        "row_inv_sd": np.ascontiguousarray(
+                            np.asarray(row_inv_sd, dtype=np.float32).reshape(-1),
+                            dtype=np.float32,
+                        ),
+                        "sample_indices": train_abs,
+                        "x": None,
+                        "n_iter": int(bayes_n_iter),
+                        "burnin": (
+                            None if bayes_burnin is None else int(bayes_burnin)
+                        ),
+                        "adaptive_burnin": True,
+                        "posterior_samples": int(bayes_posterior_target),
+                        "r2": float(r2_used),
+                        "threads": int(max(0, int(n_jobs))),
+                        "chains": (
+                            None if bayes_chains is None else int(max(1, int(bayes_chains)))
+                        ),
+                        "seed": (
+                            int(seed)
+                            if _resolve_bayes_chain_count(
+                                None if bayes_chains is None else int(max(1, int(bayes_chains))),
+                                int(max(1, int(n_jobs))),
+                            ) > 1
+                            else None
+                        ),
+                    }
                 if use_packed_resident_native:
                     packed_kwargs["packed"] = typing.cast(np.ndarray, packed_payload_arg)
                     packed_kwargs["block_rows"] = int(bayes_stream_block_rows)
@@ -11718,9 +11749,10 @@ def GSapi(
                 bayes_sigma_lambda2 = float("nan")
                 bayes_rhat_metrics: dict[str, float] = {}
                 bayes_rhat_h2 = float("nan")
-                if str(method) == "BayesR":
+                bayes_vi_meta: dict[str, typing.Any] = {}
+                if str(method) in {"BayesR", "BayesRV"}:
                     if not isinstance(packed_fit_ret, typing.Mapping):
-                        raise RuntimeError("Native BayesR returned an invalid result mapping.")
+                        raise RuntimeError(f"Native {method} returned an invalid result mapping.")
                     bayes_map = typing.cast(typing.Mapping[str, typing.Any], packed_fit_ret)
                     beta_raw = bayes_map["beta"]
                     alpha_raw = bayes_map["alpha"]
@@ -11738,20 +11770,36 @@ def GSapi(
                         dtype=np.float64,
                     )
                     bayes_sigma_lambda2 = float(bayes_map["sigma_lambda2"])
-                    raw_rhat_metrics = bayes_map.get("rhat_metrics", {})
-                    if isinstance(raw_rhat_metrics, typing.Mapping):
-                        bayes_rhat_metrics = {
-                            str(key): float(value)
-                            for key, value in raw_rhat_metrics.items()
-                            if str(key) != "rhat_max"
-                        }
-                    bayes_rhat_h2 = float(bayes_map.get("rhat_h2", np.nan))
-                    bayes_rhat = float(
-                        bayes_map.get("rhat_max", bayes_map.get("rhat_h2", np.nan))
-                    )
                     bayes_actual_iterations = int(bayes_map["actual_iterations"])
-                    bayes_convergence_iteration = int(bayes_map["convergence_iteration"])
-                    bayes_posterior_samples = int(bayes_map["posterior_samples"])
+                    if str(method) == "BayesRV":
+                        bayes_rhat_metrics = {}
+                        bayes_rhat_h2 = float("nan")
+                        bayes_rhat = float("nan")
+                        bayes_convergence_iteration = (
+                            bayes_actual_iterations if bool(bayes_map.get("converged", False)) else 0
+                        )
+                        bayes_posterior_samples = 0
+                        bayes_vi_meta = {
+                            "vi_converged": bool(bayes_map.get("converged", False)),
+                            "vi_stop_reason": str(bayes_map.get("stop_reason", "")),
+                            "vi_elbo": float(bayes_map.get("elbo", np.nan)),
+                            "vi_full_sweeps": int(bayes_map.get("full_sweeps", bayes_actual_iterations)),
+                            "vi_hyperparam_accel": str(bayes_map.get("hyperparam_accel", "squarem_pi")),
+                        }
+                    else:
+                        raw_rhat_metrics = bayes_map.get("rhat_metrics", {})
+                        if isinstance(raw_rhat_metrics, typing.Mapping):
+                            bayes_rhat_metrics = {
+                                str(key): float(value)
+                                for key, value in raw_rhat_metrics.items()
+                                if str(key) != "rhat_max"
+                            }
+                        bayes_rhat_h2 = float(bayes_map.get("rhat_h2", np.nan))
+                        bayes_rhat = float(
+                            bayes_map.get("rhat_max", bayes_map.get("rhat_h2", np.nan))
+                        )
+                        bayes_convergence_iteration = int(bayes_map["convergence_iteration"])
+                        bayes_posterior_samples = int(bayes_map["posterior_samples"])
                     diag_tail = []
                 elif str(method) == "BayesC":
                     beta_raw, alpha_raw, _varb_mean, _vare, h2_mean, _var_h2, *diag_tail = packed_fit_ret
@@ -11762,7 +11810,7 @@ def GSapi(
                 bayes_beta = np.ascontiguousarray(np.asarray(beta_raw, dtype=np.float64).reshape(-1), dtype=np.float64)
                 bayes_alpha = np.ascontiguousarray(np.asarray(alpha_raw, dtype=np.float64).reshape(-1), dtype=np.float64)
                 bayes_alpha0 = float(bayes_alpha[0]) if int(bayes_alpha.shape[0]) > 0 else 0.0
-                if str(method) != "BayesR":
+                if str(method) not in {"BayesR", "BayesRV"}:
                     bayes_diagnostics = _parse_bayes_diagnostics(
                         str(method),
                         diag_tail,
@@ -11827,7 +11875,7 @@ def GSapi(
                     if str(method) in {"BayesB", "BayesC"} and len(diag_tail) >= 2:
                         bayes_runtime_state["prob_in_mean"] = float(diag_tail[0])
                         bayes_runtime_state["n_active_mean"] = float(diag_tail[1])
-                    if str(method) == "BayesR":
+                    if str(method) in {"BayesR", "BayesRV"}:
                         bayes_runtime_state["pi_mean"] = (
                             None
                             if bayes_pi_mean is None
@@ -11839,6 +11887,8 @@ def GSapi(
                             if bayes_component_prob is None
                             else np.asarray(bayes_component_prob, dtype=np.float32).copy()
                         )
+                        if bayes_vi_meta:
+                            bayes_runtime_state.update(bayes_vi_meta)
                     bayes_runtime_state["rhat_h2"] = float(bayes_rhat_h2)
                     bayes_runtime_state["rhat"] = float(bayes_rhat)
                     bayes_runtime_state["rhat_metrics"] = dict(bayes_rhat_metrics)
@@ -11920,7 +11970,7 @@ def GSapi(
                             np.asarray(bayes_pip, dtype=np.float64).reshape(-1),
                             dtype=np.float64,
                         )
-                    if str(method) == "BayesR":
+                    if str(method) in {"BayesR", "BayesRV"}:
                         if bayes_component_prob is not None:
                             model_state["component_prob"] = np.ascontiguousarray(
                                 np.asarray(bayes_component_prob, dtype=np.float32),
@@ -11932,6 +11982,8 @@ def GSapi(
                                 dtype=np.float64,
                             )
                         model_state["sigma_lambda2"] = float(bayes_sigma_lambda2)
+                        if bayes_vi_meta:
+                            model_state.update(bayes_vi_meta)
                     model_state["rhat_h2"] = float(bayes_rhat_h2)
                     model_state["rhat"] = float(bayes_rhat)
                     model_state["rhat_metrics"] = dict(bayes_rhat_metrics)
@@ -12072,7 +12124,7 @@ def GSapi(
             bayes_runtime_state["posterior_samples_total"] = int(
                 getattr(model, "posterior_samples_total", 0)
             )
-            if method == "BayesR":
+            if method in {"BayesR", "BayesRV"}:
                 bayes_runtime_state["pi_mean"] = np.ascontiguousarray(
                     np.asarray(getattr(model, "pi_hat", np.zeros(4)), dtype=np.float64).reshape(-1),
                     dtype=np.float64,
@@ -12117,7 +12169,7 @@ def GSapi(
                     np.asarray(pip_hat, dtype=np.float64).reshape(-1),
                     dtype=np.float64,
                 )
-            if method == "BayesR":
+            if method in {"BayesR", "BayesRV"}:
                 component_prob_hat = getattr(model, "component_prob_hat", None)
                 if component_prob_hat is not None:
                     model_state["component_prob"] = np.ascontiguousarray(
@@ -12441,6 +12493,7 @@ def _run_method_task(
         "BayesB",
         "BayesC",
         "BayesR",
+        "BayesRV",
     }
     use_packed_kernel_ml = _can_use_packed_kernel_ml(
         method,
@@ -12450,7 +12503,7 @@ def _run_method_task(
     )
     if use_packed_kernel_ml:
         packed_lmm_methods.add(str(method))
-    bayes_methods = {"BayesA", "BayesB", "BayesC", "BayesR"}
+    bayes_methods = {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"}
     bayes_cfg_base = dict(bayes_auto_r2_cfg or {})
     bayes_cv_reuse_enabled = bool(
         method in bayes_methods
@@ -13612,7 +13665,7 @@ def _run_method_task(
                         pp.setdefault("phase_label", f"fold {_fold_id}/{_cv_total}")
                         rrblup_progress_hook(str(event), pp)
                     rr_progress_call = _fold_rr_progress
-                if method in {"BayesA", "BayesB", "BayesC", "BayesR"}:
+                if method in {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"}:
                     if bayes_cv_reuse_enabled and np.isfinite(bayes_cv_shared_r2):
                         bayes_r2_call = float(bayes_cv_shared_r2)
                         bayes_r2_cache_key = bayes_cv_shared_key
@@ -13655,7 +13708,7 @@ def _run_method_task(
                 )
                 if _is_gblup_method(str(method)) and gblup_state_call is not None:
                     _append_gblup_vc_row(int(fold_id), dict(gblup_state_call))
-                if method in {"BayesA", "BayesB", "BayesC", "BayesR"} and bayes_state_call is not None:
+                if method in {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"} and bayes_state_call is not None:
                     r2_used = float(bayes_state_call.get("r2_used", np.nan))
                     if np.isfinite(r2_used):
                         bayes_r2_rows.append(float(r2_used))
@@ -14360,7 +14413,7 @@ def _run_method_task(
                     pp.setdefault("phase_label", "final")
                     rrblup_progress_hook(str(event), pp)
                 rr_progress_final = _final_rr_progress
-        if method in {"BayesA", "BayesB", "BayesC", "BayesR"}:
+        if method in {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"}:
             if bayes_cv_reuse_enabled and np.isfinite(bayes_cv_shared_r2):
                 bayes_r2_final_key = bayes_cv_shared_key
                 bayes_r2_final_call = float(bayes_cv_shared_r2)
@@ -14420,7 +14473,7 @@ def _run_method_task(
             model_state_final = dict(model_state_call)
         if _is_gblup_method(str(method)) and gblup_state_final is not None:
             gblup_final_state = dict(gblup_state_final)
-        if method in {"BayesA", "BayesB", "BayesC", "BayesR"} and bayes_state_final is not None:
+        if method in {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"} and bayes_state_final is not None:
             bayes_final_sampling_metadata_seen = bool(
                 "actual_iterations" in bayes_state_final
                 or "posterior_samples" in bayes_state_final
@@ -14592,19 +14645,19 @@ def _run_method_task(
         if ml_tuning_cache is not None:
             pve_final = float(ml_tuning_cache.get("pve", np.nan))
     if (
-        method in {"BayesA", "BayesB", "BayesC", "BayesR"}
+        method in {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"}
         and (not np.isfinite(bayes_r2_final))
         and len(bayes_r2_rows) > 0
     ):
         bayes_r2_final = float(np.nanmean(np.asarray(bayes_r2_rows, dtype=np.float64)))
     if (
-        method in {"BayesA", "BayesB", "BayesC", "BayesR"}
+        method in {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"}
         and (not np.isfinite(bayes_rhat_final))
         and len(bayes_rhat_rows) > 0
     ):
         bayes_rhat_final = float(np.nanmean(np.asarray(bayes_rhat_rows, dtype=np.float64)))
     if (
-        method in {"BayesA", "BayesB", "BayesC", "BayesR"}
+        method in {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"}
         and not bayes_rhat_metrics_final
         and bayes_rhat_metrics_rows
     ):
@@ -14635,7 +14688,7 @@ def _run_method_task(
         if len(metric_values) == len(bayes_rhat_metrics_final):
             bayes_rhat_final = float(max(metric_values))
     if (
-        method in {"BayesA", "BayesB", "BayesC", "BayesR"}
+        method in {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"}
         and (not bayes_final_sampling_metadata_seen)
         and bayes_actual_iterations_final <= 0
         and len(bayes_actual_iterations_rows) > 0
@@ -14644,7 +14697,7 @@ def _run_method_task(
             np.asarray(bayes_actual_iterations_rows, dtype=np.float64)
         ))))
     if (
-        method in {"BayesA", "BayesB", "BayesC", "BayesR"}
+        method in {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"}
         and (not bayes_final_sampling_metadata_seen)
         and bayes_convergence_iteration_final <= 0
         and len(bayes_convergence_iteration_rows) > 0
@@ -14657,7 +14710,7 @@ def _run_method_task(
         if positive_iterations:
             bayes_convergence_iteration_final = int(min(positive_iterations))
     if (
-        method in {"BayesA", "BayesB", "BayesC", "BayesR"}
+        method in {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"}
         and (not bayes_final_sampling_metadata_seen)
         and bayes_posterior_samples_final <= 0
         and len(bayes_posterior_samples_rows) > 0
@@ -14668,7 +14721,7 @@ def _run_method_task(
                 np.asarray(positive_samples, dtype=np.float64)
             ))))
     if (
-        method in {"BayesA", "BayesB", "BayesC", "BayesR"}
+        method in {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"}
         and (bayes_r2_source_final == "")
         and bayes_cv_reuse_enabled
         and np.isfinite(bayes_cv_shared_r2)
@@ -16295,8 +16348,8 @@ def _run_gs_model_only_prediction(
         gsrc_label = os.path.basename(str(gfile).rstrip("/\\")) or str(gfile)
         reporter.prep(
             f"Loaded genotype: {gsrc_label} (n={int(sample_ids.size):,}, "
-            f"SNPs={format_compact_snp_count(int(raw_markers))}) "
-            f"[{format_elapsed(max(time.perf_counter() - t_geno_mo, 0.0))}]"
+            f"SNPs={format_compact_snp_count(int(raw_markers))})",
+            elapsed_s=max(time.perf_counter() - t_geno_mo, 0.0),
         )
         reporter.prep(f"Loaded models: {int(len(loaded))} saved .jxmodel artifact(s)")
         reporter.set_table_subtitle(f"{int(len(loaded))} model(s) (predict-only)")
@@ -16848,7 +16901,7 @@ def _run_methods_parallel(
                     rows.append(("PVE(pheno-scale)", f"{pve_exact:.3f}"))
             return rows
 
-        if m in {"BayesA", "BayesB", "BayesC", "BayesR"}:
+        if m in {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"}:
             r2_blup = float(result.get("bayes_r2_final", np.nan))
             r2_src = str(result.get("bayes_r2_source_final", "")).strip()
             r2_n_used = int(max(0, int(result.get("bayes_r2_n_used_final", 0) or 0)))
@@ -19980,11 +20033,11 @@ def _maybe_preload_gs_pgen_resident(
         f"Preloaded genotype: {src_label} "
         f"(n={int(reg[0]):,}, SNPs={format_compact_snp_count(int(reg[1]))}, {_format_debug_bytes(int(reg[2]))})"
     )
-    if preload_elapsed is not None:
-        preload_done = f"{preload_done} [{format_elapsed(preload_elapsed)}]"
     if _use_prep_stage:
-        _pre_rep.prep(preload_done)
+        _pre_rep.prep(preload_done, elapsed_s=preload_elapsed)
     else:
+        if preload_elapsed is not None:
+            preload_done = f"{preload_done} [{format_elapsed(preload_elapsed)}]"
         logger.info(preload_done)
     token = int(reg[3]) if len(reg) >= 4 else None
     return token
@@ -21064,6 +21117,12 @@ def parse_args(argv: typing.Optional[list[str]] = None):
         help="Use the four-component BayesR mixture model with default pi/gamma priors.",
     )
     model_group.add_argument(
+        "-BayesRV", "--BayesRV",
+        action="store_true",
+        default=False,
+        help="Use the four-component variational BayesR (VI) mixture model with SQUAREM and block Gauss-Seidel.",
+    )
+    model_group.add_argument(
         "-GBDT", "--GBDT",
         action="store_true",
         default=False,
@@ -21548,6 +21607,7 @@ def parse_args(argv: typing.Optional[list[str]] = None):
             args.BayesB,
             args.BayesC,
             args.BayesR,
+            args.BayesRV,
             args.GBDT,
             args.SVM,
             args.ENET,
@@ -22612,6 +22672,7 @@ def _run_gs_pipeline_impl_body(
     bayes_b_enabled, bayes_b_pi = _resolve_bayes_cli_value("BayesB")
     bayes_c_enabled, bayes_c_pi = _resolve_bayes_cli_value("BayesC")
     bayes_r_enabled = bool(getattr(args, "BayesR", False))
+    bayes_rv_enabled = bool(getattr(args, "BayesRV", False))
     bayes_pi_by_method: dict[str, float | None] = {
         "BayesB": bayes_b_pi,
         "BayesC": bayes_c_pi,
@@ -22967,6 +23028,8 @@ def _run_gs_pipeline_impl_body(
         methods.append("BayesC")
     if bayes_r_enabled:
         methods.append("BayesR")
+    if bayes_rv_enabled:
+        methods.append("BayesRV")
     if args.GBDT:
         methods.append("GBDT")
     if args.SVM:
@@ -23043,7 +23106,7 @@ def _run_gs_pipeline_impl_body(
     if len(methods) == 0:
         logger.error(
             "No model selected. Use "
-            "--BLUP/--BayesA/--BayesB/--BayesC/--BayesR/--GBDT/--SVM/--ENET/--PLS/--KRR "
+            "--BLUP/--BayesA/--BayesB/--BayesC/--BayesR/--BayesRV/--GBDT/--SVM/--ENET/--PLS/--KRR "
             "or provide --model with discoverable *.jxmodel files."
         )
         raise SystemExit(1)
@@ -23327,6 +23390,8 @@ def _run_gs_pipeline_impl_body(
                 detail = f"solver={solver_txt}"
             elif str(m) in {"GBDT", "SVM", "ENET", "PLS", "KRR"}:
                 detail = "compact tuning=on"
+            elif str(m) == "BayesRV":
+                detail = "variational BayesR (VI)"
             elif str(m) in {"BayesA", "BayesB", "BayesC", "BayesR"}:
                 detail = "bayesian marker model"
             model_disp = _method_display_name(str(m))
@@ -23645,7 +23710,7 @@ def _run_gs_pipeline_impl_body(
     gsrc = os.path.basename(str(gfile).rstrip("/\\")) or str(gfile)
     use_packed_lmm = bool((not model_mode) and gfile_is_plink and len(methods) > 0)
     bayes_requested = bool(
-        any(str(m) in {"BayesA", "BayesB", "BayesC", "BayesR"} for m in methods)
+        any(str(m) in {"BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"} for m in methods)
     )
     packed_rust_ml_eligible = {
         str(m)
@@ -23668,6 +23733,7 @@ def _run_gs_pipeline_impl_body(
         "BayesB",
         "BayesC",
         "BayesR",
+        "BayesRV",
         *packed_rust_ml_eligible,
     }
     ml_requested = bool(
@@ -23696,14 +23762,16 @@ def _run_gs_pipeline_impl_body(
     # preprocessing signature so identical models share it while distinct
     # models release the previous buffer before allocating a new one.
     model_dir_last_aligned: tuple[str, np.ndarray] | None = None
+    geno_load_elapsed_s: float | None = None
     if ibd_mode:
         if _jxrs is None or not hasattr(_jxrs, "hgwas_inspect_jhibd"):
             raise RuntimeError("Rust extension with hgwas_inspect_jhibd is required for jx gs -ibd.")
         with gs_reporter.prep_stage(
             genotype_load_status_open(gsrc).rstrip("."),
             kind="indeterminate",
-        ):
+        ) as _geno_stage:
             ibd_meta = _jxrs.hgwas_inspect_jhibd(str(gfile))
+        geno_load_elapsed_s = _geno_stage.elapsed_s
         samples = np.asarray(ibd_meta["sample_ids"], dtype=str)
         ibd_n_bins = int(ibd_meta["n_bins"])
         geno = None
@@ -23813,7 +23881,7 @@ def _run_gs_pipeline_impl_body(
         with gs_reporter.prep_stage(
             grm_load_status_open(gsrc).rstrip("."),
             kind="indeterminate",
-        ):
+        ) as _geno_stage:
             if grm_mmap_preview is not None:
                 n_grm = int(grm_mmap_preview.shape[0])
                 bs_chk = 1024
@@ -23872,6 +23940,7 @@ def _run_gs_pipeline_impl_body(
                         f"ID count ({int(grm_ids.size)}) in '{grm_id_path}'."
                     )
                 grm_f64 = symmetrize_square_inplace(grm_f64)
+        geno_load_elapsed_s = _geno_stage.elapsed_s
         samples = grm_ids
         external_grm_matrix = grm_f64
         geno = None
@@ -23889,7 +23958,12 @@ def _run_gs_pipeline_impl_body(
     elif model_mode and loaded_model_payload_for_preprocess is not None:
         model_file = str(loaded_model_file_for_preprocess or args.model)
         payload = typing.cast(dict[str, typing.Any], loaded_model_payload_for_preprocess)
-        sample_ids, raw_genotype, packed_genotype, source_meta = _load_model_only_raw_genotype(str(gfile))
+        with gs_reporter.prep_stage(
+            genotype_load_status_open(gsrc).rstrip("."),
+            kind="indeterminate",
+        ) as _geno_stage:
+            sample_ids, raw_genotype, packed_genotype, source_meta = _load_model_only_raw_genotype(str(gfile))
+        geno_load_elapsed_s = _geno_stage.elapsed_s
         observed_markers = int(
             packed_genotype.shape[0]
             if packed_genotype is not None
@@ -23926,7 +24000,12 @@ def _run_gs_pipeline_impl_body(
                 model_file,
             )
     elif model_mode and multi_model_dir_frozen_preprocess:
-        sample_ids, raw_genotype, packed_genotype, source_meta = _load_model_only_raw_genotype(str(gfile))
+        with gs_reporter.prep_stage(
+            genotype_load_status_open(gsrc).rstrip("."),
+            kind="indeterminate",
+        ) as _geno_stage:
+            sample_ids, raw_genotype, packed_genotype, source_meta = _load_model_only_raw_genotype(str(gfile))
+        geno_load_elapsed_s = _geno_stage.elapsed_s
         observed_markers = int(
             packed_genotype.shape[0]
             if packed_genotype is not None
@@ -23972,7 +24051,7 @@ def _run_gs_pipeline_impl_body(
         with gs_reporter.prep_stage(
             genotype_load_status_open(gsrc).rstrip("."),
             kind="indeterminate",
-        ):
+        ) as _geno_stage:
             if packed_meta_only_main_requested:
                 sample_ids, packed_lmm_ctx = _load_plink_stats_for_lmm(
                     str(gfile),
@@ -23989,6 +24068,7 @@ def _run_gs_pipeline_impl_body(
                     het_threshold=float(args.het),
                     filter_mode="compact",
                 )
+        geno_load_elapsed_s = _geno_stage.elapsed_s
         n = int(sample_ids.shape[0])
         m = (
             _packed_ctx_active_rows(packed_lmm_ctx)
@@ -24173,7 +24253,7 @@ def _run_gs_pipeline_impl_body(
         with gs_reporter.prep_stage(
             genotype_load_status_open(gsrc).rstrip("."),
             kind="indeterminate",
-        ):
+        ) as _geno_stage:
             sample_ids, packed_lmm_ctx = _load_plink_packed_for_lmm(
                 str(gfile),
                 maf=float(args.maf),
@@ -24181,6 +24261,7 @@ def _run_gs_pipeline_impl_body(
                 het_threshold=float(args.het),
                 filter_mode="compact",
             )
+        geno_load_elapsed_s = _geno_stage.elapsed_s
         n = int(sample_ids.shape[0])
         m = (
             _packed_ctx_active_rows(packed_lmm_ctx)
@@ -24292,7 +24373,7 @@ def _run_gs_pipeline_impl_body(
         with gs_reporter.prep_stage(
             genotype_load_status_open(gsrc).rstrip("."),
             kind="indeterminate",
-        ):
+        ) as _geno_stage:
             if file_memmap_preferred and (not bool(args.save_model)):
                 sample_ids, geno = _build_memmap_cache_from_chunks(
                     genotype_path=str(gfile),
@@ -24321,6 +24402,7 @@ def _run_gs_pipeline_impl_body(
                         tuple[np.ndarray, np.ndarray],
                         loaded_genotype,
                     )
+        geno_load_elapsed_s = _geno_stage.elapsed_s
         m, n = geno.shape
         _ensure_gs_memory_and_config(int(n), int(m))
 
@@ -24361,7 +24443,6 @@ def _run_gs_pipeline_impl_body(
         n_all = int(packed_payload_for_ml["n_samples"])
         _check_ml_dense_memory_guard(n_all, active_m)
         dense_est = _estimate_dense_f32_bytes(active_m, n_all, copies=1)
-        _ml_dense_t0 = time.monotonic()
         with gs_reporter.prep_stage(
             "Materializing dense genotype for ML methods "
             f"(est={_format_debug_bytes(dense_est)})",
@@ -24372,8 +24453,7 @@ def _run_gs_pipeline_impl_body(
                 np.ascontiguousarray(np.arange(n_all, dtype=np.int64), dtype=np.int64),
             )
         gs_reporter.prep(
-            f"Materialized dense genotype for ML (n={int(n_all):,}, SNPs={int(active_m):,}) "
-            f"[{format_elapsed(time.monotonic() - _ml_dense_t0)}]"
+            f"Materialized dense genotype for ML (n={int(n_all):,}, SNPs={int(active_m):,})"
         )
         if bool(debug_mode):
             logger.info(
@@ -24588,13 +24668,15 @@ def _run_gs_pipeline_impl_body(
     shared_additive_gblup_cache_file: str | None = None
     shared_additive_gblup_cache_id_file: str | None = None
     shared_additive_gblup_legacy_cache_file: str | None = None
+    ibd_grm_elapsed_s: float | None = None
+    shared_grm_elapsed_s: float | None = None
     if ibd_mode and len(shared_additive_gblup_pending_traits) > 0:
         if _jxrs is None or not hasattr(_jxrs, "hgwas_grm_from_jhibd_f64"):
             raise RuntimeError("Rust extension with hgwas_grm_from_jhibd_f64 is required for jx gs -ibd.")
         with gs_reporter.prep_stage(
             f"Building haplotype-IBD GRM from {gsrc} (n={int(len(samples))}, bins={int(ibd_n_bins)})",
             kind="indeterminate",
-        ):
+        ) as _ibd_grm_stage:
             ibd_idx = np.arange(int(len(samples)), dtype=np.int64)
             ibd_grm_raw, ibd_eff_bins = _jxrs.hgwas_grm_from_jhibd_f64(
                 str(gfile),
@@ -24613,6 +24695,7 @@ def _run_gs_pipeline_impl_body(
                 path=str(gfile),
                 pending_traits=set(shared_additive_gblup_pending_traits),
             )
+        ibd_grm_elapsed_s = _ibd_grm_stage.elapsed_s
         if bool(debug_mode):
             logger.info(
                 "[GS-DEBUG] haplotype-IBD full-GRM ready "
@@ -24707,7 +24790,7 @@ def _run_gs_pipeline_impl_body(
         with gs_reporter.prep_stage(
             shared_grm_load_msg.rstrip("."),
             kind="indeterminate",
-        ):
+        ) as _shared_grm_stage:
             shared_additive_gblup_cache = _build_shared_additive_gblup_full_grm_cache(
                 packed_ctx=packed_lmm_ctx,
                 marker_matrix=shared_source_marker,
@@ -24720,6 +24803,7 @@ def _run_gs_pipeline_impl_body(
                 legacy_cache_path=str(shared_additive_gblup_legacy_cache_file or ""),
                 pending_traits=set(shared_additive_gblup_pending_traits),
             )
+        shared_grm_elapsed_s = _shared_grm_stage.elapsed_s
         if bool(debug_mode):
             logger.info(
                 "[GS-DEBUG] shared additive GBLUP full-GRM ready "
@@ -24772,20 +24856,26 @@ def _run_gs_pipeline_impl_body(
         if grm_mode:
             gs_reporter.prep(
                 f"Loaded GRM: {gsrc} (n={int(len(samples)):,}, type={grm_kind_label})",
+                elapsed_s=geno_load_elapsed_s,
                 detail=f"n={int(len(samples))} | type={grm_kind_label} | backend={' | '.join(backend_tags)}",
             )
         else:
             gs_reporter.prep(
                 f"Loaded genotype: {gsrc} (n={int(len(samples)):,}, "
                 f"SNPs={format_compact_snp_count(int(loaded_marker_count))})",
+                elapsed_s=geno_load_elapsed_s,
                 detail=f"n={int(len(samples))} | nSNP={int(loaded_marker_count)} | backend={' | '.join(backend_tags)}",
             )
         if ibd_mode:
-            gs_reporter.prep(f"Prepared haplotype-IBD GRM (n={int(len(samples)):,})")
+            gs_reporter.prep(
+                f"Prepared haplotype-IBD GRM (n={int(len(samples)):,})",
+                elapsed_s=ibd_grm_elapsed_s,
+            )
         elif (not grm_mode) and (shared_additive_gblup_cache is not None):
             gs_reporter.prep(
                 f"Prepared shared additive GRM (n={int(shared_additive_gblup_cache.n_samples):,}, "
-                f"m={int(shared_additive_gblup_cache.n_markers):,})"
+                f"m={int(shared_additive_gblup_cache.n_markers):,})",
+                elapsed_s=shared_grm_elapsed_s,
             )
     gs_reporter.total_tasks = max(1, int(pheno.shape[1]) * int(len(methods)))
     gs_reporter.set_table_subtitle(_format_gs_task_subtitle(int(pheno.shape[1]), int(len(methods))))
@@ -25863,6 +25953,31 @@ def _run_gs_pipeline_impl_body(
                         rows.append(("Ve", f"{ve_exact:.3g}"))
                     if np.isfinite(pve_exact):
                         rows.append(("PVE(pheno-scale)", f"{pve_exact:.3f}"))
+                    return rows
+
+                if m == "BayesRV":
+                    state_obj = res_obj.get("model_state", None)
+                    actual_iterations = int(
+                        res_obj.get("bayes_actual_iterations_final", 0) or 0
+                    )
+                    stop_reason = ""
+                    elbo_val = float("nan")
+                    if isinstance(state_obj, typing.Mapping):
+                        if actual_iterations <= 0:
+                            actual_iterations = int(state_obj.get("actual_iterations", 0) or 0)
+                        stop_reason = str(state_obj.get("vi_stop_reason", "")).strip()
+                        elbo_val = _detail_float_or_nan(state_obj.get("vi_elbo", np.nan))
+                    rows.append(("solver", "vi (squarem_pi, B=128)"))
+                    rows.append(
+                        (
+                            "actual_iterations",
+                            str(actual_iterations) if actual_iterations > 0 else "NA",
+                        )
+                    )
+                    if stop_reason:
+                        rows.append(("stop_reason", stop_reason))
+                    if np.isfinite(elbo_val):
+                        rows.append(("ELBO", f"{elbo_val:.3f}"))
                     return rows
 
                 if m in {"BayesA", "BayesB", "BayesC", "BayesR"}:

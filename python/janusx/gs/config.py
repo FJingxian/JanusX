@@ -48,6 +48,7 @@ class GsConfig:
     bayesb: bool | float = False
     bayesc: bool | float = False
     bayesr: bool = False
+    bayesrv: bool = False
     gbdt: bool = False
     svm: bool = False
     enet: bool = False
@@ -100,6 +101,7 @@ class GsConfig:
         n += int(self.bayesb is not False and self.bayesb is not None)
         n += int(self.bayesc is not False and self.bayesc is not None)
         n += int(bool(self.bayesr))
+        n += int(bool(self.bayesrv))
         n += int(bool(self.gbdt))
         n += int(bool(self.svm))
         n += int(bool(self.enet))
@@ -152,6 +154,8 @@ class GsConfig:
                 argv.append(str(float(self.bayesc)))
         if bool(self.bayesr):
             argv.append("-BayesR")
+        if bool(self.bayesrv):
+            argv.append("-BayesRV")
         if bool(self.gbdt):
             argv.append("-GBDT")
         if bool(self.svm):

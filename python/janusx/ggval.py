@@ -56,6 +56,11 @@ TEXT_EFFECT_HEADERS = {
         "component_prob_0", "component_prob_1",
         "component_prob_2", "component_prob_3",
     ],
+    "BayesRV": [
+        "chr", "pos", "snp", "beta", "pip",
+        "component_prob_0", "component_prob_1",
+        "component_prob_2", "component_prob_3",
+    ],
 }
 ANSI_ESCAPE_RE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
 

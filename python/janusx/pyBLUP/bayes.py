@@ -10,6 +10,7 @@ from janusx.janusx import (
     bayesb as _bayesb,
     bayesc as _bayesc,
     bayesr as _bayesr,
+    bayesr_vi as _bayesr_vi,
 )
 from janusx.pyBLUP.mlm import BLUP
 
@@ -55,6 +56,7 @@ BAYES_MCMC_DEFAULTS: dict[str, tuple[int, int]] = {
     "BayesB": (10000, 1000),
     "BayesC": (10000, 1000),
     "BayesR": (10000, 1000),
+    "BayesRV": (500, 0),
 }
 
 
@@ -1191,13 +1193,110 @@ def BayesR(
     )
 
 
+def BayesRV(
+    y: np.ndarray,
+    M: np.ndarray,
+    X: Optional[np.ndarray] = None,
+    max_iter: int = 500,
+    elbo_tol: float = 1e-6,
+    beta_tol: float = 1e-6,
+    r2: float = 0.5,
+    pi: Optional[np.ndarray] = None,
+    gamma: Optional[np.ndarray] = None,
+    df0_lambda: float = 4.0,
+    s0_lambda2: Optional[float] = None,
+    df0_e: float = 5.0,
+    prior_ss_e: Optional[float] = None,
+    hyperparam_update: str = "map",
+    scan_order: str = "forward",
+    seed: Optional[int] = None,
+    solver: str = "vi",
+    hyperparam_accel: str = "squarem_pi",
+    block_gs_size: Optional[int] = 128,
+) -> Tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    float,
+    float,
+    float,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    float,
+    float,
+    int,
+    int,
+    int,
+    Mapping[str, float],
+]:
+    """Fit the four-component variational BayesR (VI) mixture model."""
+    y_arr = _as_1d_f64(y, "y")
+    m_arr = _as_2d_marker_mxn(M, "M", y_arr.shape[0])
+    x_arr = None
+    if X is not None:
+        x_arr = _as_2d_f64(X, "X", y_arr.shape[0], allow_1d=True)
+    pi_arr = (
+        None
+        if pi is None
+        else np.ascontiguousarray(np.asarray(pi, dtype=np.float64).reshape(-1))
+    )
+    gamma_arr = (
+        None
+        if gamma is None
+        else np.ascontiguousarray(np.asarray(gamma, dtype=np.float64).reshape(-1))
+    )
+    result = dict(
+        _bayesr_vi(
+            y=y_arr,
+            m=m_arr,
+            x=x_arr,
+            max_iter=int(max_iter),
+            elbo_tol=float(elbo_tol),
+            beta_tol=float(beta_tol),
+            r2=float(r2),
+            df0_e=float(df0_e),
+            prior_ss_e=None if prior_ss_e is None else float(prior_ss_e),
+            pi=pi_arr,
+            gamma=gamma_arr,
+            df0_lambda=float(df0_lambda),
+            s0_lambda2=None if s0_lambda2 is None else float(s0_lambda2),
+            hyperparam_update=str(hyperparam_update),
+            scan_order=str(scan_order),
+            seed=None if seed is None else int(seed),
+            solver=str(solver),
+            hyperparam_accel=str(hyperparam_accel),
+            block_gs_size=None if block_gs_size is None else int(block_gs_size),
+        )
+    )
+    actual_iterations = int(result["actual_iterations"])
+    converged = bool(result.get("converged", False))
+    return (
+        np.ascontiguousarray(result["beta"], dtype=np.float64).reshape(-1),
+        np.ascontiguousarray(result["alpha"], dtype=np.float64).reshape(-1),
+        np.ascontiguousarray(result["varbeta"], dtype=np.float64).reshape(-1),
+        float(result["vare"]),
+        float(result["h2_mean"]),
+        float("nan"),
+        np.ascontiguousarray(result["pip"], dtype=np.float64).reshape(-1),
+        np.ascontiguousarray(result["component_prob"], dtype=np.float32),
+        np.ascontiguousarray(result["pi"], dtype=np.float64).reshape(-1),
+        float(result["sigma_lambda2"]),
+        float("nan"),
+        actual_iterations,
+        actual_iterations if converged else 0,
+        0,
+        {},
+    )
+
+
 class BAYES:
     def __init__(
         self,
         y: np.ndarray,
         M: np.ndarray,
         cov: np.ndarray | None = None,
-        method: typing.Literal["BayesA", "BayesB", "BayesC", "BayesR"] = "BayesA",
+        method: typing.Literal["BayesA", "BayesB", "BayesC", "BayesR", "BayesRV"] = "BayesA",
         n_iter: Optional[int] = None,
         burnin: int | str | None = "auto",
         r2: Optional[float] = None,
@@ -1287,6 +1386,7 @@ class BAYES:
             "BayesB": BayesB,
             "BayesC": BayesC,
             "BayesR": BayesR,
+            "BayesRV": BayesRV,
         }
         if method not in method_map:
             raise ValueError(f"Unsupported Bayes method: {method}")
@@ -1366,31 +1466,57 @@ class BAYES:
             adaptive_burnin=adaptive_burnin,
             posterior_samples=posterior_samples,
         )
-        if method != "BayesR":
+        if method not in {"BayesR", "BayesRV"}:
             method_kwargs["prob_in"] = prob_in
             method_kwargs["counts"] = counts
         if method in {"BayesB", "BayesC"}:
             method_kwargs["pi"] = pi
-        if method == "BayesR":
-            method_kwargs["pi"] = pi
-            method_kwargs["gamma"] = gamma
-            (
-                beta,
-                alpha,
-                varbeta,
-                varep,
-                h2_mean,
-                varh2,
-                pip,
-                component_prob,
-                pi_mean,
-                sigma_lambda2,
-                rhat_h2,
-                actual_iterations,
-                convergence_iteration,
-                posterior_samples,
-                rhat_metrics,
-            ) = method_map[method](y, M, X, **method_kwargs)
+        if method in {"BayesR", "BayesRV"}:
+            if method == "BayesRV":
+                vi_kwargs = dict(
+                    max_iter=int(n_iter),
+                    r2=float(r2),
+                    pi=pi,
+                    gamma=gamma,
+                    seed=seed,
+                )
+                (
+                    beta,
+                    alpha,
+                    varbeta,
+                    varep,
+                    h2_mean,
+                    varh2,
+                    pip,
+                    component_prob,
+                    pi_mean,
+                    sigma_lambda2,
+                    rhat_h2,
+                    actual_iterations,
+                    convergence_iteration,
+                    posterior_samples,
+                    rhat_metrics,
+                ) = BayesRV(y, M, X, **vi_kwargs)
+            else:
+                method_kwargs["pi"] = pi
+                method_kwargs["gamma"] = gamma
+                (
+                    beta,
+                    alpha,
+                    varbeta,
+                    varep,
+                    h2_mean,
+                    varh2,
+                    pip,
+                    component_prob,
+                    pi_mean,
+                    sigma_lambda2,
+                    rhat_h2,
+                    actual_iterations,
+                    convergence_iteration,
+                    posterior_samples,
+                    rhat_metrics,
+                ) = method_map[method](y, M, X, **method_kwargs)
             self.component_prob_hat = np.ascontiguousarray(
                 np.asarray(component_prob, dtype=np.float32), dtype=np.float32
             )
@@ -1410,7 +1536,7 @@ class BAYES:
         self.alpha_hat = alpha.reshape(-1, 1)
         self.varep_hat = float(varep)
         self.pve = float(h2_mean);self.varpve = float(varh2)
-        if method == "BayesR":
+        if method in {"BayesR", "BayesRV"}:
             diagnostics = {
                 "pip": np.ascontiguousarray(np.asarray(pip, dtype=np.float64).reshape(-1)),
                 "rhat_h2": float(rhat_h2),
@@ -1471,6 +1597,7 @@ bayesA = BayesA
 bayesB = BayesB
 bayesC = BayesC
 bayesR = BayesR
+bayesRV = BayesRV
 __all__ = [
     "BAYES_MCMC_DEFAULTS",
     "BAYES_POSTERIOR_SAMPLE_TARGET",
@@ -1479,9 +1606,11 @@ __all__ = [
     "BayesB",
     "BayesC",
     "BayesR",
+    "BayesRV",
     "BAYES",
     "bayesA",
     "bayesB",
     "bayesC",
     "bayesR",
+    "bayesRV",
 ]

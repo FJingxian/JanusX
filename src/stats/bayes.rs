@@ -2681,9 +2681,47 @@ pub(crate) struct Bayes2BitDirectSpec {
     pub(crate) non_train_indices: Vec<usize>,
     pub(crate) train_mask: Vec<f32>,
     pub(crate) luts: Vec<[f32; 4]>,
+    /// Pre-converted FP64 LUTs (`[lut[0] as f64, ...]`) to avoid repeated f32->f64 casts in hot VI loops.
+    pub(crate) luts_f64: Vec<[f64; 4]>,
+    /// Packed even-bit (`0x55`) subset mask of length `n_samples_total.div_ceil(4)`.
+    /// Populated ONLY when `!full_sample_fast` and `sample_indices` is a duplicate-free
+    /// in-bounds subset (e.g., 5-fold CV 80% split); empty otherwise so multiplicity semantics
+    /// remain exact.
+    pub(crate) unique_subset_even_mask: Vec<u8>,
 }
 
 impl Bayes2BitDirectSpec {
+    #[inline]
+    pub(crate) fn luts_to_f64(luts: &[[f32; 4]]) -> Vec<[f64; 4]> {
+        luts.iter()
+            .map(|lut| [lut[0] as f64, lut[1] as f64, lut[2] as f64, lut[3] as f64])
+            .collect()
+    }
+
+    #[inline]
+    pub(crate) fn build_unique_subset_even_mask(
+        n_samples_total: usize,
+        full_sample_fast: bool,
+        sample_indices: &[usize],
+    ) -> Vec<u8> {
+        if full_sample_fast || n_samples_total == 0 || sample_indices.is_empty() {
+            return Vec::new();
+        }
+        let mut mask = vec![0u8; n_samples_total.div_ceil(4)];
+        for &s in sample_indices {
+            if s >= n_samples_total {
+                return Vec::new();
+            }
+            let byte_idx = s >> 2;
+            let bit = 1u8 << ((s & 3) << 1);
+            if (mask[byte_idx] & bit) != 0 {
+                // Duplicate index detected: preserve exact multiplicity via gather path.
+                return Vec::new();
+            }
+            mask[byte_idx] |= bit;
+        }
+        mask
+    }
     #[inline]
     pub(crate) fn load_residual_f32(&self, residual_f64: &[f64], padded_buf: &mut [f32]) {
         debug_assert_eq!(padded_buf.len(), self.padded_n);
@@ -3202,6 +3240,123 @@ pub(crate) fn count_c023_neon(row: &[u8], full_bytes: usize, n_total: usize) -> 
     }
 }
 
+/// Masked u64 SWAR popcount for duplicate-free sample subsets (e.g., 80% 5-fold CV).
+/// `mask` has even bits (`0x55`) set for included samples and 0 for excluded/padding slots.
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[inline]
+pub(crate) fn count_c023_u64_popcnt_masked(row: &[u8], mask: &[u8]) -> (u64, u64, u64) {
+    let len = mask.len().min(row.len());
+    let chunks = len / 8;
+    let mut c0 = 0u64;
+    let mut c2 = 0u64;
+    let mut c3 = 0u64;
+    for i in 0..chunks {
+        let base = i * 8;
+        let w = u64::from_le_bytes([
+            row[base],
+            row[base + 1],
+            row[base + 2],
+            row[base + 3],
+            row[base + 4],
+            row[base + 5],
+            row[base + 6],
+            row[base + 7],
+        ]);
+        let m = u64::from_le_bytes([
+            mask[base],
+            mask[base + 1],
+            mask[base + 2],
+            mask[base + 3],
+            mask[base + 4],
+            mask[base + 5],
+            mask[base + 6],
+            mask[base + 7],
+        ]);
+        let lo = w & m;
+        let hi = (w >> 1) & m;
+        let is0 = m & !(hi | lo);
+        let is2 = hi & !lo;
+        let is3 = hi & lo;
+        c0 += is0.count_ones() as u64;
+        c2 += is2.count_ones() as u64;
+        c3 += is3.count_ones() as u64;
+    }
+    for i in (chunks * 8)..len {
+        let v = row[i];
+        let m = mask[i];
+        let lo = v & m;
+        let hi = (v >> 1) & m;
+        c0 += (m & !(hi | lo)).count_ones() as u64;
+        c2 += (hi & !lo).count_ones() as u64;
+        c3 += (hi & lo).count_ones() as u64;
+    }
+    (c0, c2, c3)
+}
+
+/// Masked ARM64 NEON `vcntq_u8` bitplane counter for duplicate-free sample subsets,
+/// falling back to `count_c023_u64_popcnt_masked` on non-aarch64 targets.
+#[inline]
+pub(crate) fn count_c023_neon_masked(row: &[u8], mask: &[u8]) -> (u64, u64, u64) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vaddlvq_u8, vaddq_u8, vandq_u8, vbicq_u8, vcntq_u8, vdupq_n_u8, vld1q_u8, vorrq_u8,
+            vshrq_n_u8,
+        };
+        const MAX_U8_ITERS: usize = 63;
+        let len = mask.len().min(row.len());
+        let n_vecs = len / 16;
+        let mut c0 = 0u64;
+        let mut c2 = 0u64;
+        let mut c3 = 0u64;
+        unsafe {
+            let mut v_idx = 0usize;
+            while v_idx < n_vecs {
+                let end = (v_idx + MAX_U8_ITERS).min(n_vecs);
+                let mut acc0 = vdupq_n_u8(0);
+                let mut acc2 = vdupq_n_u8(0);
+                let mut acc3 = vdupq_n_u8(0);
+                let mut r_ptr = row.as_ptr().add(v_idx * 16);
+                let mut m_ptr = mask.as_ptr().add(v_idx * 16);
+                let mut k = v_idx;
+                while k < end {
+                    let v = vld1q_u8(r_ptr);
+                    let m = vld1q_u8(m_ptr);
+                    r_ptr = r_ptr.add(16);
+                    m_ptr = m_ptr.add(16);
+                    let lo = vandq_u8(v, m);
+                    let hi = vandq_u8(vshrq_n_u8::<1>(v), m);
+                    let is0 = vbicq_u8(m, vorrq_u8(hi, lo));
+                    let is2 = vbicq_u8(hi, lo);
+                    let is3 = vandq_u8(hi, lo);
+                    acc0 = vaddq_u8(acc0, vcntq_u8(is0));
+                    acc2 = vaddq_u8(acc2, vcntq_u8(is2));
+                    acc3 = vaddq_u8(acc3, vcntq_u8(is3));
+                    k += 1;
+                }
+                c0 += vaddlvq_u8(acc0) as u64;
+                c2 += vaddlvq_u8(acc2) as u64;
+                c3 += vaddlvq_u8(acc3) as u64;
+                v_idx = end;
+            }
+        }
+        for i in (n_vecs * 16)..len {
+            let v = row[i];
+            let m = mask[i];
+            let lo = v & m;
+            let hi = (v >> 1) & m;
+            c0 += (m & !(hi | lo)).count_ones() as u64;
+            c2 += (hi & !lo).count_ones() as u64;
+            c3 += (hi & lo).count_ones() as u64;
+        }
+        (c0, c2, c3)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        count_c023_u64_popcnt_masked(row, mask)
+    }
+}
+
 #[inline]
 fn count_c023_subset(row: &[u8], sample_indices: &[usize]) -> (u64, u64, u64) {
     let mut counts = [0u64; 4];
@@ -3213,13 +3368,20 @@ fn count_c023_subset(row: &[u8], sample_indices: &[usize]) -> (u64, u64, u64) {
 }
 
 #[inline]
-fn finalize_x2_mean_x(c0: u64, c2: u64, c3: u64, lut: &[f32; 4], inv_n: f64) -> (f64, f64) {
-    let v0 = lut[0] as f64;
-    let v2 = lut[2] as f64;
-    let v3 = lut[3] as f64;
+fn finalize_x2_mean_x_f64(c0: u64, c2: u64, c3: u64, lut64: &[f64; 4], inv_n: f64) -> (f64, f64) {
+    let v0 = lut64[0];
+    let v2 = lut64[2];
+    let v3 = lut64[3];
     let sum = (c0 as f64) * v0 + (c2 as f64) * v2 + (c3 as f64) * v3;
     let sum_sq = (c0 as f64) * v0 * v0 + (c2 as f64) * v2 * v2 + (c3 as f64) * v3 * v3;
     (sum_sq, sum * inv_n)
+}
+
+#[cfg(test)]
+#[inline]
+fn finalize_x2_mean_x(c0: u64, c2: u64, c3: u64, lut: &[f32; 4], inv_n: f64) -> (f64, f64) {
+    let lut64 = [lut[0] as f64, lut[1] as f64, lut[2] as f64, lut[3] as f64];
+    finalize_x2_mean_x_f64(c0, c2, c3, &lut64, inv_n)
 }
 
 /// Permanent serial reference implementation of `compute_x2_mean_x_2bit` for tests.
@@ -3313,10 +3475,12 @@ pub(crate) fn compute_x2_mean_x_2bit<B: BayesMarkerBackend>(
                         let row = &packed_block[offset * bps..(offset + 1) * bps];
                         let (c0, c2, c3) = if spec.full_sample_fast {
                             count_c023_neon(row, full_bytes, n_total)
+                        } else if !spec.unique_subset_even_mask.is_empty() {
+                            count_c023_neon_masked(row, &spec.unique_subset_even_mask)
                         } else {
                             count_c023_subset(row, &spec.sample_indices)
                         };
-                        let (sq, mn) = finalize_x2_mean_x(c0, c2, c3, &spec.luts[j], inv_n);
+                        let (sq, mn) = finalize_x2_mean_x_f64(c0, c2, c3, &spec.luts_f64[j], inv_n);
                         *x2_dst = sq;
                         *mean_dst = mn;
                     });
@@ -3332,10 +3496,12 @@ pub(crate) fn compute_x2_mean_x_2bit<B: BayesMarkerBackend>(
                 let row = &packed_block[offset * bps..(offset + 1) * bps];
                 let (c0, c2, c3) = if spec.full_sample_fast {
                     count_c023_neon(row, full_bytes, n_total)
+                } else if !spec.unique_subset_even_mask.is_empty() {
+                    count_c023_neon_masked(row, &spec.unique_subset_even_mask)
                 } else {
                     count_c023_subset(row, &spec.sample_indices)
                 };
-                let (sq, mn) = finalize_x2_mean_x(c0, c2, c3, &spec.luts[j], inv_n);
+                let (sq, mn) = finalize_x2_mean_x_f64(c0, c2, c3, &spec.luts_f64[j], inv_n);
                 x2_chunk[offset] = sq;
                 mean_chunk[offset] = mn;
             }
@@ -3962,6 +4128,12 @@ impl BayesMarkerBackend for PackedBayesBackend<'_, '_> {
                 self.row_inv_sd[j],
             ));
         }
+        let luts_f64 = Bayes2BitDirectSpec::luts_to_f64(&luts);
+        let unique_subset_even_mask = Bayes2BitDirectSpec::build_unique_subset_even_mask(
+            self.n_samples_total,
+            self.full_sample_fast,
+            self.sample_indices,
+        );
         Some(Bayes2BitDirectSpec {
             n_samples_total: self.n_samples_total,
             padded_n,
@@ -3970,6 +4142,8 @@ impl BayesMarkerBackend for PackedBayesBackend<'_, '_> {
             non_train_indices,
             train_mask,
             luts,
+            luts_f64,
+            unique_subset_even_mask,
         })
     }
 
@@ -11872,6 +12046,11 @@ mod backend_tests {
                     mask[s] = 1.0_f32;
                 }
             }
+            let luts = vec![lut];
+            let luts_f64 = super::Bayes2BitDirectSpec::luts_to_f64(&luts);
+            let unique_subset_even_mask = super::Bayes2BitDirectSpec::build_unique_subset_even_mask(
+                n_total, full_fast, sample_idx,
+            );
             let spec = super::Bayes2BitDirectSpec {
                 n_samples_total: n_total,
                 padded_n,
@@ -11879,7 +12058,9 @@ mod backend_tests {
                 sample_indices: sample_idx.clone(),
                 non_train_indices: non_train,
                 train_mask: mask,
-                luts: vec![lut],
+                luts,
+                luts_f64,
+                unique_subset_even_mask,
             };
             std::env::remove_var("JX_BAYES_SAMPLE_SHARD_MIN_N");
             assert!(super::bayes_resolve_sample_shard_pool(pool_ref, Some(&spec)).is_none());

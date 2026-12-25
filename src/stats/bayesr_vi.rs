@@ -763,8 +763,48 @@ fn axpy_f64_f32(alpha: f64, x: &[f32], y: &mut [f64]) {
     }
 }
 
+#[repr(align(16))]
+#[derive(Clone, Copy)]
+struct PairLut2Bit([[f64; 2]; 16]);
+
 #[inline]
-fn dot_2bit_row_f64(
+fn build_pair_lut_f64(lut: &[f64; 4]) -> PairLut2Bit {
+    let [v0, v1, v2, v3] = *lut;
+    PairLut2Bit([
+        [v0, v0],
+        [v1, v0],
+        [v2, v0],
+        [v3, v0],
+        [v0, v1],
+        [v1, v1],
+        [v2, v1],
+        [v3, v1],
+        [v0, v2],
+        [v1, v2],
+        [v2, v2],
+        [v3, v2],
+        [v0, v3],
+        [v1, v3],
+        [v2, v3],
+        [v3, v3],
+    ])
+}
+
+#[inline]
+fn build_scaled_pair_lut_f64(alpha: f64, lut: &[f64; 4]) -> PairLut2Bit {
+    let scaled = [
+        alpha * lut[0],
+        alpha * lut[1],
+        alpha * lut[2],
+        alpha * lut[3],
+    ];
+    build_pair_lut_f64(&scaled)
+}
+
+/// Permanent exact scalar reference for 2-bit dot product (pre-P1.3a-2b).
+#[cfg(test)]
+#[inline]
+fn dot_2bit_row_f64_scalar_ref(
     row_bytes: &[u8],
     residual: &[f64],
     lut: &[f32; 4],
@@ -800,8 +840,10 @@ fn dot_2bit_row_f64(
     sum
 }
 
+/// Permanent exact scalar reference for 2-bit AXPY (pre-P1.3a-2b).
+#[cfg(test)]
 #[inline]
-fn axpy_2bit_row_f64(
+fn axpy_2bit_row_f64_scalar_ref(
     alpha: f64,
     row_bytes: &[u8],
     lut: &[f32; 4],
@@ -835,6 +877,909 @@ fn axpy_2bit_row_f64(
             let byte = row_bytes[sample_idx >> 2];
             let code = ((byte >> ((sample_idx & 3) << 1)) & 3) as usize;
             residual[i] += alpha * (lut[code] as f64);
+        }
+    }
+}
+
+/// FP64 LUT + 4-accumulator scalar 2-bit dot product (portable fallback & P0 baseline).
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[inline]
+fn dot_2bit_full_f64_scalar4(row_bytes: &[u8], residual: &[f64], lut64: &[f64; 4]) -> f64 {
+    let n = residual.len();
+    let full_bytes = n / 4;
+    let mut a0 = 0.0_f64;
+    let mut a1 = 0.0_f64;
+    let mut a2 = 0.0_f64;
+    let mut a3 = 0.0_f64;
+    for b in 0..full_bytes {
+        let byte = row_bytes[b];
+        let base = b * 4;
+        a0 = lut64[(byte & 3) as usize].mul_add(residual[base], a0);
+        a1 = lut64[((byte >> 2) & 3) as usize].mul_add(residual[base + 1], a1);
+        a2 = lut64[((byte >> 4) & 3) as usize].mul_add(residual[base + 2], a2);
+        a3 = lut64[((byte >> 6) & 3) as usize].mul_add(residual[base + 3], a3);
+    }
+    let mut sum = (a0 + a1) + (a2 + a3);
+    let rem_start = full_bytes * 4;
+    if rem_start < n {
+        let byte = row_bytes[full_bytes];
+        for r in rem_start..n {
+            let code = ((byte >> ((r & 3) << 1)) & 3) as usize;
+            sum = lut64[code].mul_add(residual[r], sum);
+        }
+    }
+    sum
+}
+
+/// ARM64 NEON single-row 2-bit dot using 16-entry aligned PairLut2Bit and 4 vector accumulators.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn dot_2bit_full_f64_neon_pair_lut(row_bytes: &[u8], residual: &[f64], lut64: &[f64; 4]) -> f64 {
+    use std::arch::aarch64::{vaddq_f64, vaddvq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64};
+    let n = residual.len();
+    let full_bytes = n / 4;
+    let pl = build_pair_lut_f64(lut64);
+    let mut sum = unsafe {
+        let mut acc0 = vdupq_n_f64(0.0);
+        let mut acc1 = vdupq_n_f64(0.0);
+        let mut acc2 = vdupq_n_f64(0.0);
+        let mut acc3 = vdupq_n_f64(0.0);
+        let pairs = full_bytes / 2;
+        let row_ptr = row_bytes.as_ptr();
+        let mut r_ptr = residual.as_ptr();
+        let pl_ptr = pl.0.as_ptr();
+        let mut i = 0usize;
+        while i < pairs {
+            let b0 = *row_ptr.add(i * 2) as usize;
+            let b1 = *row_ptr.add(i * 2 + 1) as usize;
+            let g01 = vld1q_f64((*pl_ptr.add(b0 & 0x0F)).as_ptr());
+            let g23 = vld1q_f64((*pl_ptr.add(b0 >> 4)).as_ptr());
+            let g45 = vld1q_f64((*pl_ptr.add(b1 & 0x0F)).as_ptr());
+            let g67 = vld1q_f64((*pl_ptr.add(b1 >> 4)).as_ptr());
+            let r01 = vld1q_f64(r_ptr);
+            let r23 = vld1q_f64(r_ptr.add(2));
+            let r45 = vld1q_f64(r_ptr.add(4));
+            let r67 = vld1q_f64(r_ptr.add(6));
+            acc0 = vfmaq_f64(acc0, g01, r01);
+            acc1 = vfmaq_f64(acc1, g23, r23);
+            acc2 = vfmaq_f64(acc2, g45, r45);
+            acc3 = vfmaq_f64(acc3, g67, r67);
+            r_ptr = r_ptr.add(8);
+            i += 1;
+        }
+        if (full_bytes & 1) != 0 {
+            let b0 = *row_ptr.add(full_bytes - 1) as usize;
+            let g01 = vld1q_f64((*pl_ptr.add(b0 & 0x0F)).as_ptr());
+            let g23 = vld1q_f64((*pl_ptr.add(b0 >> 4)).as_ptr());
+            let r01 = vld1q_f64(r_ptr);
+            let r23 = vld1q_f64(r_ptr.add(2));
+            acc0 = vfmaq_f64(acc0, g01, r01);
+            acc1 = vfmaq_f64(acc1, g23, r23);
+        }
+        vaddvq_f64(vaddq_f64(vaddq_f64(acc0, acc1), vaddq_f64(acc2, acc3)))
+    };
+    let rem_start = full_bytes * 4;
+    if rem_start < n {
+        let byte = row_bytes[full_bytes];
+        for r in rem_start..n {
+            let code = ((byte >> ((r & 3) << 1)) & 3) as usize;
+            sum = lut64[code].mul_add(residual[r], sum);
+        }
+    }
+    sum
+}
+
+/// ARM64 NEON register-only bitplane-select 2-bit dot (benchmark comparison candidate).
+#[cfg(all(test, target_arch = "aarch64"))]
+#[inline]
+fn dot_2bit_full_f64_neon_bitplane(row_bytes: &[u8], residual: &[f64], lut64: &[f64; 4]) -> f64 {
+    use std::arch::aarch64::{
+        vaddq_f64, vaddvq_f64, vbslq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vld1q_u64,
+    };
+    let n = residual.len();
+    let full_bytes = n / 4;
+    let mut sum = unsafe {
+        let v0 = vdupq_n_f64(lut64[0]);
+        let v1 = vdupq_n_f64(lut64[1]);
+        let v2 = vdupq_n_f64(lut64[2]);
+        let v3 = vdupq_n_f64(lut64[3]);
+        let mut acc0 = vdupq_n_f64(0.0);
+        let mut acc1 = vdupq_n_f64(0.0);
+        let row_ptr = row_bytes.as_ptr();
+        let mut r_ptr = residual.as_ptr();
+        let mut b = 0usize;
+        while b < full_bytes {
+            let byte = *row_ptr.add(b);
+            let m0_lo = [
+                if (byte & 1) != 0 { u64::MAX } else { 0 },
+                if (byte & 4) != 0 { u64::MAX } else { 0 },
+            ];
+            let m0_hi = [
+                if (byte & 2) != 0 { u64::MAX } else { 0 },
+                if (byte & 8) != 0 { u64::MAX } else { 0 },
+            ];
+            let m1_lo = [
+                if (byte & 16) != 0 { u64::MAX } else { 0 },
+                if (byte & 64) != 0 { u64::MAX } else { 0 },
+            ];
+            let m1_hi = [
+                if (byte & 32) != 0 { u64::MAX } else { 0 },
+                if (byte & 128) != 0 { u64::MAX } else { 0 },
+            ];
+            let sel0_lo = vld1q_u64(m0_lo.as_ptr());
+            let sel0_hi = vld1q_u64(m0_hi.as_ptr());
+            let sel1_lo = vld1q_u64(m1_lo.as_ptr());
+            let sel1_hi = vld1q_u64(m1_hi.as_ptr());
+            let g01 = vbslq_f64(
+                sel0_hi,
+                vbslq_f64(sel0_lo, v3, v2),
+                vbslq_f64(sel0_lo, v1, v0),
+            );
+            let g23 = vbslq_f64(
+                sel1_hi,
+                vbslq_f64(sel1_lo, v3, v2),
+                vbslq_f64(sel1_lo, v1, v0),
+            );
+            let r01 = vld1q_f64(r_ptr);
+            let r23 = vld1q_f64(r_ptr.add(2));
+            acc0 = vfmaq_f64(acc0, g01, r01);
+            acc1 = vfmaq_f64(acc1, g23, r23);
+            r_ptr = r_ptr.add(4);
+            b += 1;
+        }
+        vaddvq_f64(vaddq_f64(acc0, acc1))
+    };
+    let rem_start = full_bytes * 4;
+    if rem_start < n {
+        let byte = row_bytes[full_bytes];
+        for r in rem_start..n {
+            let code = ((byte >> ((r & 3) << 1)) & 3) as usize;
+            sum = lut64[code].mul_add(residual[r], sum);
+        }
+    }
+    sum
+}
+
+/// ARM64 NEON 4-row tiled 2-bit dot sharing `residual` vector loads across 4 markers.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn dot_2bit_full_4rows_f64_neon_pair_lut(
+    row0: &[u8],
+    row1: &[u8],
+    row2: &[u8],
+    row3: &[u8],
+    residual: &[f64],
+    lut0: &[f64; 4],
+    lut1: &[f64; 4],
+    lut2: &[f64; 4],
+    lut3: &[f64; 4],
+) -> [f64; 4] {
+    use std::arch::aarch64::{vaddq_f64, vaddvq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64};
+    let n = residual.len();
+    let full_bytes = n / 4;
+    let pl0 = build_pair_lut_f64(lut0);
+    let pl1 = build_pair_lut_f64(lut1);
+    let pl2 = build_pair_lut_f64(lut2);
+    let pl3 = build_pair_lut_f64(lut3);
+    let mut out = unsafe {
+        let mut a00 = vdupq_n_f64(0.0);
+        let mut a01 = vdupq_n_f64(0.0);
+        let mut a10 = vdupq_n_f64(0.0);
+        let mut a11 = vdupq_n_f64(0.0);
+        let mut a20 = vdupq_n_f64(0.0);
+        let mut a21 = vdupq_n_f64(0.0);
+        let mut a30 = vdupq_n_f64(0.0);
+        let mut a31 = vdupq_n_f64(0.0);
+        let p0 = row0.as_ptr();
+        let p1 = row1.as_ptr();
+        let p2 = row2.as_ptr();
+        let p3 = row3.as_ptr();
+        let pl0_ptr = pl0.0.as_ptr();
+        let pl1_ptr = pl1.0.as_ptr();
+        let pl2_ptr = pl2.0.as_ptr();
+        let pl3_ptr = pl3.0.as_ptr();
+        let mut r_ptr = residual.as_ptr();
+        let mut b = 0usize;
+        while b < full_bytes {
+            let r01 = vld1q_f64(r_ptr);
+            let r23 = vld1q_f64(r_ptr.add(2));
+            r_ptr = r_ptr.add(4);
+
+            let b0 = *p0.add(b) as usize;
+            a00 = vfmaq_f64(a00, vld1q_f64((*pl0_ptr.add(b0 & 0x0F)).as_ptr()), r01);
+            a01 = vfmaq_f64(a01, vld1q_f64((*pl0_ptr.add(b0 >> 4)).as_ptr()), r23);
+
+            let b1 = *p1.add(b) as usize;
+            a10 = vfmaq_f64(a10, vld1q_f64((*pl1_ptr.add(b1 & 0x0F)).as_ptr()), r01);
+            a11 = vfmaq_f64(a11, vld1q_f64((*pl1_ptr.add(b1 >> 4)).as_ptr()), r23);
+
+            let b2 = *p2.add(b) as usize;
+            a20 = vfmaq_f64(a20, vld1q_f64((*pl2_ptr.add(b2 & 0x0F)).as_ptr()), r01);
+            a21 = vfmaq_f64(a21, vld1q_f64((*pl2_ptr.add(b2 >> 4)).as_ptr()), r23);
+
+            let b3 = *p3.add(b) as usize;
+            a30 = vfmaq_f64(a30, vld1q_f64((*pl3_ptr.add(b3 & 0x0F)).as_ptr()), r01);
+            a31 = vfmaq_f64(a31, vld1q_f64((*pl3_ptr.add(b3 >> 4)).as_ptr()), r23);
+
+            b += 1;
+        }
+        [
+            vaddvq_f64(vaddq_f64(a00, a01)),
+            vaddvq_f64(vaddq_f64(a10, a11)),
+            vaddvq_f64(vaddq_f64(a20, a21)),
+            vaddvq_f64(vaddq_f64(a30, a31)),
+        ]
+    };
+    let rem_start = full_bytes * 4;
+    if rem_start < n {
+        let b0 = row0[full_bytes];
+        let b1 = row1[full_bytes];
+        let b2 = row2[full_bytes];
+        let b3 = row3[full_bytes];
+        for r in rem_start..n {
+            let shift = (r & 3) << 1;
+            let rv = residual[r];
+            out[0] = lut0[((b0 >> shift) & 3) as usize].mul_add(rv, out[0]);
+            out[1] = lut1[((b1 >> shift) & 3) as usize].mul_add(rv, out[1]);
+            out[2] = lut2[((b2 >> shift) & 3) as usize].mul_add(rv, out[2]);
+            out[3] = lut3[((b3 >> shift) & 3) as usize].mul_add(rv, out[3]);
+        }
+    }
+    out
+}
+
+/// x86_64 AVX2+FMA single-row 2-bit dot using 16-entry PairLut2Bit.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_2bit_full_f64_avx2_pair_lut(
+    row_bytes: &[u8],
+    residual: &[f64],
+    lut64: &[f64; 4],
+) -> f64 {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_castpd128_pd256, _mm256_castpd256_pd128, _mm256_extractf128_pd,
+        _mm256_fmadd_pd, _mm256_insertf128_pd, _mm256_loadu_pd, _mm256_setzero_pd, _mm_add_pd,
+        _mm_cvtsd_f64, _mm_load_pd, _mm_unpackhi_pd,
+    };
+    let n = residual.len();
+    let full_bytes = n / 4;
+    let pl = build_pair_lut_f64(lut64);
+    let mut acc0 = _mm256_setzero_pd();
+    let mut acc1 = _mm256_setzero_pd();
+    let row_ptr = row_bytes.as_ptr();
+    let mut r_ptr = residual.as_ptr();
+    let pl_ptr = pl.0.as_ptr();
+    let pairs = full_bytes / 2;
+    let mut i = 0usize;
+    while i < pairs {
+        let b0 = *row_ptr.add(i * 2) as usize;
+        let b1 = *row_ptr.add(i * 2 + 1) as usize;
+        let g0 = _mm256_insertf128_pd(
+            _mm256_castpd128_pd256(_mm_load_pd((*pl_ptr.add(b0 & 0x0F)).as_ptr())),
+            _mm_load_pd((*pl_ptr.add(b0 >> 4)).as_ptr()),
+            1,
+        );
+        let g1 = _mm256_insertf128_pd(
+            _mm256_castpd128_pd256(_mm_load_pd((*pl_ptr.add(b1 & 0x0F)).as_ptr())),
+            _mm_load_pd((*pl_ptr.add(b1 >> 4)).as_ptr()),
+            1,
+        );
+        acc0 = _mm256_fmadd_pd(g0, _mm256_loadu_pd(r_ptr), acc0);
+        acc1 = _mm256_fmadd_pd(g1, _mm256_loadu_pd(r_ptr.add(4)), acc1);
+        r_ptr = r_ptr.add(8);
+        i += 1;
+    }
+    if (full_bytes & 1) != 0 {
+        let b0 = *row_ptr.add(full_bytes - 1) as usize;
+        let g0 = _mm256_insertf128_pd(
+            _mm256_castpd128_pd256(_mm_load_pd((*pl_ptr.add(b0 & 0x0F)).as_ptr())),
+            _mm_load_pd((*pl_ptr.add(b0 >> 4)).as_ptr()),
+            1,
+        );
+        acc0 = _mm256_fmadd_pd(g0, _mm256_loadu_pd(r_ptr), acc0);
+    }
+    let acc = _mm256_add_pd(acc0, acc1);
+    let hi = _mm256_extractf128_pd(acc, 1);
+    let lo = _mm256_castpd256_pd128(acc);
+    let sum128 = _mm_add_pd(lo, hi);
+    let mut sum = _mm_cvtsd_f64(_mm_add_pd(sum128, _mm_unpackhi_pd(sum128, sum128)));
+    let rem_start = full_bytes * 4;
+    if rem_start < n {
+        let byte = row_bytes[full_bytes];
+        for r in rem_start..n {
+            let code = ((byte >> ((r & 3) << 1)) & 3) as usize;
+            sum = lut64[code].mul_add(residual[r], sum);
+        }
+    }
+    sum
+}
+
+/// x86_64 AVX2+FMA 4-row tiled 2-bit dot sharing `residual` loads across 4 markers.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dot_2bit_full_4rows_f64_avx2_pair_lut(
+    row0: &[u8],
+    row1: &[u8],
+    row2: &[u8],
+    row3: &[u8],
+    residual: &[f64],
+    lut0: &[f64; 4],
+    lut1: &[f64; 4],
+    lut2: &[f64; 4],
+    lut3: &[f64; 4],
+) -> [f64; 4] {
+    use std::arch::x86_64::{
+        _mm256_castpd128_pd256, _mm256_castpd256_pd128, _mm256_extractf128_pd, _mm256_fmadd_pd,
+        _mm256_insertf128_pd, _mm256_loadu_pd, _mm256_setzero_pd, _mm_add_pd, _mm_cvtsd_f64,
+        _mm_load_pd, _mm_unpackhi_pd,
+    };
+    let n = residual.len();
+    let full_bytes = n / 4;
+    let pl0 = build_pair_lut_f64(lut0);
+    let pl1 = build_pair_lut_f64(lut1);
+    let pl2 = build_pair_lut_f64(lut2);
+    let pl3 = build_pair_lut_f64(lut3);
+    let mut a0 = _mm256_setzero_pd();
+    let mut a1 = _mm256_setzero_pd();
+    let mut a2 = _mm256_setzero_pd();
+    let mut a3 = _mm256_setzero_pd();
+    let p0 = row0.as_ptr();
+    let p1 = row1.as_ptr();
+    let p2 = row2.as_ptr();
+    let p3 = row3.as_ptr();
+    let pl0_ptr = pl0.0.as_ptr();
+    let pl1_ptr = pl1.0.as_ptr();
+    let pl2_ptr = pl2.0.as_ptr();
+    let pl3_ptr = pl3.0.as_ptr();
+    let mut r_ptr = residual.as_ptr();
+    let mut b = 0usize;
+    while b < full_bytes {
+        let rv = _mm256_loadu_pd(r_ptr);
+        r_ptr = r_ptr.add(4);
+        let b0 = *p0.add(b) as usize;
+        let g0 = _mm256_insertf128_pd(
+            _mm256_castpd128_pd256(_mm_load_pd((*pl0_ptr.add(b0 & 0x0F)).as_ptr())),
+            _mm_load_pd((*pl0_ptr.add(b0 >> 4)).as_ptr()),
+            1,
+        );
+        a0 = _mm256_fmadd_pd(g0, rv, a0);
+
+        let b1 = *p1.add(b) as usize;
+        let g1 = _mm256_insertf128_pd(
+            _mm256_castpd128_pd256(_mm_load_pd((*pl1_ptr.add(b1 & 0x0F)).as_ptr())),
+            _mm_load_pd((*pl1_ptr.add(b1 >> 4)).as_ptr()),
+            1,
+        );
+        a1 = _mm256_fmadd_pd(g1, rv, a1);
+
+        let b2 = *p2.add(b) as usize;
+        let g2 = _mm256_insertf128_pd(
+            _mm256_castpd128_pd256(_mm_load_pd((*pl2_ptr.add(b2 & 0x0F)).as_ptr())),
+            _mm_load_pd((*pl2_ptr.add(b2 >> 4)).as_ptr()),
+            1,
+        );
+        a2 = _mm256_fmadd_pd(g2, rv, a2);
+
+        let b3 = *p3.add(b) as usize;
+        let g3 = _mm256_insertf128_pd(
+            _mm256_castpd128_pd256(_mm_load_pd((*pl3_ptr.add(b3 & 0x0F)).as_ptr())),
+            _mm_load_pd((*pl3_ptr.add(b3 >> 4)).as_ptr()),
+            1,
+        );
+        a3 = _mm256_fmadd_pd(g3, rv, a3);
+        b += 1;
+    }
+    let hsum = |v: std::arch::x86_64::__m256d| -> f64 {
+        let s = _mm_add_pd(_mm256_castpd256_pd128(v), _mm256_extractf128_pd(v, 1));
+        _mm_cvtsd_f64(_mm_add_pd(s, _mm_unpackhi_pd(s, s)))
+    };
+    let mut out = [hsum(a0), hsum(a1), hsum(a2), hsum(a3)];
+    let rem_start = full_bytes * 4;
+    if rem_start < n {
+        let b0 = row0[full_bytes];
+        let b1 = row1[full_bytes];
+        let b2 = row2[full_bytes];
+        let b3 = row3[full_bytes];
+        for r in rem_start..n {
+            let shift = (r & 3) << 1;
+            let rv = residual[r];
+            out[0] = lut0[((b0 >> shift) & 3) as usize].mul_add(rv, out[0]);
+            out[1] = lut1[((b1 >> shift) & 3) as usize].mul_add(rv, out[1]);
+            out[2] = lut2[((b2 >> shift) & 3) as usize].mul_add(rv, out[2]);
+            out[3] = lut3[((b3 >> shift) & 3) as usize].mul_add(rv, out[3]);
+        }
+    }
+    out
+}
+
+#[inline]
+fn dot_2bit_full_dispatch(row_bytes: &[u8], residual: &[f64], lut64: &[f64; 4]) -> f64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        dot_2bit_full_f64_neon_pair_lut(row_bytes, residual, lut64)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::bayes::bayes_use_avx2() {
+            return unsafe { dot_2bit_full_f64_avx2_pair_lut(row_bytes, residual, lut64) };
+        }
+        dot_2bit_full_f64_scalar4(row_bytes, residual, lut64)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        dot_2bit_full_f64_scalar4(row_bytes, residual, lut64)
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn dot_2bit_4rows_full_dispatch(
+    row0: &[u8],
+    row1: &[u8],
+    row2: &[u8],
+    row3: &[u8],
+    residual: &[f64],
+    lut0: &[f64; 4],
+    lut1: &[f64; 4],
+    lut2: &[f64; 4],
+    lut3: &[f64; 4],
+) -> [f64; 4] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        dot_2bit_full_4rows_f64_neon_pair_lut(
+            row0, row1, row2, row3, residual, lut0, lut1, lut2, lut3,
+        )
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::bayes::bayes_use_avx2() {
+            return unsafe {
+                dot_2bit_full_4rows_f64_avx2_pair_lut(
+                    row0, row1, row2, row3, residual, lut0, lut1, lut2, lut3,
+                )
+            };
+        }
+        [
+            dot_2bit_full_f64_scalar4(row0, residual, lut0),
+            dot_2bit_full_f64_scalar4(row1, residual, lut1),
+            dot_2bit_full_f64_scalar4(row2, residual, lut2),
+            dot_2bit_full_f64_scalar4(row3, residual, lut3),
+        ]
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        [
+            dot_2bit_full_f64_scalar4(row0, residual, lut0),
+            dot_2bit_full_f64_scalar4(row1, residual, lut1),
+            dot_2bit_full_f64_scalar4(row2, residual, lut2),
+            dot_2bit_full_f64_scalar4(row3, residual, lut3),
+        ]
+    }
+}
+
+#[inline]
+fn dot_2bit_row_f64(
+    row_bytes: &[u8],
+    residual: &[f64],
+    lut64: &[f64; 4],
+    spec: &Bayes2BitDirectSpec,
+) -> f64 {
+    if spec.full_sample_fast {
+        dot_2bit_full_dispatch(row_bytes, residual, lut64)
+    } else {
+        let mut a0 = 0.0_f64;
+        let mut a1 = 0.0_f64;
+        let mut a2 = 0.0_f64;
+        let mut a3 = 0.0_f64;
+        let s_idx = &spec.sample_indices;
+        let n = s_idx.len();
+        let chunks = n / 4;
+        for c in 0..chunks {
+            let base = c * 4;
+            let s0 = s_idx[base];
+            let s1 = s_idx[base + 1];
+            let s2 = s_idx[base + 2];
+            let s3 = s_idx[base + 3];
+            let c0 = ((row_bytes[s0 >> 2] >> ((s0 & 3) << 1)) & 3) as usize;
+            let c1 = ((row_bytes[s1 >> 2] >> ((s1 & 3) << 1)) & 3) as usize;
+            let c2 = ((row_bytes[s2 >> 2] >> ((s2 & 3) << 1)) & 3) as usize;
+            let c3 = ((row_bytes[s3 >> 2] >> ((s3 & 3) << 1)) & 3) as usize;
+            a0 = lut64[c0].mul_add(residual[base], a0);
+            a1 = lut64[c1].mul_add(residual[base + 1], a1);
+            a2 = lut64[c2].mul_add(residual[base + 2], a2);
+            a3 = lut64[c3].mul_add(residual[base + 3], a3);
+        }
+        let mut sum = (a0 + a1) + (a2 + a3);
+        for i in (chunks * 4)..n {
+            let s = s_idx[i];
+            let code = ((row_bytes[s >> 2] >> ((s & 3) << 1)) & 3) as usize;
+            sum = lut64[code].mul_add(residual[i], sum);
+        }
+        sum
+    }
+}
+
+/// Pre-scaled scalar 2-bit AXPY on a byte-aligned sample chunk (`s0 % 4 == 0`).
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[inline]
+fn axpy_2bit_slice_f64_scalar(row_slice: &[u8], scaled_lut: &[f64; 4], r_chunk: &mut [f64]) {
+    let clen = r_chunk.len();
+    let full_bytes = clen / 4;
+    for b_local in 0..full_bytes {
+        let byte = row_slice[b_local];
+        let base = b_local * 4;
+        r_chunk[base] += scaled_lut[(byte & 3) as usize];
+        r_chunk[base + 1] += scaled_lut[((byte >> 2) & 3) as usize];
+        r_chunk[base + 2] += scaled_lut[((byte >> 4) & 3) as usize];
+        r_chunk[base + 3] += scaled_lut[((byte >> 6) & 3) as usize];
+    }
+    let rem_start = full_bytes * 4;
+    if rem_start < clen {
+        let byte = row_slice[full_bytes];
+        for r_local in rem_start..clen {
+            let code = ((byte >> ((r_local & 3) << 1)) & 3) as usize;
+            r_chunk[r_local] += scaled_lut[code];
+        }
+    }
+}
+
+/// ARM64 NEON single-row pre-scaled PairLut2Bit AXPY on a byte-aligned chunk (`s0 % 4 == 0`).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn axpy_2bit_slice_f64_neon_pair_lut(row_slice: &[u8], pl: &PairLut2Bit, r_chunk: &mut [f64]) {
+    use std::arch::aarch64::{vaddq_f64, vld1q_f64, vst1q_f64};
+    let clen = r_chunk.len();
+    let full_bytes = clen / 4;
+    unsafe {
+        let row_ptr = row_slice.as_ptr();
+        let pl_ptr = pl.0.as_ptr();
+        let mut r_ptr = r_chunk.as_mut_ptr();
+        let pairs = full_bytes / 2;
+        let mut i = 0usize;
+        while i < pairs {
+            let b0 = *row_ptr.add(i * 2) as usize;
+            let b1 = *row_ptr.add(i * 2 + 1) as usize;
+            let r01 = vaddq_f64(
+                vld1q_f64(r_ptr),
+                vld1q_f64((*pl_ptr.add(b0 & 0x0F)).as_ptr()),
+            );
+            let r23 = vaddq_f64(
+                vld1q_f64(r_ptr.add(2)),
+                vld1q_f64((*pl_ptr.add(b0 >> 4)).as_ptr()),
+            );
+            let r45 = vaddq_f64(
+                vld1q_f64(r_ptr.add(4)),
+                vld1q_f64((*pl_ptr.add(b1 & 0x0F)).as_ptr()),
+            );
+            let r67 = vaddq_f64(
+                vld1q_f64(r_ptr.add(6)),
+                vld1q_f64((*pl_ptr.add(b1 >> 4)).as_ptr()),
+            );
+            vst1q_f64(r_ptr, r01);
+            vst1q_f64(r_ptr.add(2), r23);
+            vst1q_f64(r_ptr.add(4), r45);
+            vst1q_f64(r_ptr.add(6), r67);
+            r_ptr = r_ptr.add(8);
+            i += 1;
+        }
+        if (full_bytes & 1) != 0 {
+            let b0 = *row_ptr.add(full_bytes - 1) as usize;
+            let r01 = vaddq_f64(
+                vld1q_f64(r_ptr),
+                vld1q_f64((*pl_ptr.add(b0 & 0x0F)).as_ptr()),
+            );
+            let r23 = vaddq_f64(
+                vld1q_f64(r_ptr.add(2)),
+                vld1q_f64((*pl_ptr.add(b0 >> 4)).as_ptr()),
+            );
+            vst1q_f64(r_ptr, r01);
+            vst1q_f64(r_ptr.add(2), r23);
+        }
+    }
+    let rem_start = full_bytes * 4;
+    if rem_start < clen {
+        let byte = row_slice[full_bytes];
+        for r_local in rem_start..clen {
+            let code = ((byte >> ((r_local & 3) << 1)) & 3) as usize;
+            r_chunk[r_local] += pl.0[code][0];
+        }
+    }
+}
+
+/// ARM64 NEON 4-marker fused pre-scaled PairLut2Bit AXPY on a byte-aligned chunk (`s0 % 4 == 0`).
+/// Loads/stores `r_chunk` once per 4 markers and tree-sums `(g0 + g1) + (g2 + g3)`.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn axpy_2bit_slice_4rows_f64_neon_pair_lut(
+    row0: &[u8],
+    row1: &[u8],
+    row2: &[u8],
+    row3: &[u8],
+    pl0: &PairLut2Bit,
+    pl1: &PairLut2Bit,
+    pl2: &PairLut2Bit,
+    pl3: &PairLut2Bit,
+    r_chunk: &mut [f64],
+) {
+    use std::arch::aarch64::{vaddq_f64, vld1q_f64, vst1q_f64};
+    let clen = r_chunk.len();
+    let full_bytes = clen / 4;
+    unsafe {
+        let p0 = row0.as_ptr();
+        let p1 = row1.as_ptr();
+        let p2 = row2.as_ptr();
+        let p3 = row3.as_ptr();
+        let pl0_ptr = pl0.0.as_ptr();
+        let pl1_ptr = pl1.0.as_ptr();
+        let pl2_ptr = pl2.0.as_ptr();
+        let pl3_ptr = pl3.0.as_ptr();
+        let mut r_ptr = r_chunk.as_mut_ptr();
+        let mut b = 0usize;
+        while b < full_bytes {
+            let b0 = *p0.add(b) as usize;
+            let b1 = *p1.add(b) as usize;
+            let b2 = *p2.add(b) as usize;
+            let b3 = *p3.add(b) as usize;
+
+            let lo01 = vaddq_f64(
+                vld1q_f64((*pl0_ptr.add(b0 & 0x0F)).as_ptr()),
+                vld1q_f64((*pl1_ptr.add(b1 & 0x0F)).as_ptr()),
+            );
+            let lo23 = vaddq_f64(
+                vld1q_f64((*pl2_ptr.add(b2 & 0x0F)).as_ptr()),
+                vld1q_f64((*pl3_ptr.add(b3 & 0x0F)).as_ptr()),
+            );
+            let hi01 = vaddq_f64(
+                vld1q_f64((*pl0_ptr.add(b0 >> 4)).as_ptr()),
+                vld1q_f64((*pl1_ptr.add(b1 >> 4)).as_ptr()),
+            );
+            let hi23 = vaddq_f64(
+                vld1q_f64((*pl2_ptr.add(b2 >> 4)).as_ptr()),
+                vld1q_f64((*pl3_ptr.add(b3 >> 4)).as_ptr()),
+            );
+
+            let r01 = vaddq_f64(vld1q_f64(r_ptr), vaddq_f64(lo01, lo23));
+            let r23 = vaddq_f64(vld1q_f64(r_ptr.add(2)), vaddq_f64(hi01, hi23));
+            vst1q_f64(r_ptr, r01);
+            vst1q_f64(r_ptr.add(2), r23);
+            r_ptr = r_ptr.add(4);
+            b += 1;
+        }
+    }
+    let rem_start = full_bytes * 4;
+    if rem_start < clen {
+        let b0 = row0[full_bytes];
+        let b1 = row1[full_bytes];
+        let b2 = row2[full_bytes];
+        let b3 = row3[full_bytes];
+        for r_local in rem_start..clen {
+            let shift = (r_local & 3) << 1;
+            let d = (pl0.0[((b0 >> shift) & 3) as usize][0]
+                + pl1.0[((b1 >> shift) & 3) as usize][0])
+                + (pl2.0[((b2 >> shift) & 3) as usize][0] + pl3.0[((b3 >> shift) & 3) as usize][0]);
+            r_chunk[r_local] += d;
+        }
+    }
+}
+
+/// x86_64 AVX2 single-row pre-scaled PairLut2Bit AXPY on a byte-aligned chunk (`s0 % 4 == 0`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn axpy_2bit_slice_f64_avx2_pair_lut(
+    row_slice: &[u8],
+    pl: &PairLut2Bit,
+    r_chunk: &mut [f64],
+) {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_castpd128_pd256, _mm256_insertf128_pd, _mm256_loadu_pd,
+        _mm256_storeu_pd, _mm_load_pd,
+    };
+    let clen = r_chunk.len();
+    let full_bytes = clen / 4;
+    let row_ptr = row_slice.as_ptr();
+    let pl_ptr = pl.0.as_ptr();
+    let mut r_ptr = r_chunk.as_mut_ptr();
+    let mut b = 0usize;
+    while b < full_bytes {
+        let b0 = *row_ptr.add(b) as usize;
+        let g = _mm256_insertf128_pd(
+            _mm256_castpd128_pd256(_mm_load_pd((*pl_ptr.add(b0 & 0x0F)).as_ptr())),
+            _mm_load_pd((*pl_ptr.add(b0 >> 4)).as_ptr()),
+            1,
+        );
+        let rv = _mm256_add_pd(_mm256_loadu_pd(r_ptr), g);
+        _mm256_storeu_pd(r_ptr, rv);
+        r_ptr = r_ptr.add(4);
+        b += 1;
+    }
+    let rem_start = full_bytes * 4;
+    if rem_start < clen {
+        let byte = row_slice[full_bytes];
+        for r_local in rem_start..clen {
+            let code = ((byte >> ((r_local & 3) << 1)) & 3) as usize;
+            r_chunk[r_local] += pl.0[code][0];
+        }
+    }
+}
+
+/// x86_64 AVX2 4-marker fused pre-scaled PairLut2Bit AXPY on a byte-aligned chunk (`s0 % 4 == 0`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn axpy_2bit_slice_4rows_f64_avx2_pair_lut(
+    row0: &[u8],
+    row1: &[u8],
+    row2: &[u8],
+    row3: &[u8],
+    pl0: &PairLut2Bit,
+    pl1: &PairLut2Bit,
+    pl2: &PairLut2Bit,
+    pl3: &PairLut2Bit,
+    r_chunk: &mut [f64],
+) {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_castpd128_pd256, _mm256_insertf128_pd, _mm256_loadu_pd,
+        _mm256_storeu_pd, _mm_load_pd,
+    };
+    let clen = r_chunk.len();
+    let full_bytes = clen / 4;
+    let p0 = row0.as_ptr();
+    let p1 = row1.as_ptr();
+    let p2 = row2.as_ptr();
+    let p3 = row3.as_ptr();
+    let pl0_ptr = pl0.0.as_ptr();
+    let pl1_ptr = pl1.0.as_ptr();
+    let pl2_ptr = pl2.0.as_ptr();
+    let pl3_ptr = pl3.0.as_ptr();
+    let mut r_ptr = r_chunk.as_mut_ptr();
+    let mut b = 0usize;
+    while b < full_bytes {
+        let b0 = *p0.add(b) as usize;
+        let b1 = *p1.add(b) as usize;
+        let b2 = *p2.add(b) as usize;
+        let b3 = *p3.add(b) as usize;
+        let g0 = _mm256_insertf128_pd(
+            _mm256_castpd128_pd256(_mm_load_pd((*pl0_ptr.add(b0 & 0x0F)).as_ptr())),
+            _mm_load_pd((*pl0_ptr.add(b0 >> 4)).as_ptr()),
+            1,
+        );
+        let g1 = _mm256_insertf128_pd(
+            _mm256_castpd128_pd256(_mm_load_pd((*pl1_ptr.add(b1 & 0x0F)).as_ptr())),
+            _mm_load_pd((*pl1_ptr.add(b1 >> 4)).as_ptr()),
+            1,
+        );
+        let g2 = _mm256_insertf128_pd(
+            _mm256_castpd128_pd256(_mm_load_pd((*pl2_ptr.add(b2 & 0x0F)).as_ptr())),
+            _mm_load_pd((*pl2_ptr.add(b2 >> 4)).as_ptr()),
+            1,
+        );
+        let g3 = _mm256_insertf128_pd(
+            _mm256_castpd128_pd256(_mm_load_pd((*pl3_ptr.add(b3 & 0x0F)).as_ptr())),
+            _mm_load_pd((*pl3_ptr.add(b3 >> 4)).as_ptr()),
+            1,
+        );
+        let sum = _mm256_add_pd(_mm256_add_pd(g0, g1), _mm256_add_pd(g2, g3));
+        _mm256_storeu_pd(r_ptr, _mm256_add_pd(_mm256_loadu_pd(r_ptr), sum));
+        r_ptr = r_ptr.add(4);
+        b += 1;
+    }
+    let rem_start = full_bytes * 4;
+    if rem_start < clen {
+        let b0 = row0[full_bytes];
+        let b1 = row1[full_bytes];
+        let b2 = row2[full_bytes];
+        let b3 = row3[full_bytes];
+        for r_local in rem_start..clen {
+            let shift = (r_local & 3) << 1;
+            let d = (pl0.0[((b0 >> shift) & 3) as usize][0]
+                + pl1.0[((b1 >> shift) & 3) as usize][0])
+                + (pl2.0[((b2 >> shift) & 3) as usize][0] + pl3.0[((b3 >> shift) & 3) as usize][0]);
+            r_chunk[r_local] += d;
+        }
+    }
+}
+
+#[inline]
+fn axpy_2bit_slice_dispatch(row_slice: &[u8], pl: &PairLut2Bit, r_chunk: &mut [f64]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        axpy_2bit_slice_f64_neon_pair_lut(row_slice, pl, r_chunk);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::bayes::bayes_use_avx2() {
+            unsafe { axpy_2bit_slice_f64_avx2_pair_lut(row_slice, pl, r_chunk) };
+            return;
+        }
+        let scaled = [pl.0[0][0], pl.0[1][0], pl.0[2][0], pl.0[3][0]];
+        axpy_2bit_slice_f64_scalar(row_slice, &scaled, r_chunk);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let scaled = [pl.0[0][0], pl.0[1][0], pl.0[2][0], pl.0[3][0]];
+        axpy_2bit_slice_f64_scalar(row_slice, &scaled, r_chunk);
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn axpy_2bit_slice_4rows_dispatch(
+    row0: &[u8],
+    row1: &[u8],
+    row2: &[u8],
+    row3: &[u8],
+    pl0: &PairLut2Bit,
+    pl1: &PairLut2Bit,
+    pl2: &PairLut2Bit,
+    pl3: &PairLut2Bit,
+    r_chunk: &mut [f64],
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        axpy_2bit_slice_4rows_f64_neon_pair_lut(
+            row0, row1, row2, row3, pl0, pl1, pl2, pl3, r_chunk,
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::bayes::bayes_use_avx2() {
+            unsafe {
+                axpy_2bit_slice_4rows_f64_avx2_pair_lut(
+                    row0, row1, row2, row3, pl0, pl1, pl2, pl3, r_chunk,
+                );
+            }
+            return;
+        }
+        let s0 = [pl0.0[0][0], pl0.0[1][0], pl0.0[2][0], pl0.0[3][0]];
+        let s1 = [pl1.0[0][0], pl1.0[1][0], pl1.0[2][0], pl1.0[3][0]];
+        let s2 = [pl2.0[0][0], pl2.0[1][0], pl2.0[2][0], pl2.0[3][0]];
+        let s3 = [pl3.0[0][0], pl3.0[1][0], pl3.0[2][0], pl3.0[3][0]];
+        axpy_2bit_slice_f64_scalar(row0, &s0, r_chunk);
+        axpy_2bit_slice_f64_scalar(row1, &s1, r_chunk);
+        axpy_2bit_slice_f64_scalar(row2, &s2, r_chunk);
+        axpy_2bit_slice_f64_scalar(row3, &s3, r_chunk);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let s0 = [pl0.0[0][0], pl0.0[1][0], pl0.0[2][0], pl0.0[3][0]];
+        let s1 = [pl1.0[0][0], pl1.0[1][0], pl1.0[2][0], pl1.0[3][0]];
+        let s2 = [pl2.0[0][0], pl2.0[1][0], pl2.0[2][0], pl2.0[3][0]];
+        let s3 = [pl3.0[0][0], pl3.0[1][0], pl3.0[2][0], pl3.0[3][0]];
+        axpy_2bit_slice_f64_scalar(row0, &s0, r_chunk);
+        axpy_2bit_slice_f64_scalar(row1, &s1, r_chunk);
+        axpy_2bit_slice_f64_scalar(row2, &s2, r_chunk);
+        axpy_2bit_slice_f64_scalar(row3, &s3, r_chunk);
+    }
+}
+
+#[inline]
+fn axpy_2bit_row_f64(
+    alpha: f64,
+    row_bytes: &[u8],
+    lut64: &[f64; 4],
+    residual: &mut [f64],
+    spec: &Bayes2BitDirectSpec,
+) {
+    if alpha == 0.0 {
+        return;
+    }
+    if spec.full_sample_fast {
+        let pl = build_scaled_pair_lut_f64(alpha, lut64);
+        axpy_2bit_slice_dispatch(row_bytes, &pl, residual);
+    } else {
+        let scaled = [
+            alpha * lut64[0],
+            alpha * lut64[1],
+            alpha * lut64[2],
+            alpha * lut64[3],
+        ];
+        for (i, &sample_idx) in spec.sample_indices.iter().enumerate() {
+            let byte = row_bytes[sample_idx >> 2];
+            let code = ((byte >> ((sample_idx & 3) << 1)) & 3) as usize;
+            residual[i] += scaled[code];
         }
     }
 }
@@ -924,6 +1869,8 @@ enum PackedGramKernelUsed {
 struct ExactBlockGsScratch {
     u_block: Vec<f64>,
     active_deltas: Vec<(usize, f64)>,
+    axpy_pair_luts: Vec<PairLut2Bit>,
+    residual_padded_f64: Vec<f64>,
 }
 
 impl ExactBlockGsScratch {
@@ -931,6 +1878,8 @@ impl ExactBlockGsScratch {
         Self {
             u_block: vec![0.0_f64; block_size],
             active_deltas: Vec::with_capacity(block_size),
+            axpy_pair_luts: Vec::with_capacity(block_size),
+            residual_padded_f64: Vec::new(),
         }
     }
 }
@@ -2672,35 +3621,135 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                     // Phase 1: Parallel 2-bit block dot products.
                     #[cfg(test)]
                     let t_p1 = prof_on.then(std::time::Instant::now);
-                    if n * b >= BLOCK_GS_PAR_WORK_THRESHOLD {
-                        let residual_ref = &state.residual;
+                    let use_unique_subset_fast =
+                        !spec.full_sample_fast && !spec.unique_subset_even_mask.is_empty();
+                    let use_full_simd_dot = spec.full_sample_fast || use_unique_subset_fast;
+                    if use_unique_subset_fast {
+                        if scratch.residual_padded_f64.len() != spec.n_samples_total {
+                            scratch
+                                .residual_padded_f64
+                                .resize(spec.n_samples_total, 0.0);
+                        } else {
+                            scratch.residual_padded_f64.fill(0.0);
+                        }
+                        for (i, &s) in spec.sample_indices.iter().enumerate() {
+                            scratch.residual_padded_f64[s] = state.residual[i];
+                        }
+                    }
+                    let dot_residual_ref: &[f64] = if use_unique_subset_fast {
+                        &scratch.residual_padded_f64
+                    } else {
+                        &state.residual
+                    };
+                    let dot_work = dot_residual_ref.len().saturating_mul(b);
+                    if dot_work >= BLOCK_GS_PAR_WORK_THRESHOLD {
                         run_in_pool(par_pool.as_ref(), || {
                             scratch.u_block[..b]
                                 .par_chunks_mut(dot_chunk_rows)
                                 .enumerate()
                                 .for_each(|(c_idx, u_chunk)| {
                                     let base_li = c_idx * dot_chunk_rows;
-                                    for (k, u_out) in u_chunk.iter_mut().enumerate() {
-                                        let offset = sub_start + base_li + k;
-                                        let j = row_start + offset;
-                                        let row_bytes =
-                                            &packed_block[offset * bps..(offset + 1) * bps];
-                                        *u_out = dot_2bit_row_f64(
-                                            row_bytes,
-                                            residual_ref,
-                                            &spec.luts[j],
-                                            spec,
-                                        );
+                                    if use_full_simd_dot {
+                                        let clen = u_chunk.len();
+                                        let mut k = 0usize;
+                                        while k + 4 <= clen {
+                                            let o0 = sub_start + base_li + k;
+                                            let o1 = o0 + 1;
+                                            let o2 = o0 + 2;
+                                            let o3 = o0 + 3;
+                                            let j0 = row_start + o0;
+                                            let out = dot_2bit_4rows_full_dispatch(
+                                                &packed_block[o0 * bps..(o0 + 1) * bps],
+                                                &packed_block[o1 * bps..(o1 + 1) * bps],
+                                                &packed_block[o2 * bps..(o2 + 1) * bps],
+                                                &packed_block[o3 * bps..(o3 + 1) * bps],
+                                                dot_residual_ref,
+                                                &spec.luts_f64[j0],
+                                                &spec.luts_f64[j0 + 1],
+                                                &spec.luts_f64[j0 + 2],
+                                                &spec.luts_f64[j0 + 3],
+                                            );
+                                            u_chunk[k] = out[0];
+                                            u_chunk[k + 1] = out[1];
+                                            u_chunk[k + 2] = out[2];
+                                            u_chunk[k + 3] = out[3];
+                                            k += 4;
+                                        }
+                                        while k < clen {
+                                            let offset = sub_start + base_li + k;
+                                            let j = row_start + offset;
+                                            let row_bytes =
+                                                &packed_block[offset * bps..(offset + 1) * bps];
+                                            u_chunk[k] = dot_2bit_full_dispatch(
+                                                row_bytes,
+                                                dot_residual_ref,
+                                                &spec.luts_f64[j],
+                                            );
+                                            k += 1;
+                                        }
+                                    } else {
+                                        for (k, u_out) in u_chunk.iter_mut().enumerate() {
+                                            let offset = sub_start + base_li + k;
+                                            let j = row_start + offset;
+                                            let row_bytes =
+                                                &packed_block[offset * bps..(offset + 1) * bps];
+                                            *u_out = dot_2bit_row_f64(
+                                                row_bytes,
+                                                dot_residual_ref,
+                                                &spec.luts_f64[j],
+                                                spec,
+                                            );
+                                        }
                                     }
                                 });
                         });
+                    } else if use_full_simd_dot {
+                        let mut li = 0usize;
+                        while li + 4 <= b {
+                            let o0 = sub_start + li;
+                            let o1 = o0 + 1;
+                            let o2 = o0 + 2;
+                            let o3 = o0 + 3;
+                            let j0 = row_start + o0;
+                            let out = dot_2bit_4rows_full_dispatch(
+                                &packed_block[o0 * bps..(o0 + 1) * bps],
+                                &packed_block[o1 * bps..(o1 + 1) * bps],
+                                &packed_block[o2 * bps..(o2 + 1) * bps],
+                                &packed_block[o3 * bps..(o3 + 1) * bps],
+                                dot_residual_ref,
+                                &spec.luts_f64[j0],
+                                &spec.luts_f64[j0 + 1],
+                                &spec.luts_f64[j0 + 2],
+                                &spec.luts_f64[j0 + 3],
+                            );
+                            scratch.u_block[li] = out[0];
+                            scratch.u_block[li + 1] = out[1];
+                            scratch.u_block[li + 2] = out[2];
+                            scratch.u_block[li + 3] = out[3];
+                            li += 4;
+                        }
+                        while li < b {
+                            let offset = sub_start + li;
+                            let j = row_start + offset;
+                            let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
+                            scratch.u_block[li] = dot_2bit_full_dispatch(
+                                row_bytes,
+                                dot_residual_ref,
+                                &spec.luts_f64[j],
+                            );
+                            li += 1;
+                        }
                     } else {
                         for li in 0..b {
                             let offset = sub_start + li;
                             let j = row_start + offset;
                             let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
-                            scratch.u_block[li] =
-                                dot_2bit_row_f64(row_bytes, &state.residual, &spec.luts[j], spec);
+                            scratch.u_block[li] = dot_2bit_row_f64(
+                                row_bytes,
+                                &state.residual,
+                                &spec.luts_f64[j],
+                                spec,
+                            );
                         }
                     }
                     #[cfg(test)]
@@ -2754,58 +3803,127 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                     // Phase 3: Parallel 2-bit block residual update.
                     #[cfg(test)]
                     let t_p3 = prof_on.then(std::time::Instant::now);
-                    let active_deltas = &scratch.active_deltas;
-                    if !active_deltas.is_empty() {
-                        if n * active_deltas.len() >= BLOCK_GS_PAR_WORK_THRESHOLD {
-                            run_in_pool(par_pool.as_ref(), || {
-                                state
-                                    .residual
-                                    .par_chunks_mut(axpy_chunk_samples)
-                                    .enumerate()
-                                    .for_each(|(c_idx, r_chunk)| {
-                                        let s0 = c_idx * axpy_chunk_samples;
-                                        let clen = r_chunk.len();
-                                        if spec.full_sample_fast {
-                                            let b0 = s0 / 4;
-                                            let full_bytes = clen / 4;
-                                            let rem_start = full_bytes * 4;
-                                            for &(li, delta) in active_deltas {
-                                                let offset = sub_start + li;
-                                                let j = row_start + offset;
-                                                let row_bytes =
-                                                    &packed_block[offset * bps..(offset + 1) * bps];
-                                                let lut = &spec.luts[j];
-                                                for b_local in 0..full_bytes {
-                                                    let byte = row_bytes[b0 + b_local];
-                                                    let base = b_local * 4;
-                                                    r_chunk[base] +=
-                                                        delta * (lut[(byte & 3) as usize] as f64);
-                                                    r_chunk[base + 1] += delta
-                                                        * (lut[((byte >> 2) & 3) as usize] as f64);
-                                                    r_chunk[base + 2] += delta
-                                                        * (lut[((byte >> 4) & 3) as usize] as f64);
-                                                    r_chunk[base + 3] += delta
-                                                        * (lut[((byte >> 6) & 3) as usize] as f64);
-                                                }
-                                                if rem_start < clen {
-                                                    let byte = row_bytes[b0 + full_bytes];
-                                                    for r_local in rem_start..clen {
-                                                        let code = ((byte >> ((r_local & 3) << 1))
-                                                            & 3)
-                                                            as usize;
-                                                        r_chunk[r_local] +=
-                                                            delta * (lut[code] as f64);
-                                                    }
-                                                }
+                    if !scratch.active_deltas.is_empty() {
+                        if use_full_simd_dot {
+                            scratch.axpy_pair_luts.clear();
+                            for &(li, delta) in &scratch.active_deltas {
+                                let j = row_start + sub_start + li;
+                                scratch
+                                    .axpy_pair_luts
+                                    .push(build_scaled_pair_lut_f64(delta, &spec.luts_f64[j]));
+                            }
+                            let active_deltas = &scratch.active_deltas;
+                            let axpy_pair_luts = &scratch.axpy_pair_luts;
+                            let target_residual: &mut [f64] = if use_unique_subset_fast {
+                                &mut scratch.residual_padded_f64
+                            } else {
+                                &mut state.residual
+                            };
+                            let target_len = target_residual.len();
+                            let chunk_sz = if use_unique_subset_fast {
+                                ((target_len.div_ceil(8)).max(256) + 3) & !3
+                            } else {
+                                axpy_chunk_samples
+                            };
+                            if target_len.saturating_mul(active_deltas.len())
+                                >= BLOCK_GS_PAR_WORK_THRESHOLD
+                            {
+                                run_in_pool(par_pool.as_ref(), || {
+                                    target_residual
+                                        .par_chunks_mut(chunk_sz)
+                                        .enumerate()
+                                        .for_each(|(c_idx, r_chunk)| {
+                                            let b0 = (c_idx * chunk_sz) / 4;
+                                            let mut idx = 0usize;
+                                            while idx + 4 <= active_deltas.len() {
+                                                let o0 = sub_start + active_deltas[idx].0;
+                                                let o1 = sub_start + active_deltas[idx + 1].0;
+                                                let o2 = sub_start + active_deltas[idx + 2].0;
+                                                let o3 = sub_start + active_deltas[idx + 3].0;
+                                                axpy_2bit_slice_4rows_dispatch(
+                                                    &packed_block[o0 * bps + b0..(o0 + 1) * bps],
+                                                    &packed_block[o1 * bps + b0..(o1 + 1) * bps],
+                                                    &packed_block[o2 * bps + b0..(o2 + 1) * bps],
+                                                    &packed_block[o3 * bps + b0..(o3 + 1) * bps],
+                                                    &axpy_pair_luts[idx],
+                                                    &axpy_pair_luts[idx + 1],
+                                                    &axpy_pair_luts[idx + 2],
+                                                    &axpy_pair_luts[idx + 3],
+                                                    r_chunk,
+                                                );
+                                                idx += 4;
                                             }
-                                        } else {
+                                            while idx < active_deltas.len() {
+                                                let offset = sub_start + active_deltas[idx].0;
+                                                axpy_2bit_slice_dispatch(
+                                                    &packed_block
+                                                        [offset * bps + b0..(offset + 1) * bps],
+                                                    &axpy_pair_luts[idx],
+                                                    r_chunk,
+                                                );
+                                                idx += 1;
+                                            }
+                                        });
+                                });
+                            } else {
+                                let mut idx = 0usize;
+                                while idx + 4 <= active_deltas.len() {
+                                    let o0 = sub_start + active_deltas[idx].0;
+                                    let o1 = sub_start + active_deltas[idx + 1].0;
+                                    let o2 = sub_start + active_deltas[idx + 2].0;
+                                    let o3 = sub_start + active_deltas[idx + 3].0;
+                                    axpy_2bit_slice_4rows_dispatch(
+                                        &packed_block[o0 * bps..(o0 + 1) * bps],
+                                        &packed_block[o1 * bps..(o1 + 1) * bps],
+                                        &packed_block[o2 * bps..(o2 + 1) * bps],
+                                        &packed_block[o3 * bps..(o3 + 1) * bps],
+                                        &axpy_pair_luts[idx],
+                                        &axpy_pair_luts[idx + 1],
+                                        &axpy_pair_luts[idx + 2],
+                                        &axpy_pair_luts[idx + 3],
+                                        target_residual,
+                                    );
+                                    idx += 4;
+                                }
+                                while idx < active_deltas.len() {
+                                    let offset = sub_start + active_deltas[idx].0;
+                                    axpy_2bit_slice_dispatch(
+                                        &packed_block[offset * bps..(offset + 1) * bps],
+                                        &axpy_pair_luts[idx],
+                                        target_residual,
+                                    );
+                                    idx += 1;
+                                }
+                            }
+                            if use_unique_subset_fast {
+                                for (i, &s) in spec.sample_indices.iter().enumerate() {
+                                    state.residual[i] = scratch.residual_padded_f64[s];
+                                }
+                            }
+                        } else {
+                            let active_deltas = &scratch.active_deltas;
+                            if n * active_deltas.len() >= BLOCK_GS_PAR_WORK_THRESHOLD {
+                                run_in_pool(par_pool.as_ref(), || {
+                                    state
+                                        .residual
+                                        .par_chunks_mut(axpy_chunk_samples)
+                                        .enumerate()
+                                        .for_each(|(c_idx, r_chunk)| {
+                                            let s0 = c_idx * axpy_chunk_samples;
+                                            let clen = r_chunk.len();
                                             let s_indices = &spec.sample_indices[s0..s0 + clen];
                                             for &(li, delta) in active_deltas {
                                                 let offset = sub_start + li;
                                                 let j = row_start + offset;
                                                 let row_bytes =
                                                     &packed_block[offset * bps..(offset + 1) * bps];
-                                                let lut = &spec.luts[j];
+                                                let lut64 = &spec.luts_f64[j];
+                                                let scaled = [
+                                                    delta * lut64[0],
+                                                    delta * lut64[1],
+                                                    delta * lut64[2],
+                                                    delta * lut64[3],
+                                                ];
                                                 for (rv, &sample_idx) in
                                                     r_chunk.iter_mut().zip(s_indices.iter())
                                                 {
@@ -2813,24 +3931,24 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
                                                     let code = ((byte >> ((sample_idx & 3) << 1))
                                                         & 3)
                                                         as usize;
-                                                    *rv += delta * (lut[code] as f64);
+                                                    *rv += scaled[code];
                                                 }
                                             }
-                                        }
-                                    });
-                            });
-                        } else {
-                            for &(li, delta) in active_deltas {
-                                let offset = sub_start + li;
-                                let j = row_start + offset;
-                                let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
-                                axpy_2bit_row_f64(
-                                    delta,
-                                    row_bytes,
-                                    &spec.luts[j],
-                                    &mut state.residual,
-                                    spec,
-                                );
+                                        });
+                                });
+                            } else {
+                                for &(li, delta) in active_deltas {
+                                    let offset = sub_start + li;
+                                    let j = row_start + offset;
+                                    let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
+                                    axpy_2bit_row_f64(
+                                        delta,
+                                        row_bytes,
+                                        &spec.luts_f64[j],
+                                        &mut state.residual,
+                                        spec,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2997,15 +4115,15 @@ fn run_full_cavi_em_step<B: BayesMarkerBackend>(
             for offset in 0..(row_end - row_start) {
                 let j = row_start + offset;
                 let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
-                let lut = &spec.luts[j];
+                let lut64 = &spec.luts_f64[j];
                 let old_beta = state.beta_mean[j];
-                let dot = dot_2bit_row_f64(row_bytes, &state.residual, lut, spec);
+                let dot = dot_2bit_row_f64(row_bytes, &state.residual, lut64, spec);
                 let u = dot + old_beta * x2[j];
                 let (phi_j, mu_j, s2_j, new_beta, new_m2) =
                     update_single_marker_variational(&log_pi, &tau2, u, x2[j], sigma_e2)?;
                 let delta = old_beta - new_beta;
                 if delta != 0.0 {
-                    axpy_2bit_row_f64(delta, row_bytes, lut, &mut state.residual, spec);
+                    axpy_2bit_row_f64(delta, row_bytes, lut64, &mut state.residual, spec);
                     let abs_delta = delta.abs();
                     if let Some(changes) = beta_changes.as_deref_mut() {
                         changes[j] = abs_delta;
@@ -11280,6 +12398,7 @@ mod tests {
                 }
             }
 
+            let luts_f64_full = Bayes2BitDirectSpec::luts_to_f64(&luts);
             let spec_full = Bayes2BitDirectSpec {
                 n_samples_total: n_total,
                 padded_n: bps * 4,
@@ -11288,6 +12407,8 @@ mod tests {
                 non_train_indices: (n_total..bps * 4).collect(),
                 train_mask: Vec::new(),
                 luts: luts.clone(),
+                luts_f64: luts_f64_full,
+                unique_subset_even_mask: Vec::new(),
             };
             let seq_idx: Vec<usize> = (0..p).collect();
             let expected_full = ref_upper_gram(&decoded, n_total, &seq_idx);
@@ -11364,6 +12485,9 @@ mod tests {
                     decoded_sub[j * n_sub + si] = decoded[j * n_total + orig_i];
                 }
             }
+            let luts_f64_sub = Bayes2BitDirectSpec::luts_to_f64(&luts);
+            let unique_mask_sub =
+                Bayes2BitDirectSpec::build_unique_subset_even_mask(n_total, false, &sub_samples);
             let spec_sub = Bayes2BitDirectSpec {
                 n_samples_total: n_total,
                 padded_n: bps * 4,
@@ -11372,6 +12496,8 @@ mod tests {
                 non_train_indices: Vec::new(),
                 train_mask: Vec::new(),
                 luts,
+                luts_f64: luts_f64_sub,
+                unique_subset_even_mask: unique_mask_sub,
             };
             let expected_sub = ref_upper_gram(&decoded_sub, n_sub, &seq_idx);
             let mut got_sub = vec![0.0_f64; upper_tri_len(p)];
@@ -11529,6 +12655,7 @@ mod tests {
             ));
         }
 
+        let luts_f64_full = Bayes2BitDirectSpec::luts_to_f64(&luts);
         let spec_full = Bayes2BitDirectSpec {
             n_samples_total: n,
             padded_n: bps * 4,
@@ -11537,6 +12664,8 @@ mod tests {
             non_train_indices: Vec::new(),
             train_mask: Vec::new(),
             luts: luts.clone(),
+            luts_f64: luts_f64_full,
+            unique_subset_even_mask: Vec::new(),
         };
         let all_samples: Vec<usize> = (0..n).collect();
         let pool_arc = Arc::new(pool);
@@ -11611,6 +12740,9 @@ mod tests {
 
         // Subsetted samples -> all blocks must count as dsyrk_subset.
         let sub_samples: Vec<usize> = (0..n).step_by(2).collect();
+        let luts_f64_sub = Bayes2BitDirectSpec::luts_to_f64(&luts);
+        let unique_mask_sub =
+            Bayes2BitDirectSpec::build_unique_subset_even_mask(n, false, &sub_samples);
         let spec_sub = Bayes2BitDirectSpec {
             n_samples_total: n,
             padded_n: bps * 4,
@@ -11619,6 +12751,8 @@ mod tests {
             non_train_indices: Vec::new(),
             train_mask: Vec::new(),
             luts,
+            luts_f64: luts_f64_sub,
+            unique_subset_even_mask: unique_mask_sub,
         };
         let mut src_sub = BayesPackedSource::Resident {
             packed_flat: &packed_clean,
@@ -11743,6 +12877,7 @@ mod tests {
                     packed[idx] = (packed[idx] & !(3u8 << sh)) | (1u8 << sh);
                 }
             }
+            let luts_f64 = Bayes2BitDirectSpec::luts_to_f64(&luts);
             let spec = Bayes2BitDirectSpec {
                 n_samples_total: n,
                 padded_n: bps * 4,
@@ -11751,6 +12886,8 @@ mod tests {
                 non_train_indices: Vec::new(),
                 train_mask: Vec::new(),
                 luts: luts.clone(),
+                luts_f64,
+                unique_subset_even_mask: Vec::new(),
             };
             let mut times = Vec::with_capacity(repeats);
             let mut last_pop = 0usize;
@@ -11917,6 +13054,7 @@ mod tests {
 
             // (a) Full-sample fast path (bit-for-bit exact vs serial ref).
             let all_samples: Vec<usize> = (0..n_total).collect();
+            let luts_f64_full = Bayes2BitDirectSpec::luts_to_f64(&luts);
             let spec_full = Bayes2BitDirectSpec {
                 n_samples_total: n_total,
                 padded_n: bps * 4,
@@ -11925,6 +13063,8 @@ mod tests {
                 non_train_indices: (n_total..bps * 4).collect(),
                 train_mask: Vec::new(),
                 luts: luts.clone(),
+                luts_f64: luts_f64_full,
+                unique_subset_even_mask: Vec::new(),
             };
             let mut src1 = BayesPackedSource::Resident {
                 packed_flat: &packed,
@@ -11964,6 +13104,9 @@ mod tests {
                 dup_samples.push(n_total - 1);
             }
             let n_sub = dup_samples.len();
+            let luts_f64_sub = Bayes2BitDirectSpec::luts_to_f64(&luts);
+            let unique_mask_sub =
+                Bayes2BitDirectSpec::build_unique_subset_even_mask(n_total, false, &dup_samples);
             let spec_sub = Bayes2BitDirectSpec {
                 n_samples_total: n_total,
                 padded_n: bps * 4,
@@ -11972,6 +13115,8 @@ mod tests {
                 non_train_indices: Vec::new(),
                 train_mask: Vec::new(),
                 luts,
+                luts_f64: luts_f64_sub,
+                unique_subset_even_mask: unique_mask_sub,
             };
             let mut src2 = BayesPackedSource::Resident {
                 packed_flat: &packed,
@@ -12065,6 +13210,7 @@ mod tests {
         }
 
         let all_samples: Vec<usize> = (0..n).collect();
+        let luts_f64_full = Bayes2BitDirectSpec::luts_to_f64(&luts);
         let spec_full = Bayes2BitDirectSpec {
             n_samples_total: n,
             padded_n: bps * 4,
@@ -12073,6 +13219,8 @@ mod tests {
             non_train_indices: Vec::new(),
             train_mask: Vec::new(),
             luts: luts.clone(),
+            luts_f64: luts_f64_full,
+            unique_subset_even_mask: Vec::new(),
         };
         let data_gb = (packed.len() as f64) / 1e9;
         println!(
@@ -12219,6 +13367,9 @@ mod tests {
 
         let sub_samples: Vec<usize> = (0..n).filter(|i| i % 5 != 0).collect(); // 80% subset
         let n_sub = sub_samples.len();
+        let luts_f64_sub = Bayes2BitDirectSpec::luts_to_f64(&luts);
+        let unique_mask_sub =
+            Bayes2BitDirectSpec::build_unique_subset_even_mask(n, false, &sub_samples);
         let spec_sub = Bayes2BitDirectSpec {
             n_samples_total: n,
             padded_n: bps * 4,
@@ -12227,6 +13378,8 @@ mod tests {
             non_train_indices: Vec::new(),
             train_mask: Vec::new(),
             luts,
+            luts_f64: luts_f64_sub,
+            unique_subset_even_mask: unique_mask_sub,
         };
         let mut src_sub_ref = BayesPackedSource::Resident {
             packed_flat: &packed,
@@ -12264,6 +13417,772 @@ mod tests {
         println!(
             "{:<22} | T=8 | med={:7.1}ms min={:7.1}ms | (serial_sub={sub_ser_ms:6.1}ms, speedup={:5.2}x)",
             "PROD_subset_80pct",
+            sub_med,
+            sub_times[0],
+            sub_ser_ms / sub_med
+        );
+    }
+
+    #[test]
+    fn test_28_p13a2b_simd_dot_axpy_and_subset_parity() {
+        use crate::bayes::{
+            bayes_2bit_value_lut, compute_x2_mean_x_2bit_serial_ref, count_c023_neon_masked,
+            count_c023_u64_popcnt_masked,
+        };
+        use rand::Rng;
+
+        let mut rng = StdRng::seed_from_u64(2801);
+
+        // 1. Masked bitplane counters vs exact serial_ref across edge-case lengths, tail garbage,
+        //    missingness, unique subsets, and duplicate-index multiplicity subsets.
+        for &n_total in &[
+            1usize, 3, 4, 5, 15, 16, 17, 63, 64, 65, 255, 256, 257, 4031, 4032, 4033,
+        ] {
+            let bps = n_total.div_ceil(4);
+            let p = 12usize;
+            let mut packed = vec![0u8; p * bps];
+            for b in &mut packed {
+                *b = rng.random::<u8>();
+            }
+            let row_flip: Vec<bool> = (0..p).map(|j| (j & 1) == 1).collect();
+            let row_mean: Vec<f32> = (0..p).map(|j| 0.3 + 0.1 * (j as f32)).collect();
+            let row_inv_sd: Vec<f32> = (0..p).map(|j| 0.9 + 0.05 * (j as f32)).collect();
+            let luts: Vec<[f32; 4]> = (0..p)
+                .map(|j| bayes_2bit_value_lut(row_flip[j], row_mean[j], row_inv_sd[j]))
+                .collect();
+            let luts_f64 = Bayes2BitDirectSpec::luts_to_f64(&luts);
+
+            // Unique ~80% subset (including non-sorted order).
+            let mut unique_sub: Vec<usize> = (0..n_total).filter(|i| i % 5 != 2).collect();
+            if unique_sub.is_empty() {
+                unique_sub.push(0);
+            }
+            unique_sub.reverse();
+            let mask =
+                Bayes2BitDirectSpec::build_unique_subset_even_mask(n_total, false, &unique_sub);
+            assert_eq!(mask.len(), bps, "unique subset must produce packed mask");
+            let spec_unique = Bayes2BitDirectSpec {
+                n_samples_total: n_total,
+                padded_n: bps * 4,
+                full_sample_fast: false,
+                sample_indices: unique_sub.clone(),
+                non_train_indices: Vec::new(),
+                train_mask: Vec::new(),
+                luts: luts.clone(),
+                luts_f64: luts_f64.clone(),
+                unique_subset_even_mask: mask.clone(),
+            };
+            for j in 0..p {
+                let row = &packed[j * bps..(j + 1) * bps];
+                let c_u64 = count_c023_u64_popcnt_masked(row, &mask);
+                let c_neon = count_c023_neon_masked(row, &mask);
+                assert_eq!(c_u64, c_neon, "masked u64 vs neon mismatch n={n_total}");
+            }
+            let mut src_u = BayesPackedSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp: bps,
+            };
+            let mut b_u = PackedBayesBackend::new(
+                &mut src_u,
+                n_total,
+                p,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                None,
+                &unique_sub,
+                Some(4),
+                None,
+            )
+            .unwrap();
+            let (ref_x2, ref_mn) =
+                compute_x2_mean_x_2bit_serial_ref(&mut b_u, &spec_unique, unique_sub.len(), p)
+                    .unwrap();
+            let (got_x2, got_mn) =
+                compute_x2_mean_x_2bit(&mut b_u, &spec_unique, unique_sub.len(), p).unwrap();
+            assert_eq!(got_x2, ref_x2, "unique subset x2 mismatch n={n_total}");
+            assert_eq!(got_mn, ref_mn, "unique subset mean mismatch n={n_total}");
+
+            // Duplicate-index subset: mask MUST be empty and multiplicity MUST be preserved.
+            let dup_sub = vec![0usize, 0, n_total - 1, 0, n_total - 1];
+            let dup_mask =
+                Bayes2BitDirectSpec::build_unique_subset_even_mask(n_total, false, &dup_sub);
+            assert!(
+                dup_mask.is_empty(),
+                "duplicate subset must disable unique bitmask"
+            );
+            let spec_dup = Bayes2BitDirectSpec {
+                n_samples_total: n_total,
+                padded_n: bps * 4,
+                full_sample_fast: false,
+                sample_indices: dup_sub.clone(),
+                non_train_indices: Vec::new(),
+                train_mask: Vec::new(),
+                luts: luts.clone(),
+                luts_f64: luts_f64.clone(),
+                unique_subset_even_mask: dup_mask,
+            };
+            let mut src_d = BayesPackedSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp: bps,
+            };
+            let mut b_d = PackedBayesBackend::new(
+                &mut src_d,
+                n_total,
+                p,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                None,
+                &dup_sub,
+                Some(4),
+                None,
+            )
+            .unwrap();
+            let (ref_dx2, ref_dmn) =
+                compute_x2_mean_x_2bit_serial_ref(&mut b_d, &spec_dup, dup_sub.len(), p).unwrap();
+            let (got_dx2, got_dmn) =
+                compute_x2_mean_x_2bit(&mut b_d, &spec_dup, dup_sub.len(), p).unwrap();
+            assert_eq!(got_dx2, ref_dx2, "duplicate subset x2 mismatch n={n_total}");
+            assert_eq!(
+                got_dmn, ref_dmn,
+                "duplicate subset mean mismatch n={n_total}"
+            );
+        }
+
+        // 2. Dot & AXPY kernel parity vs permanent scalar reference across n boundaries & chunks.
+        for &n in &[
+            1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 257, 1003,
+        ] {
+            let bps = n.div_ceil(4);
+            let p = 8usize;
+            let mut packed = vec![0u8; p * bps];
+            for b in &mut packed {
+                *b = rng.random::<u8>();
+            }
+            let luts: Vec<[f32; 4]> = (0..p)
+                .map(|j| bayes_2bit_value_lut((j & 1) == 1, 0.7 + 0.05 * j as f32, 1.3))
+                .collect();
+            let luts_f64 = Bayes2BitDirectSpec::luts_to_f64(&luts);
+            let spec_full = Bayes2BitDirectSpec {
+                n_samples_total: n,
+                padded_n: bps * 4,
+                full_sample_fast: true,
+                sample_indices: (0..n).collect(),
+                non_train_indices: (n..bps * 4).collect(),
+                train_mask: Vec::new(),
+                luts: luts.clone(),
+                luts_f64: luts_f64.clone(),
+                unique_subset_even_mask: Vec::new(),
+            };
+            let residual: Vec<f64> = (0..n).map(|_| rng.random_range(-3.0..3.0)).collect();
+            let deltas: Vec<f64> = (0..p).map(|_| rng.random_range(-0.5..0.5)).collect();
+
+            let mut ref_dots = [0.0_f64; 8];
+            for j in 0..p {
+                let row = &packed[j * bps..(j + 1) * bps];
+                ref_dots[j] = dot_2bit_row_f64_scalar_ref(row, &residual, &luts[j], &spec_full);
+                let d_s4 = dot_2bit_full_f64_scalar4(row, &residual, &luts_f64[j]);
+                let d_prod = dot_2bit_row_f64(row, &residual, &luts_f64[j], &spec_full);
+                assert!(
+                    (d_s4 - ref_dots[j]).abs() < 1e-11,
+                    "scalar4 dot diff n={n} j={j}: got={d_s4} ref={}",
+                    ref_dots[j]
+                );
+                assert!(
+                    (d_prod - ref_dots[j]).abs() < 1e-11,
+                    "prod dot diff n={n} j={j}: got={d_prod} ref={}",
+                    ref_dots[j]
+                );
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let d_bp = dot_2bit_full_f64_neon_bitplane(row, &residual, &luts_f64[j]);
+                    assert!(
+                        (d_bp - ref_dots[j]).abs() < 1e-11,
+                        "neon bitplane dot diff n={n} j={j}"
+                    );
+                }
+            }
+            let d4 = dot_2bit_4rows_full_dispatch(
+                &packed[0..bps],
+                &packed[bps..2 * bps],
+                &packed[2 * bps..3 * bps],
+                &packed[3 * bps..4 * bps],
+                &residual,
+                &luts_f64[0],
+                &luts_f64[1],
+                &luts_f64[2],
+                &luts_f64[3],
+            );
+            for k in 0..4 {
+                assert!(
+                    (d4[k] - ref_dots[k]).abs() < 1e-11,
+                    "4-row dot diff n={n} k={k}: got={} ref={}",
+                    d4[k],
+                    ref_dots[k]
+                );
+            }
+
+            // AXPY parity: single-row & 4-marker fused vs scalar_ref.
+            let mut r_ref = residual.clone();
+            let mut r_prod = residual.clone();
+            let mut r_4row = residual.clone();
+            for j in 0..4 {
+                let row = &packed[j * bps..(j + 1) * bps];
+                axpy_2bit_row_f64_scalar_ref(deltas[j], row, &luts[j], &mut r_ref, &spec_full);
+                axpy_2bit_row_f64(deltas[j], row, &luts_f64[j], &mut r_prod, &spec_full);
+            }
+            let pl0 = build_scaled_pair_lut_f64(deltas[0], &luts_f64[0]);
+            let pl1 = build_scaled_pair_lut_f64(deltas[1], &luts_f64[1]);
+            let pl2 = build_scaled_pair_lut_f64(deltas[2], &luts_f64[2]);
+            let pl3 = build_scaled_pair_lut_f64(deltas[3], &luts_f64[3]);
+            axpy_2bit_slice_4rows_dispatch(
+                &packed[0..bps],
+                &packed[bps..2 * bps],
+                &packed[2 * bps..3 * bps],
+                &packed[3 * bps..4 * bps],
+                &pl0,
+                &pl1,
+                &pl2,
+                &pl3,
+                &mut r_4row,
+            );
+            for s in 0..n {
+                assert!(
+                    (r_prod[s] - r_ref[s]).abs() < 1e-11,
+                    "prod axpy diff n={n} s={s}"
+                );
+                assert!(
+                    (r_4row[s] - r_ref[s]).abs() < 1e-11,
+                    "4-row axpy diff n={n} s={s}"
+                );
+            }
+        }
+
+        // 3. Full-solver end-to-end 80% unique-subset parity: Fused2Bit ExactBlockGS vs Sequential.
+        let n_total = 1200usize;
+        let sub_samples: Vec<usize> = (0..n_total).filter(|i| i % 5 != 3).collect();
+        let n_sub = sub_samples.len();
+        let p = 256usize;
+        let bps = n_total.div_ceil(4);
+        let mut packed = vec![0u8; p * bps];
+        let mut row_flip = vec![false; p];
+        let mut row_mean = vec![0.0_f32; p];
+        let mut row_inv_sd = vec![0.0_f32; p];
+        let mut dense_sub = vec![0.0_f32; p * n_sub];
+        let codes = [0u8, 2u8, 3u8];
+        for j in 0..p {
+            row_flip[j] = (j % 3) == 0;
+            let mut raw = vec![0.0_f64; n_total];
+            for i in 0..n_total {
+                let d = rng.random_range(0..3);
+                let c = codes[d];
+                packed[j * bps + (i >> 2)] |= c << ((i & 3) << 1);
+                raw[i] = if row_flip[j] {
+                    (2 - d) as f64
+                } else {
+                    d as f64
+                };
+            }
+            let mean = raw.iter().sum::<f64>() / (n_total as f64);
+            let var = raw.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (n_total as f64);
+            row_mean[j] = mean as f32;
+            row_inv_sd[j] = if var > 1e-12 {
+                (1.0 / var.sqrt()) as f32
+            } else {
+                0.0
+            };
+            for (ii, &s) in sub_samples.iter().enumerate() {
+                dense_sub[j * n_sub + ii] = (raw[s] as f32 - row_mean[j]) * row_inv_sd[j];
+            }
+        }
+        let mut y = vec![0.0_f64; n_sub];
+        for i in 0..n_sub {
+            y[i] = 1.5 + 0.4 * (dense_sub[3 * n_sub + i] as f64)
+                - 0.35 * (dense_sub[17 * n_sub + i] as f64)
+                + 0.25 * (dense_sub[99 * n_sub + i] as f64)
+                + rng.random_range(-0.5..0.5);
+        }
+        let x = vec![1.0_f64; n_sub];
+        let pool4 = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .expect("pool4"),
+        );
+        let cfg_seq = BayesRViConfig {
+            max_iter: 25,
+            block_gs_size: None,
+            ..BayesRViConfig::default()
+        };
+        let cfg_blk = BayesRViConfig {
+            max_iter: 25,
+            block_gs_size: Some(64),
+            ..BayesRViConfig::default()
+        };
+        let mut src_seq = BayesPackedSource::Resident {
+            packed_flat: &packed,
+            bytes_per_snp: bps,
+        };
+        let mut backend_seq = PackedBayesBackend::new(
+            &mut src_seq,
+            n_total,
+            p,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            None,
+            &sub_samples,
+            Some(128),
+            Some(&pool4),
+        )
+        .unwrap();
+        let seq_res = bayesr_vi_core_impl(&mut backend_seq, None, &y, &x, 1, &cfg_seq).unwrap();
+
+        let mut src_blk = BayesPackedSource::Resident {
+            packed_flat: &packed,
+            bytes_per_snp: bps,
+        };
+        let mut backend_blk = PackedBayesBackend::new(
+            &mut src_blk,
+            n_total,
+            p,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            None,
+            &sub_samples,
+            Some(128),
+            Some(&pool4),
+        )
+        .unwrap();
+        let blk_res = bayesr_vi_core_impl(&mut backend_blk, None, &y, &x, 1, &cfg_blk).unwrap();
+
+        let max_db = strict_max_abs_diff(&seq_res.beta, &blk_res.beta).expect("finite beta");
+        let elbo_diff = (seq_res.elbo - blk_res.elbo).abs();
+        let gebv_seq: Vec<f64> = (0..n_sub)
+            .map(|i| {
+                (0..p)
+                    .map(|j| (dense_sub[j * n_sub + i] as f64) * seq_res.beta[j])
+                    .sum()
+            })
+            .collect();
+        let gebv_blk: Vec<f64> = (0..n_sub)
+            .map(|i| {
+                (0..p)
+                    .map(|j| (dense_sub[j * n_sub + i] as f64) * blk_res.beta[j])
+                    .sum()
+            })
+            .collect();
+        let gebv_r = strict_pearson_r(&gebv_seq, &gebv_blk).expect("finite gebv_r");
+        assert!(
+            max_db < 1e-10,
+            "80% subset BlockGS vs Seq max_db={max_db:.3e}"
+        );
+        assert!(
+            elbo_diff < 1e-9,
+            "80% subset BlockGS vs Seq elbo_diff={elbo_diff:.3e}"
+        );
+        assert_eq!(blk_res.full_sweeps, seq_res.full_sweeps);
+        assert_eq!(blk_res.stop_reason, seq_res.stop_reason);
+        assert!(gebv_r > 0.99999999, "80% subset gebv_r={gebv_r:.10}");
+    }
+
+    #[test]
+    #[ignore]
+    fn test_29_p13a2b_dot_axpy_and_subset_benchmark() {
+        use crate::bayes::{bayes_2bit_value_lut, compute_x2_mean_x_2bit_serial_ref};
+        use rand::Rng;
+
+        let n = 10_000usize;
+        let p = 100_000usize;
+        let b_size = 128usize;
+        let repeats = 3usize;
+        let bps = n.div_ceil(4);
+        let mut rng = StdRng::seed_from_u64(2901);
+
+        let mut packed = vec![0u8; p * bps];
+        let mut luts = Vec::with_capacity(p);
+        let mut row_flip = vec![false; p];
+        let mut row_mean = vec![0.0_f32; p];
+        let mut row_inv_sd = vec![0.0_f32; p];
+        for j in 0..p {
+            let mut s = (j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+            let row = &mut packed[j * bps..(j + 1) * bps];
+            for byte in row.iter_mut() {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let mut v = (s >> 56) as u8;
+                // Avoid missing code 01.
+                for shift in [0u8, 2, 4, 6] {
+                    if ((v >> shift) & 3) == 1 {
+                        v ^= 1 << shift;
+                    }
+                }
+                *byte = v;
+            }
+            row_flip[j] = false;
+            row_mean[j] = 0.6_f32;
+            row_inv_sd[j] = 1.4_f32;
+            luts.push(bayes_2bit_value_lut(false, row_mean[j], row_inv_sd[j]));
+        }
+        let luts_f64 = Bayes2BitDirectSpec::luts_to_f64(&luts);
+        let spec_full = Bayes2BitDirectSpec {
+            n_samples_total: n,
+            padded_n: bps * 4,
+            full_sample_fast: true,
+            sample_indices: (0..n).collect(),
+            non_train_indices: Vec::new(),
+            train_mask: Vec::new(),
+            luts: luts.clone(),
+            luts_f64: luts_f64.clone(),
+            unique_subset_even_mask: Vec::new(),
+        };
+        let residual: Vec<f64> = (0..n).map(|_| rng.random_range(-2.0..2.0)).collect();
+        let deltas: Vec<f64> = (0..p).map(|_| rng.random_range(-1e-3..1e-3)).collect();
+
+        println!(
+            "\n=== P1.3a-2b Phase 1 Dot & Phase 3 AXPY Benchmark (n={n}, p={p}, B={b_size}, repeats={repeats}) ==="
+        );
+
+        let mut u_ref = vec![0.0_f64; p];
+        let mut r_ref = residual.clone();
+        // Compute reference on T=8 once for parity checks.
+        let pool8 = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(8)
+                .build()
+                .expect("pool8"),
+        );
+        pool8.install(|| {
+            u_ref.par_iter_mut().enumerate().for_each(|(j, out)| {
+                let row = &packed[j * bps..(j + 1) * bps];
+                *out = dot_2bit_row_f64_scalar_ref(row, &residual, &luts[j], &spec_full);
+            });
+        });
+        {
+            let axpy_chunk = ((n.div_ceil(8)).max(256) + 3) & !3;
+            pool8.install(|| {
+                r_ref
+                    .par_chunks_mut(axpy_chunk)
+                    .enumerate()
+                    .for_each(|(c_idx, r_chunk)| {
+                        let b0 = (c_idx * axpy_chunk) / 4;
+                        let clen = r_chunk.len();
+                        let fb = clen / 4;
+                        for j in 0..p {
+                            let row = &packed[j * bps + b0..(j + 1) * bps];
+                            let lut = &luts[j];
+                            let d = deltas[j];
+                            for bl in 0..fb {
+                                let byte = row[bl];
+                                let base = bl * 4;
+                                r_chunk[base] += d * (lut[(byte & 3) as usize] as f64);
+                                r_chunk[base + 1] += d * (lut[((byte >> 2) & 3) as usize] as f64);
+                                r_chunk[base + 2] += d * (lut[((byte >> 4) & 3) as usize] as f64);
+                                r_chunk[base + 3] += d * (lut[((byte >> 6) & 3) as usize] as f64);
+                            }
+                        }
+                    });
+            });
+        }
+
+        let mut dot_t8_base = 0.0_f64;
+        let mut axpy_t8_base = 0.0_f64;
+
+        for &threads in &[1usize, 4, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("pool");
+            let dot_chunk_rows = (b_size / 8).max(4);
+            let axpy_chunk = ((n.div_ceil(8)).max(256) + 3) & !3;
+
+            // --- Phase 1 Dot candidates ---
+            let mut u_buf = vec![0.0_f64; p];
+            let dot_kernels: &[&str] = &[
+                "dot_scalar_ref",
+                "dot_P0_lut64_s4",
+                #[cfg(target_arch = "aarch64")]
+                "dot_P1_neon_bitplane",
+                #[cfg(target_arch = "aarch64")]
+                "dot_P1_neon_pl_1row",
+                "dot_PROD_pl_4rows",
+            ];
+            for &name in dot_kernels {
+                let mut times = Vec::with_capacity(repeats);
+                let mut max_err = 0.0_f64;
+                for _ in 0..repeats {
+                    let t0 = std::time::Instant::now();
+                    pool.install(|| {
+                        u_buf.par_chunks_mut(dot_chunk_rows).enumerate().for_each(
+                            |(c_idx, u_chunk)| {
+                                let j0 = c_idx * dot_chunk_rows;
+                                let clen = u_chunk.len();
+                                match name {
+                                    "dot_scalar_ref" => {
+                                        for k in 0..clen {
+                                            let j = j0 + k;
+                                            u_chunk[k] = dot_2bit_row_f64_scalar_ref(
+                                                &packed[j * bps..(j + 1) * bps],
+                                                &residual,
+                                                &luts[j],
+                                                &spec_full,
+                                            );
+                                        }
+                                    }
+                                    "dot_P0_lut64_s4" => {
+                                        for k in 0..clen {
+                                            let j = j0 + k;
+                                            u_chunk[k] = dot_2bit_full_f64_scalar4(
+                                                &packed[j * bps..(j + 1) * bps],
+                                                &residual,
+                                                &luts_f64[j],
+                                            );
+                                        }
+                                    }
+                                    #[cfg(target_arch = "aarch64")]
+                                    "dot_P1_neon_bitplane" => {
+                                        for k in 0..clen {
+                                            let j = j0 + k;
+                                            u_chunk[k] = dot_2bit_full_f64_neon_bitplane(
+                                                &packed[j * bps..(j + 1) * bps],
+                                                &residual,
+                                                &luts_f64[j],
+                                            );
+                                        }
+                                    }
+                                    #[cfg(target_arch = "aarch64")]
+                                    "dot_P1_neon_pl_1row" => {
+                                        for k in 0..clen {
+                                            let j = j0 + k;
+                                            u_chunk[k] = dot_2bit_full_f64_neon_pair_lut(
+                                                &packed[j * bps..(j + 1) * bps],
+                                                &residual,
+                                                &luts_f64[j],
+                                            );
+                                        }
+                                    }
+                                    _ => {
+                                        let mut k = 0usize;
+                                        while k + 4 <= clen {
+                                            let j = j0 + k;
+                                            let out = dot_2bit_4rows_full_dispatch(
+                                                &packed[j * bps..(j + 1) * bps],
+                                                &packed[(j + 1) * bps..(j + 2) * bps],
+                                                &packed[(j + 2) * bps..(j + 3) * bps],
+                                                &packed[(j + 3) * bps..(j + 4) * bps],
+                                                &residual,
+                                                &luts_f64[j],
+                                                &luts_f64[j + 1],
+                                                &luts_f64[j + 2],
+                                                &luts_f64[j + 3],
+                                            );
+                                            u_chunk[k..k + 4].copy_from_slice(&out);
+                                            k += 4;
+                                        }
+                                        while k < clen {
+                                            let j = j0 + k;
+                                            u_chunk[k] = dot_2bit_full_dispatch(
+                                                &packed[j * bps..(j + 1) * bps],
+                                                &residual,
+                                                &luts_f64[j],
+                                            );
+                                            k += 1;
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                    });
+                    times.push(t0.elapsed().as_secs_f64() * 1e3);
+                    max_err = strict_max_abs_diff(&u_buf, &u_ref).expect("finite dot");
+                }
+                times.sort_by(|a, b| a.total_cmp(b));
+                let med = times[repeats / 2];
+                if threads == 8 && name == "dot_scalar_ref" {
+                    dot_t8_base = med;
+                }
+                let sp = if threads == 8 && dot_t8_base > 0.0 {
+                    format!("{:5.2}x", dot_t8_base / med)
+                } else {
+                    "  -  ".to_string()
+                };
+                println!(
+                    "{name:<22} | T={threads} | med={med:7.1}ms min={:7.1}ms | max_err={max_err:.2e} | T8_sp={sp}",
+                    times[0]
+                );
+            }
+
+            // --- Phase 3 AXPY candidates (block-by-block B=128 like real solver) ---
+            let axpy_kernels: &[&str] = &[
+                "axpy_scalar_ref",
+                "axpy_P0_scaled_s",
+                #[cfg(target_arch = "aarch64")]
+                "axpy_P1_neon_pl_1row",
+                "axpy_PROD_pl_4rows",
+            ];
+            for &name in axpy_kernels {
+                let mut times = Vec::with_capacity(repeats);
+                let mut max_err = 0.0_f64;
+                for _ in 0..repeats {
+                    let mut r_buf = residual.clone();
+                    let t0 = std::time::Instant::now();
+                    for blk_start in (0..p).step_by(b_size) {
+                        let blk_end = (blk_start + b_size).min(p);
+                        let pair_luts: Vec<PairLut2Bit> = (blk_start..blk_end)
+                            .map(|j| build_scaled_pair_lut_f64(deltas[j], &luts_f64[j]))
+                            .collect();
+                        pool.install(|| {
+                            r_buf.par_chunks_mut(axpy_chunk).enumerate().for_each(
+                                |(c_idx, r_chunk)| {
+                                    let b0 = (c_idx * axpy_chunk) / 4;
+                                    let clen = r_chunk.len();
+                                    let fb = clen / 4;
+                                    match name {
+                                        "axpy_scalar_ref" => {
+                                            for j in blk_start..blk_end {
+                                                let row = &packed[j * bps + b0..(j + 1) * bps];
+                                                let lut = &luts[j];
+                                                let d = deltas[j];
+                                                for bl in 0..fb {
+                                                    let byte = row[bl];
+                                                    let base = bl * 4;
+                                                    r_chunk[base] +=
+                                                        d * (lut[(byte & 3) as usize] as f64);
+                                                    r_chunk[base + 1] += d
+                                                        * (lut[((byte >> 2) & 3) as usize] as f64);
+                                                    r_chunk[base + 2] += d
+                                                        * (lut[((byte >> 4) & 3) as usize] as f64);
+                                                    r_chunk[base + 3] += d
+                                                        * (lut[((byte >> 6) & 3) as usize] as f64);
+                                                }
+                                            }
+                                        }
+                                        "axpy_P0_scaled_s" => {
+                                            for (k, j) in (blk_start..blk_end).enumerate() {
+                                                let row = &packed[j * bps + b0..(j + 1) * bps];
+                                                let pl = &pair_luts[k];
+                                                let sc = [
+                                                    pl.0[0][0], pl.0[1][0], pl.0[2][0], pl.0[3][0],
+                                                ];
+                                                axpy_2bit_slice_f64_scalar(row, &sc, r_chunk);
+                                            }
+                                        }
+                                        #[cfg(target_arch = "aarch64")]
+                                        "axpy_P1_neon_pl_1row" => {
+                                            for (k, j) in (blk_start..blk_end).enumerate() {
+                                                let row = &packed[j * bps + b0..(j + 1) * bps];
+                                                axpy_2bit_slice_f64_neon_pair_lut(
+                                                    row,
+                                                    &pair_luts[k],
+                                                    r_chunk,
+                                                );
+                                            }
+                                        }
+                                        _ => {
+                                            let blen = blk_end - blk_start;
+                                            let mut k = 0usize;
+                                            while k + 4 <= blen {
+                                                let j = blk_start + k;
+                                                axpy_2bit_slice_4rows_dispatch(
+                                                    &packed[j * bps + b0..(j + 1) * bps],
+                                                    &packed[(j + 1) * bps + b0..(j + 2) * bps],
+                                                    &packed[(j + 2) * bps + b0..(j + 3) * bps],
+                                                    &packed[(j + 3) * bps + b0..(j + 4) * bps],
+                                                    &pair_luts[k],
+                                                    &pair_luts[k + 1],
+                                                    &pair_luts[k + 2],
+                                                    &pair_luts[k + 3],
+                                                    r_chunk,
+                                                );
+                                                k += 4;
+                                            }
+                                            while k < blen {
+                                                let j = blk_start + k;
+                                                axpy_2bit_slice_dispatch(
+                                                    &packed[j * bps + b0..(j + 1) * bps],
+                                                    &pair_luts[k],
+                                                    r_chunk,
+                                                );
+                                                k += 1;
+                                            }
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    }
+                    times.push(t0.elapsed().as_secs_f64() * 1e3);
+                    max_err = strict_max_abs_diff(&r_buf, &r_ref).expect("finite axpy");
+                }
+                times.sort_by(|a, b| a.total_cmp(b));
+                let med = times[repeats / 2];
+                if threads == 8 && name == "axpy_scalar_ref" {
+                    axpy_t8_base = med;
+                }
+                let sp = if threads == 8 && axpy_t8_base > 0.0 {
+                    format!("{:5.2}x", axpy_t8_base / med)
+                } else {
+                    "  -  ".to_string()
+                };
+                println!(
+                    "{name:<22} | T={threads} | med={med:7.1}ms min={:7.1}ms | max_err={max_err:.2e} | T8_sp={sp}",
+                    times[0]
+                );
+            }
+        }
+
+        // --- 80% unique-subset init benchmark ---
+        let sub_samples: Vec<usize> = (0..n).filter(|i| i % 5 != 0).collect();
+        let n_sub = sub_samples.len();
+        let mask_sub = Bayes2BitDirectSpec::build_unique_subset_even_mask(n, false, &sub_samples);
+        let spec_sub = Bayes2BitDirectSpec {
+            n_samples_total: n,
+            padded_n: bps * 4,
+            full_sample_fast: false,
+            sample_indices: sub_samples.clone(),
+            non_train_indices: Vec::new(),
+            train_mask: Vec::new(),
+            luts,
+            luts_f64,
+            unique_subset_even_mask: mask_sub,
+        };
+        let mut src_sub = BayesPackedSource::Resident {
+            packed_flat: &packed,
+            bytes_per_snp: bps,
+        };
+        let mut backend_sub = PackedBayesBackend::new(
+            &mut src_sub,
+            n,
+            p,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            None,
+            &sub_samples,
+            Some(4096),
+            Some(&pool8),
+        )
+        .expect("sub backend");
+        let t0 = std::time::Instant::now();
+        let (ref_sx2, ref_smn) =
+            compute_x2_mean_x_2bit_serial_ref(&mut backend_sub, &spec_sub, n_sub, p).unwrap();
+        let sub_ser_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let mut sub_times = Vec::with_capacity(repeats);
+        for _ in 0..repeats {
+            let t0 = std::time::Instant::now();
+            let (x2, mn) = compute_x2_mean_x_2bit(&mut backend_sub, &spec_sub, n_sub, p).unwrap();
+            sub_times.push(t0.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(x2, ref_sx2);
+            assert_eq!(mn, ref_smn);
+        }
+        sub_times.sort_by(|a, b| a.total_cmp(b));
+        let sub_med = sub_times[repeats / 2];
+        println!(
+            "{:<22} | T=8 | med={:7.1}ms min={:7.1}ms | (serial_sub={sub_ser_ms:6.1}ms, speedup={:5.2}x)",
+            "INIT_subset_80pct_mask",
             sub_med,
             sub_times[0],
             sub_ser_ms / sub_med

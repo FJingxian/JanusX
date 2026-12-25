@@ -37,7 +37,10 @@ use crate::bayes::{
     BayesMarkerBackend, BayesPackedSource, BayesPriorCalibration, DenseBayesBackend,
     PackedBayesBackend,
 };
-use crate::blas::OpenBlasThreadGuard;
+use crate::blas::{
+    cblas_dsyrk_dispatch, AccelerateWorkerThreadGuard, CblasInt, OpenBlasThreadGuard,
+    CBLAS_COL_MAJOR, CBLAS_TRANS, CBLAS_UPPER,
+};
 use crate::stats_common::{get_cached_pool, parse_index_vec_i64_value_error};
 
 pub(crate) const BAYESR_VI_COMPONENTS: usize = 4;
@@ -50,7 +53,8 @@ const RESIDUAL_RECOMPUTE_INTERVAL: usize = 50;
 const ACTIVE_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 const BLOCK_GRAM_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 const BLOCK_GS_PAR_WORK_THRESHOLD: usize = 65_536;
-const BLOCK_GRAM_TILE_N: usize = 2048;
+const BLOCK_GRAM_TILE_N: usize = 1024;
+const BLOCK_GRAM_POPCNT_MAX_WORDS: usize = 4096;
 const SQUAREM_MIN_STEP: f64 = -1.05;
 const SQUAREM_MAX_STEP: f64 = -50.0;
 const SQUAREM_LOG_RATIO_CLAMP: f64 = 40.0;
@@ -434,6 +438,14 @@ pub struct BayesRViResult {
     pub squarem_backup_bytes: usize,
     /// Heap bytes occupied by cached block Gram matrices for ExactBlockGS (P1.2a).
     pub gram_cache_bytes: usize,
+    /// Number of packed 2-bit blocks computed via exact bitplane popcount Gram (P1.3a-1).
+    pub gram_popcount_blocks: usize,
+    /// Number of packed 2-bit blocks that fell back to FP64 `dsyrk` due to missing `01` genotypes.
+    pub gram_dsyrk_missing_blocks: usize,
+    /// Number of packed 2-bit blocks that fell back to FP64 `dsyrk` due to sample subsetting.
+    pub gram_dsyrk_subset_blocks: usize,
+    /// Number of packed 2-bit blocks that fell back to FP64 `dsyrk` due to `n` exceeding bitplane scratch limit.
+    pub gram_dsyrk_large_n_blocks: usize,
     pub solver: BayesRSolver,
 }
 
@@ -893,6 +905,19 @@ struct BlockGramCache {
     block_offsets: Vec<usize>,
     block_lens: Vec<usize>,
     bytes: usize,
+    gram_popcount_blocks: usize,
+    gram_dsyrk_missing_blocks: usize,
+    gram_dsyrk_subset_blocks: usize,
+    gram_dsyrk_large_n_blocks: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackedGramKernelUsed {
+    Trivial,
+    Popcount,
+    DsyrkMissing,
+    DsyrkSubset,
+    DsyrkLargeN,
 }
 
 /// Reusable per-sweep scratch buffers for ExactBlockGS (zero heap allocations in EM loop).
@@ -976,9 +1001,49 @@ fn estimate_block_gram_bytes(
     estimate_block_gram_layout(p, block_size, backend_chunk_rows).2
 }
 
-/// Native 4-wide register-blocked strictly upper-triangular `f32 -> f64` Gram kernel.
-/// Computes only the `b*(b-1)/2` upper-triangular pairs (50% fewer FLOPs than full GEMM)
-/// and stays inside `janusx` (`opt-level = 3` in both dev and release profiles).
+/// Compile-time lookup table mapping each PLINK 2-bit byte to 4-bit bitplane nibbles:
+/// `(is_code2_mask, is_code3_mask, is_missing_code1_mask)`.
+const fn build_byte_bitplane_lut() -> [(u8, u8, u8); 256] {
+    let mut tbl = [(0u8, 0u8, 0u8); 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let mut m1 = 0u8;
+        let mut m2 = 0u8;
+        let mut mm = 0u8;
+        let mut lane = 0usize;
+        while lane < 4 {
+            match (b >> (lane << 1)) & 3 {
+                1 => mm |= 1u8 << lane,
+                2 => m1 |= 1u8 << lane,
+                3 => m2 |= 1u8 << lane,
+                _ => {}
+            }
+            lane += 1;
+        }
+        tbl[b] = (m1, m2, mm);
+        b += 1;
+    }
+    tbl
+}
+
+const BYTE_BITPLANE_LUT: [(u8, u8, u8); 256] = build_byte_bitplane_lut();
+
+/// Per-thread reusable scratch buffers for FP64 block Gram precomputation (P1.3a-1).
+#[derive(Default)]
+struct GramBlockScratch {
+    a_f64: Vec<f64>,
+    c_f64: Vec<f64>,
+    is1_u64: Vec<u64>,
+    is2_u64: Vec<u64>,
+    c0: Vec<f64>,
+    d1: Vec<f64>,
+    d2: Vec<f64>,
+    sum_d: Vec<f64>,
+}
+
+/// Permanent reference 4-wide strictly upper-triangular `f32 -> f64` Gram kernel
+/// retained for unit/benchmark parity verification.
+#[cfg(test)]
 #[inline]
 fn accumulate_upper_tri_gram_tile_f32(rows: &[&[f32]], tile_len: usize, out_upper: &mut [f64]) {
     let b = rows.len();
@@ -1022,29 +1087,80 @@ fn accumulate_upper_tri_gram_tile_f32(rows: &[&[f32]], tile_len: usize, out_uppe
     }
 }
 
+/// Accumulate `C += A^T A` (upper triangle, col-major `tile_len x b`) via FP64 BLAS `dsyrk`.
+/// Caller must hold an outer `OpenBlasThreadGuard::enter(1)` and a per-worker
+/// `AccelerateWorkerThreadGuard::enter_single_threaded()` when invoked from Rayon.
+#[inline]
+fn dsyrk_accumulate_tile(
+    a_f64: &[f64],
+    b: usize,
+    tile_len: usize,
+    first_tile: bool,
+    c_f64: &mut [f64],
+) {
+    let beta = if first_tile { 0.0 } else { 1.0 };
+    unsafe {
+        cblas_dsyrk_dispatch(
+            CBLAS_COL_MAJOR,
+            CBLAS_UPPER,
+            CBLAS_TRANS,
+            b as CblasInt,
+            tile_len as CblasInt,
+            1.0,
+            a_f64.as_ptr(),
+            tile_len as CblasInt,
+            beta,
+            c_f64.as_mut_ptr(),
+            b as CblasInt,
+        );
+    }
+}
+
+#[inline]
+fn extract_upper_tri_from_col_major(c_f64: &[f64], b: usize, out_upper: &mut [f64]) {
+    let mut dst = 0usize;
+    for li in 0..b {
+        for lk in (li + 1)..b {
+            out_upper[dst] = c_f64[lk * b + li];
+            dst += 1;
+        }
+    }
+}
+
 fn compute_upper_tri_gram_from_dense_rows(
     m_dense: &[f32],
     n: usize,
     indices: &[usize],
-    _a_buf: &mut Vec<f32>,
+    scratch: &mut GramBlockScratch,
     out_upper: &mut [f64],
 ) {
     let b = indices.len();
     if b <= 1 {
         return;
     }
-    out_upper.fill(0.0);
-    let mut row_slices: Vec<&[f32]> = Vec::with_capacity(b);
+    let tile_cap = n.min(BLOCK_GRAM_TILE_N);
+    scratch.a_f64.resize(b * tile_cap, 0.0);
+    scratch.c_f64.resize(b * b, 0.0);
     let mut tile_start = 0usize;
     while tile_start < n {
         let tile_len = (n - tile_start).min(BLOCK_GRAM_TILE_N);
-        row_slices.clear();
-        for &j in indices {
-            row_slices.push(&m_dense[j * n + tile_start..j * n + tile_start + tile_len]);
+        for (li, &j) in indices.iter().enumerate() {
+            let src = &m_dense[j * n + tile_start..j * n + tile_start + tile_len];
+            let dst = &mut scratch.a_f64[li * tile_len..(li + 1) * tile_len];
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d = s as f64;
+            }
         }
-        accumulate_upper_tri_gram_tile_f32(&row_slices, tile_len, out_upper);
+        dsyrk_accumulate_tile(
+            &scratch.a_f64[..b * tile_len],
+            b,
+            tile_len,
+            tile_start == 0,
+            &mut scratch.c_f64[..b * b],
+        );
         tile_start += tile_len;
     }
+    extract_upper_tri_from_col_major(&scratch.c_f64[..b * b], b, out_upper);
 }
 
 fn compute_upper_tri_gram_from_block_f32(
@@ -1052,28 +1168,108 @@ fn compute_upper_tri_gram_from_block_f32(
     n: usize,
     sub_start: usize,
     sub_len: usize,
-    _a_buf: &mut Vec<f32>,
+    scratch: &mut GramBlockScratch,
     out_upper: &mut [f64],
 ) {
     if sub_len <= 1 {
         return;
     }
-    out_upper.fill(0.0);
-    let mut row_slices: Vec<&[f32]> = Vec::with_capacity(sub_len);
+    let tile_cap = n.min(BLOCK_GRAM_TILE_N);
+    scratch.a_f64.resize(sub_len * tile_cap, 0.0);
+    scratch.c_f64.resize(sub_len * sub_len, 0.0);
     let mut tile_start = 0usize;
     while tile_start < n {
         let tile_len = (n - tile_start).min(BLOCK_GRAM_TILE_N);
-        row_slices.clear();
         for li in 0..sub_len {
             let offset = sub_start + li;
-            row_slices
-                .push(&marker_block[offset * n + tile_start..offset * n + tile_start + tile_len]);
+            let src = &marker_block[offset * n + tile_start..offset * n + tile_start + tile_len];
+            let dst = &mut scratch.a_f64[li * tile_len..(li + 1) * tile_len];
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d = s as f64;
+            }
         }
-        accumulate_upper_tri_gram_tile_f32(&row_slices, tile_len, out_upper);
+        dsyrk_accumulate_tile(
+            &scratch.a_f64[..sub_len * tile_len],
+            sub_len,
+            tile_len,
+            tile_start == 0,
+            &mut scratch.c_f64[..sub_len * sub_len],
+        );
         tile_start += tile_len;
     }
+    extract_upper_tri_from_col_major(&scratch.c_f64[..sub_len * sub_len], sub_len, out_upper);
 }
 
+/// Tiled FP64 BLAS `dsyrk` Gram builder for packed 2-bit blocks (used for blocks containing
+/// missing `01` entries, sample-subsetted queries, or very large `n`).
+#[allow(clippy::too_many_arguments)]
+fn compute_upper_tri_gram_packed_2bit_dsyrk(
+    packed_block: &[u8],
+    bps: usize,
+    row_start: usize,
+    sub_start: usize,
+    sub_len: usize,
+    spec: &Bayes2BitDirectSpec,
+    n: usize,
+    scratch: &mut GramBlockScratch,
+    out_upper: &mut [f64],
+) {
+    let tile_cap = n.min(BLOCK_GRAM_TILE_N);
+    scratch.a_f64.resize(sub_len * tile_cap, 0.0);
+    scratch.c_f64.resize(sub_len * sub_len, 0.0);
+    let mut tile_start = 0usize;
+    while tile_start < n {
+        let tile_len = (n - tile_start).min(BLOCK_GRAM_TILE_N);
+        for li in 0..sub_len {
+            let offset = sub_start + li;
+            let j = row_start + offset;
+            let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
+            let lut = &spec.luts[j];
+            let lut64 = [lut[0] as f64, lut[1] as f64, lut[2] as f64, lut[3] as f64];
+            let dst = &mut scratch.a_f64[li * tile_len..(li + 1) * tile_len];
+            if spec.full_sample_fast {
+                let b0 = tile_start / 4;
+                let full_bytes = tile_len / 4;
+                for b_local in 0..full_bytes {
+                    let byte = row_bytes[b0 + b_local];
+                    let base = b_local * 4;
+                    dst[base] = lut64[(byte & 3) as usize];
+                    dst[base + 1] = lut64[((byte >> 2) & 3) as usize];
+                    dst[base + 2] = lut64[((byte >> 4) & 3) as usize];
+                    dst[base + 3] = lut64[((byte >> 6) & 3) as usize];
+                }
+                let rem_start = full_bytes * 4;
+                if rem_start < tile_len {
+                    let byte = row_bytes[b0 + full_bytes];
+                    for r_local in rem_start..tile_len {
+                        let code = ((byte >> ((r_local & 3) << 1)) & 3) as usize;
+                        dst[r_local] = lut64[code];
+                    }
+                }
+            } else {
+                let s_indices = &spec.sample_indices[tile_start..tile_start + tile_len];
+                for (d, &sample_idx) in dst.iter_mut().zip(s_indices.iter()) {
+                    let byte = row_bytes[sample_idx >> 2];
+                    let code = ((byte >> ((sample_idx & 3) << 1)) & 3) as usize;
+                    *d = lut64[code];
+                }
+            }
+        }
+        dsyrk_accumulate_tile(
+            &scratch.a_f64[..sub_len * tile_len],
+            sub_len,
+            tile_len,
+            tile_start == 0,
+            &mut scratch.c_f64[..sub_len * sub_len],
+        );
+        tile_start += tile_len;
+    }
+    extract_upper_tri_from_col_major(&scratch.c_f64[..sub_len * sub_len], sub_len, out_upper);
+}
+
+/// Exact LUT-preserving 2-bit bitplane popcount Gram kernel (P1.3a-1) with automatic
+/// FP64 BLAS `dsyrk` fallback when missing `01` genotypes, sample subsetting, or huge `n`
+/// are present.
 #[allow(clippy::too_many_arguments)]
 fn compute_upper_tri_gram_from_packed_2bit(
     packed_block: &[u8],
@@ -1083,59 +1279,159 @@ fn compute_upper_tri_gram_from_packed_2bit(
     sub_len: usize,
     spec: &Bayes2BitDirectSpec,
     n: usize,
-    a_buf: &mut Vec<f32>,
+    scratch: &mut GramBlockScratch,
     out_upper: &mut [f64],
-) {
+) -> PackedGramKernelUsed {
     if sub_len <= 1 {
-        return;
+        return PackedGramKernelUsed::Trivial;
     }
-    out_upper.fill(0.0);
-    let tile_cap = n.min(BLOCK_GRAM_TILE_N);
-    a_buf.resize(sub_len * tile_cap, 0.0);
-    let mut tile_start = 0usize;
-    while tile_start < n {
-        let tile_len = (n - tile_start).min(BLOCK_GRAM_TILE_N);
-        for li in 0..sub_len {
-            let offset = sub_start + li;
-            let j = row_start + offset;
-            let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
-            let lut = &spec.luts[j];
-            let dst = &mut a_buf[li * tile_len..(li + 1) * tile_len];
-            if spec.full_sample_fast {
-                let b0 = tile_start / 4;
-                let full_bytes = tile_len / 4;
-                for b_local in 0..full_bytes {
-                    let byte = row_bytes[b0 + b_local];
-                    let base = b_local * 4;
-                    dst[base] = lut[(byte & 3) as usize];
-                    dst[base + 1] = lut[((byte >> 2) & 3) as usize];
-                    dst[base + 2] = lut[((byte >> 4) & 3) as usize];
-                    dst[base + 3] = lut[((byte >> 6) & 3) as usize];
-                }
-                let rem_start = full_bytes * 4;
-                if rem_start < tile_len {
-                    let byte = row_bytes[b0 + full_bytes];
-                    for r_local in rem_start..tile_len {
-                        let code = ((byte >> ((r_local & 3) << 1)) & 3) as usize;
-                        dst[r_local] = lut[code];
-                    }
-                }
-            } else {
-                let s_indices = &spec.sample_indices[tile_start..tile_start + tile_len];
-                for (d, &sample_idx) in dst.iter_mut().zip(s_indices.iter()) {
-                    let byte = row_bytes[sample_idx >> 2];
-                    let code = ((byte >> ((sample_idx & 3) << 1)) & 3) as usize;
-                    *d = lut[code];
-                }
+    let n_words = n.div_ceil(64);
+    if !spec.full_sample_fast {
+        compute_upper_tri_gram_packed_2bit_dsyrk(
+            packed_block,
+            bps,
+            row_start,
+            sub_start,
+            sub_len,
+            spec,
+            n,
+            scratch,
+            out_upper,
+        );
+        return PackedGramKernelUsed::DsyrkSubset;
+    }
+    if n_words > BLOCK_GRAM_POPCNT_MAX_WORDS {
+        compute_upper_tri_gram_packed_2bit_dsyrk(
+            packed_block,
+            bps,
+            row_start,
+            sub_start,
+            sub_len,
+            spec,
+            n,
+            scratch,
+            out_upper,
+        );
+        return PackedGramKernelUsed::DsyrkLargeN;
+    }
+
+    let tail_bits = n & 63;
+    let tail_mask = if tail_bits == 0 {
+        u64::MAX
+    } else {
+        (1u64 << tail_bits) - 1
+    };
+    scratch.is1_u64.resize(sub_len * n_words, 0);
+    scratch.is2_u64.resize(sub_len * n_words, 0);
+    scratch.c0.resize(sub_len, 0.0);
+    scratch.d1.resize(sub_len, 0.0);
+    scratch.d2.resize(sub_len, 0.0);
+    scratch.sum_d.resize(sub_len, 0.0);
+    let mut any_missing = false;
+
+    for li in 0..sub_len {
+        let offset = sub_start + li;
+        let j = row_start + offset;
+        let row_bytes = &packed_block[offset * bps..(offset + 1) * bps];
+        let lut = &spec.luts[j];
+        let v0 = lut[0] as f64;
+        let vd1 = (lut[2] as f64) - v0;
+        let vd2 = (lut[3] as f64) - v0;
+        scratch.c0[li] = v0;
+        scratch.d1[li] = vd1;
+        scratch.d2[li] = vd2;
+        let w1_slice = &mut scratch.is1_u64[li * n_words..(li + 1) * n_words];
+        let w2_slice = &mut scratch.is2_u64[li * n_words..(li + 1) * n_words];
+        let mut cnt1 = 0u64;
+        let mut cnt2 = 0u64;
+        let mut miss_acc = 0u64;
+        for w in 0..n_words {
+            let b_start = w * 16;
+            let b_end = (b_start + 16).min(bps);
+            let mut w1 = 0u64;
+            let mut w2 = 0u64;
+            let mut wm = 0u64;
+            for (k, &byte) in row_bytes[b_start..b_end].iter().enumerate() {
+                let (m1, m2, mm) = BYTE_BITPLANE_LUT[byte as usize];
+                let sh = k * 4;
+                w1 |= (m1 as u64) << sh;
+                w2 |= (m2 as u64) << sh;
+                wm |= (mm as u64) << sh;
             }
+            if w + 1 == n_words {
+                w1 &= tail_mask;
+                w2 &= tail_mask;
+                wm &= tail_mask;
+            }
+            w1_slice[w] = w1;
+            w2_slice[w] = w2;
+            cnt1 += w1.count_ones() as u64;
+            cnt2 += w2.count_ones() as u64;
+            miss_acc |= wm;
         }
-        let mut row_slices: Vec<&[f32]> = Vec::with_capacity(sub_len);
-        for li in 0..sub_len {
-            row_slices.push(&a_buf[li * tile_len..(li + 1) * tile_len]);
+        if miss_acc != 0 {
+            any_missing = true;
+            break;
         }
-        accumulate_upper_tri_gram_tile_f32(&row_slices, tile_len, out_upper);
-        tile_start += tile_len;
+        scratch.sum_d[li] = vd1 * (cnt1 as f64) + vd2 * (cnt2 as f64);
     }
+
+    if any_missing {
+        compute_upper_tri_gram_packed_2bit_dsyrk(
+            packed_block,
+            bps,
+            row_start,
+            sub_start,
+            sub_len,
+            spec,
+            n,
+            scratch,
+            out_upper,
+        );
+        return PackedGramKernelUsed::DsyrkMissing;
+    }
+
+    let nf = n as f64;
+    let mut dst = 0usize;
+    for li in 0..sub_len {
+        let a1 = &scratch.is1_u64[li * n_words..(li + 1) * n_words];
+        let a2 = &scratch.is2_u64[li * n_words..(li + 1) * n_words];
+        let c0i = scratch.c0[li];
+        let d1i = scratch.d1[li];
+        let d2i = scratch.d2[li];
+        let sdi = scratch.sum_d[li];
+        for lk in (li + 1)..sub_len {
+            let b1 = &scratch.is1_u64[lk * n_words..(lk + 1) * n_words];
+            let b2 = &scratch.is2_u64[lk * n_words..(lk + 1) * n_words];
+            let mut n11 = 0u64;
+            let mut n12 = 0u64;
+            let mut n21 = 0u64;
+            let mut n22 = 0u64;
+            for w in 0..n_words {
+                let x1 = a1[w];
+                let x2 = a2[w];
+                let y1 = b1[w];
+                let y2 = b2[w];
+                n11 += (x1 & y1).count_ones() as u64;
+                n12 += (x1 & y2).count_ones() as u64;
+                n21 += (x2 & y1).count_ones() as u64;
+                n22 += (x2 & y2).count_ones() as u64;
+            }
+            let c0k = scratch.c0[lk];
+            let d1k = scratch.d1[lk];
+            let d2k = scratch.d2[lk];
+            let sdk = scratch.sum_d[lk];
+            out_upper[dst] = nf * c0i * c0k
+                + c0i * sdk
+                + c0k * sdi
+                + (d1i * d1k) * (n11 as f64)
+                + (d1i * d2k) * (n12 as f64)
+                + (d2i * d1k) * (n21 as f64)
+                + (d2i * d2k) * (n22 as f64);
+            dst += 1;
+        }
+    }
+    PackedGramKernelUsed::Popcount
 }
 
 fn build_block_gram_cache_with_limit<B: BayesMarkerBackend>(
@@ -1190,6 +1486,9 @@ fn build_block_gram_cache_with_limit<B: BayesMarkerBackend>(
     }
 
     let par_pool: Option<Arc<rayon::ThreadPool>> = backend.thread_pool().cloned();
+    // Keep OpenBLAS single-threaded at process scope so Rayon workers never race on global
+    // OpenBLAS state; macOS Accelerate uses TLS and is guarded inside each worker thread.
+    let _openblas_guard = OpenBlasThreadGuard::enter(1);
 
     if let (Some(m_dense), Some(order)) = (dense_matrix, scan_indices) {
         let num_blocks = p.div_ceil(effective_b);
@@ -1227,22 +1526,28 @@ fn build_block_gram_cache_with_limit<B: BayesMarkerBackend>(
             }
             run_in_pool(par_pool.as_ref(), || {
                 slices.into_par_iter().enumerate().for_each_init(
-                    Vec::<f32>::new,
-                    |a_buf, (blk_idx, out_upper)| {
+                    || {
+                        (
+                            GramBlockScratch::default(),
+                            AccelerateWorkerThreadGuard::enter_single_threaded(),
+                        )
+                    },
+                    |(scratch, _accel_guard), (blk_idx, out_upper)| {
                         let start = blk_idx * effective_b;
                         let end = (start + effective_b).min(p);
                         compute_upper_tri_gram_from_dense_rows(
                             m_dense,
                             n,
                             &order[start..end],
-                            a_buf,
+                            scratch,
                             out_upper,
                         );
                     },
                 );
             });
         } else {
-            let mut a_buf = Vec::new();
+            let _accel_guard = AccelerateWorkerThreadGuard::enter_single_threaded();
+            let mut scratch = GramBlockScratch::default();
             for (blk_idx, chunk) in order.chunks(effective_b).enumerate() {
                 let offset = block_offsets[blk_idx];
                 let elems = upper_tri_len(chunk.len());
@@ -1250,7 +1555,7 @@ fn build_block_gram_cache_with_limit<B: BayesMarkerBackend>(
                     m_dense,
                     n,
                     chunk,
-                    &mut a_buf,
+                    &mut scratch,
                     &mut upper_tri[offset..offset + elems],
                 );
             }
@@ -1269,10 +1574,33 @@ fn build_block_gram_cache_with_limit<B: BayesMarkerBackend>(
             block_offsets,
             block_lens,
             bytes,
+            gram_popcount_blocks: 0,
+            gram_dsyrk_missing_blocks: 0,
+            gram_dsyrk_subset_blocks: 0,
+            gram_dsyrk_large_n_blocks: 0,
         }));
     }
 
     let mut budget_fallback = false;
+    let popcount_blocks = std::sync::atomic::AtomicUsize::new(0);
+    let dsyrk_missing_blocks = std::sync::atomic::AtomicUsize::new(0);
+    let dsyrk_subset_blocks = std::sync::atomic::AtomicUsize::new(0);
+    let dsyrk_large_n_blocks = std::sync::atomic::AtomicUsize::new(0);
+    let record_packed_kernel = |used: PackedGramKernelUsed| match used {
+        PackedGramKernelUsed::Trivial => {}
+        PackedGramKernelUsed::Popcount => {
+            popcount_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        PackedGramKernelUsed::DsyrkMissing => {
+            dsyrk_missing_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        PackedGramKernelUsed::DsyrkSubset => {
+            dsyrk_subset_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        PackedGramKernelUsed::DsyrkLargeN => {
+            dsyrk_large_n_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
     let iter_res = if let Some(spec) = fused_2bit_spec {
         backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
             let chunk_rows = row_end - row_start;
@@ -1338,9 +1666,14 @@ fn build_block_gram_cache_with_limit<B: BayesMarkerBackend>(
                         .into_par_iter()
                         .zip(sub_meta.par_iter())
                         .for_each_init(
-                            Vec::<f32>::new,
-                            |a_buf, (out_upper, &(s_start, s_len, _))| {
-                                compute_upper_tri_gram_from_packed_2bit(
+                            || {
+                                (
+                                    GramBlockScratch::default(),
+                                    AccelerateWorkerThreadGuard::enter_single_threaded(),
+                                )
+                            },
+                            |(scratch, _accel_guard), (out_upper, &(s_start, s_len, _))| {
+                                let used = compute_upper_tri_gram_from_packed_2bit(
                                     packed_block,
                                     bps,
                                     row_start,
@@ -1348,17 +1681,19 @@ fn build_block_gram_cache_with_limit<B: BayesMarkerBackend>(
                                     s_len,
                                     spec,
                                     n,
-                                    a_buf,
+                                    scratch,
                                     out_upper,
                                 );
+                                record_packed_kernel(used);
                             },
                         );
                 });
             } else {
-                let mut a_buf = Vec::new();
+                let _accel_guard = AccelerateWorkerThreadGuard::enter_single_threaded();
+                let mut scratch = GramBlockScratch::default();
                 let mut local_off = 0usize;
                 for &(s_start, s_len, elems) in &sub_meta {
-                    compute_upper_tri_gram_from_packed_2bit(
+                    let used = compute_upper_tri_gram_from_packed_2bit(
                         packed_block,
                         bps,
                         row_start,
@@ -1366,9 +1701,10 @@ fn build_block_gram_cache_with_limit<B: BayesMarkerBackend>(
                         s_len,
                         spec,
                         n,
-                        &mut a_buf,
+                        &mut scratch,
                         &mut chunk_slice[local_off..local_off + elems],
                     );
+                    record_packed_kernel(used);
                     local_off += elems;
                 }
             }
@@ -1439,21 +1775,27 @@ fn build_block_gram_cache_with_limit<B: BayesMarkerBackend>(
                         .into_par_iter()
                         .zip(sub_meta.par_iter())
                         .for_each_init(
-                            Vec::<f32>::new,
-                            |a_buf, (out_upper, &(s_start, s_len, _))| {
+                            || {
+                                (
+                                    GramBlockScratch::default(),
+                                    AccelerateWorkerThreadGuard::enter_single_threaded(),
+                                )
+                            },
+                            |(scratch, _accel_guard), (out_upper, &(s_start, s_len, _))| {
                                 compute_upper_tri_gram_from_block_f32(
                                     marker_block,
                                     n,
                                     s_start,
                                     s_len,
-                                    a_buf,
+                                    scratch,
                                     out_upper,
                                 );
                             },
                         );
                 });
             } else {
-                let mut a_buf = Vec::new();
+                let _accel_guard = AccelerateWorkerThreadGuard::enter_single_threaded();
+                let mut scratch = GramBlockScratch::default();
                 let mut local_off = 0usize;
                 for &(s_start, s_len, elems) in &sub_meta {
                     compute_upper_tri_gram_from_block_f32(
@@ -1461,7 +1803,7 @@ fn build_block_gram_cache_with_limit<B: BayesMarkerBackend>(
                         n,
                         s_start,
                         s_len,
-                        &mut a_buf,
+                        &mut scratch,
                         &mut chunk_slice[local_off..local_off + elems],
                     );
                     local_off += elems;
@@ -1491,6 +1833,10 @@ fn build_block_gram_cache_with_limit<B: BayesMarkerBackend>(
         block_offsets,
         block_lens,
         bytes,
+        gram_popcount_blocks: popcount_blocks.into_inner(),
+        gram_dsyrk_missing_blocks: dsyrk_missing_blocks.into_inner(),
+        gram_dsyrk_subset_blocks: dsyrk_subset_blocks.into_inner(),
+        gram_dsyrk_large_n_blocks: dsyrk_large_n_blocks.into_inner(),
     }))
 }
 
@@ -1709,6 +2055,18 @@ pub fn bayesr_vi_core_impl<B: BayesMarkerBackend>(
         });
     }
     let gram_cache_bytes = block_gram_cache.as_ref().map_or(0, |c| c.bytes);
+    let gram_popcount_blocks = block_gram_cache
+        .as_ref()
+        .map_or(0, |c| c.gram_popcount_blocks);
+    let gram_dsyrk_missing_blocks = block_gram_cache
+        .as_ref()
+        .map_or(0, |c| c.gram_dsyrk_missing_blocks);
+    let gram_dsyrk_subset_blocks = block_gram_cache
+        .as_ref()
+        .map_or(0, |c| c.gram_dsyrk_subset_blocks);
+    let gram_dsyrk_large_n_blocks = block_gram_cache
+        .as_ref()
+        .map_or(0, |c| c.gram_dsyrk_large_n_blocks);
     let mut block_gs_scratch = block_gram_cache
         .as_ref()
         .map(|c| ExactBlockGsScratch::new(c.block_size));
@@ -1950,6 +2308,10 @@ pub fn bayesr_vi_core_impl<B: BayesMarkerBackend>(
         squarem_invalid_proposals,
         squarem_backup_bytes,
         gram_cache_bytes,
+        gram_popcount_blocks,
+        gram_dsyrk_missing_blocks,
+        gram_dsyrk_subset_blocks,
+        gram_dsyrk_large_n_blocks,
         solver: BayesRSolver::Vi,
     })
 }
@@ -3542,6 +3904,18 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
         });
     }
     let gram_cache_bytes = block_gram_cache.as_ref().map_or(0, |c| c.bytes);
+    let gram_popcount_blocks = block_gram_cache
+        .as_ref()
+        .map_or(0, |c| c.gram_popcount_blocks);
+    let gram_dsyrk_missing_blocks = block_gram_cache
+        .as_ref()
+        .map_or(0, |c| c.gram_dsyrk_missing_blocks);
+    let gram_dsyrk_subset_blocks = block_gram_cache
+        .as_ref()
+        .map_or(0, |c| c.gram_dsyrk_subset_blocks);
+    let gram_dsyrk_large_n_blocks = block_gram_cache
+        .as_ref()
+        .map_or(0, |c| c.gram_dsyrk_large_n_blocks);
     let mut block_gs_scratch = block_gram_cache
         .as_ref()
         .map(|c| ExactBlockGsScratch::new(c.block_size));
@@ -4032,6 +4406,10 @@ pub fn bayesr_vi_active_core_impl<B: BayesMarkerBackend>(
         squarem_invalid_proposals,
         squarem_backup_bytes,
         gram_cache_bytes,
+        gram_popcount_blocks,
+        gram_dsyrk_missing_blocks,
+        gram_dsyrk_subset_blocks,
+        gram_dsyrk_large_n_blocks,
         solver: BayesRSolver::ActiveVi,
     })
 }
@@ -4404,6 +4782,16 @@ fn bayesr_vi_result_to_pydict<'py>(
     )?;
     out.set_item("squarem_backup_bytes", result.squarem_backup_bytes)?;
     out.set_item("gram_cache_bytes", result.gram_cache_bytes)?;
+    out.set_item("gram_popcount_blocks", result.gram_popcount_blocks)?;
+    out.set_item(
+        "gram_dsyrk_missing_blocks",
+        result.gram_dsyrk_missing_blocks,
+    )?;
+    out.set_item("gram_dsyrk_subset_blocks", result.gram_dsyrk_subset_blocks)?;
+    out.set_item(
+        "gram_dsyrk_large_n_blocks",
+        result.gram_dsyrk_large_n_blocks,
+    )?;
     out.set_item("solver", result.solver.as_str())?;
     out.set_item("inference_type", "variational_em_approximate")?;
     Ok(out)
@@ -9229,8 +9617,18 @@ mod tests {
                 (res.gram_cache_bytes as f64) / (1024.0 * 1024.0),
             );
             println!(
-                "  verify: backend={:?} conv={:<5} stop={:?} max_db={:.2e} elbo={:.4} drop={:.2e} gebv_r={:.6}",
-                prof.backend, res.converged, res.stop_reason, max_db, res.elbo, res.max_elbo_drop, gebv_r
+                "  verify: backend={:?} conv={:<5} stop={:?} max_db={:.2e} elbo={:.4} drop={:.2e} gebv_r={:.6} gram_blk=(pop={},miss={},sub={},lgn={})",
+                prof.backend,
+                res.converged,
+                res.stop_reason,
+                max_db,
+                res.elbo,
+                res.max_elbo_drop,
+                gebv_r,
+                res.gram_popcount_blocks,
+                res.gram_dsyrk_missing_blocks,
+                res.gram_dsyrk_subset_blocks,
+                res.gram_dsyrk_large_n_blocks
             );
         }
 
@@ -9910,6 +10308,1476 @@ mod tests {
                 let _ = std::fs::remove_file(&bim_path);
                 let _ = std::fs::remove_file(&fam_path);
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "P1.3a-1 CPU Gram precomputation grid benchmark (n=10000, p=100000); run with --release -- --ignored --nocapture"]
+    fn test_22_p13a1_gram_grid_benchmark() {
+        use crate::blas::{
+            cblas_dsyrk_dispatch, AccelerateWorkerThreadGuard, CblasInt, OpenBlasThreadGuard,
+            CBLAS_COL_MAJOR, CBLAS_TRANS, CBLAS_UPPER,
+        };
+
+        fn peak_rss_mib() -> f64 {
+            #[cfg(unix)]
+            unsafe {
+                let mut usage: libc::rusage = std::mem::zeroed();
+                if libc::getrusage(libc::RUSAGE_SELF, &mut usage) == 0 {
+                    #[cfg(target_os = "macos")]
+                    {
+                        return (usage.ru_maxrss as f64) / (1024.0 * 1024.0);
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        return (usage.ru_maxrss as f64) / 1024.0;
+                    }
+                }
+            }
+            0.0
+        }
+
+        fn max_abs_and_rel_err(ref_v: &[f64], test_v: &[f64]) -> (f64, f64) {
+            assert_eq!(ref_v.len(), test_v.len());
+            let mut max_abs = 0.0_f64;
+            let mut max_rel = 0.0_f64;
+            for (&a, &b) in ref_v.iter().zip(test_v.iter()) {
+                assert!(a.is_finite() && b.is_finite(), "non-finite Gram entry");
+                let d = (a - b).abs();
+                let rel = d / a.abs().max(1.0);
+                if d > max_abs {
+                    max_abs = d;
+                }
+                if rel > max_rel {
+                    max_rel = rel;
+                }
+            }
+            (max_abs, max_rel)
+        }
+
+        fn decode_2bit_tile_f32(
+            packed: &[u8],
+            bps: usize,
+            row_start: usize,
+            sub_len: usize,
+            luts: &[[f32; 4]],
+            tile_start: usize,
+            tile_len: usize,
+            a_buf: &mut [f32],
+        ) {
+            let b0 = tile_start / 4;
+            let full_bytes = tile_len / 4;
+            let rem_start = full_bytes * 4;
+            for li in 0..sub_len {
+                let j = row_start + li;
+                let row_bytes = &packed[j * bps..(j + 1) * bps];
+                let lut = &luts[j];
+                let dst = &mut a_buf[li * tile_len..(li + 1) * tile_len];
+                for b_local in 0..full_bytes {
+                    let byte = row_bytes[b0 + b_local];
+                    let base = b_local * 4;
+                    dst[base] = lut[(byte & 3) as usize];
+                    dst[base + 1] = lut[((byte >> 2) & 3) as usize];
+                    dst[base + 2] = lut[((byte >> 4) & 3) as usize];
+                    dst[base + 3] = lut[((byte >> 6) & 3) as usize];
+                }
+                if rem_start < tile_len {
+                    let byte = row_bytes[b0 + full_bytes];
+                    for r_local in rem_start..tile_len {
+                        let code = ((byte >> ((r_local & 3) << 1)) & 3) as usize;
+                        dst[r_local] = lut[code];
+                    }
+                }
+            }
+        }
+
+        fn decode_2bit_tile_f64(
+            packed: &[u8],
+            bps: usize,
+            row_start: usize,
+            sub_len: usize,
+            luts: &[[f32; 4]],
+            tile_start: usize,
+            tile_len: usize,
+            a_buf: &mut [f64],
+        ) {
+            let b0 = tile_start / 4;
+            let full_bytes = tile_len / 4;
+            let rem_start = full_bytes * 4;
+            for li in 0..sub_len {
+                let j = row_start + li;
+                let row_bytes = &packed[j * bps..(j + 1) * bps];
+                let lut = &luts[j];
+                let lut64 = [lut[0] as f64, lut[1] as f64, lut[2] as f64, lut[3] as f64];
+                let dst = &mut a_buf[li * tile_len..(li + 1) * tile_len];
+                for b_local in 0..full_bytes {
+                    let byte = row_bytes[b0 + b_local];
+                    let base = b_local * 4;
+                    dst[base] = lut64[(byte & 3) as usize];
+                    dst[base + 1] = lut64[((byte >> 2) & 3) as usize];
+                    dst[base + 2] = lut64[((byte >> 4) & 3) as usize];
+                    dst[base + 3] = lut64[((byte >> 6) & 3) as usize];
+                }
+                if rem_start < tile_len {
+                    let byte = row_bytes[b0 + full_bytes];
+                    for r_local in rem_start..tile_len {
+                        let code = ((byte >> ((r_local & 3) << 1)) & 3) as usize;
+                        dst[r_local] = lut64[code];
+                    }
+                }
+            }
+        }
+
+        // Kernel 1 (P0): Current baseline 1x4 f32->f64 tiled kernel.
+        fn gram_block_base_f32(
+            packed: &[u8],
+            bps: usize,
+            row_start: usize,
+            sub_len: usize,
+            luts: &[[f32; 4]],
+            n: usize,
+            tile_n: usize,
+            a_buf: &mut Vec<f32>,
+            out_upper: &mut [f64],
+        ) {
+            out_upper.fill(0.0);
+            let tile_cap = n.min(tile_n);
+            a_buf.resize(sub_len * tile_cap, 0.0);
+            let mut tile_start = 0usize;
+            while tile_start < n {
+                let tile_len = (n - tile_start).min(tile_n);
+                decode_2bit_tile_f32(
+                    packed,
+                    bps,
+                    row_start,
+                    sub_len,
+                    luts,
+                    tile_start,
+                    tile_len,
+                    &mut a_buf[..sub_len * tile_len],
+                );
+                let mut row_slices: Vec<&[f32]> = Vec::with_capacity(sub_len);
+                for li in 0..sub_len {
+                    row_slices.push(&a_buf[li * tile_len..(li + 1) * tile_len]);
+                }
+                accumulate_upper_tri_gram_tile_f32(&row_slices, tile_len, out_upper);
+                tile_start += tile_len;
+            }
+        }
+
+        // Kernel 2 (P1a): FP64 NEON 4x4 register-blocked micro-kernel (with scalar fallback).
+        #[inline]
+        fn accumulate_upper_tri_f64_4x4(
+            a_f64: &[f64],
+            b: usize,
+            tile_len: usize,
+            out_upper: &mut [f64],
+        ) {
+            let mut row_offsets = [0usize; 512];
+            assert!(b <= 512);
+            let mut off = 0usize;
+            for i in 0..b {
+                row_offsets[i] = off;
+                off += b - 1 - i;
+            }
+            let mut i = 0usize;
+            while i + 4 <= b {
+                // 4x4 diagonal upper-triangle (6 pairs)
+                for ii in i..i + 4 {
+                    let ri = &a_f64[ii * tile_len..(ii + 1) * tile_len];
+                    let base = row_offsets[ii];
+                    for kk in (ii + 1)..(i + 4) {
+                        let rk = &a_f64[kk * tile_len..(kk + 1) * tile_len];
+                        let mut s = 0.0_f64;
+                        for s_idx in 0..tile_len {
+                            s += ri[s_idx] * rk[s_idx];
+                        }
+                        out_upper[base + (kk - ii - 1)] += s;
+                    }
+                }
+                let r_i0 = &a_f64[i * tile_len..(i + 1) * tile_len];
+                let r_i1 = &a_f64[(i + 1) * tile_len..(i + 2) * tile_len];
+                let r_i2 = &a_f64[(i + 2) * tile_len..(i + 3) * tile_len];
+                let r_i3 = &a_f64[(i + 3) * tile_len..(i + 4) * tile_len];
+
+                let mut k = i + 4;
+                while k + 4 <= b {
+                    let r_k0 = &a_f64[k * tile_len..(k + 1) * tile_len];
+                    let r_k1 = &a_f64[(k + 1) * tile_len..(k + 2) * tile_len];
+                    let r_k2 = &a_f64[(k + 2) * tile_len..(k + 3) * tile_len];
+                    let r_k3 = &a_f64[(k + 3) * tile_len..(k + 4) * tile_len];
+
+                    let mut c = [[0.0_f64; 4]; 4];
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        use std::arch::aarch64::{vaddvq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64};
+                        let mut c00 = vdupq_n_f64(0.0);
+                        let mut c01 = vdupq_n_f64(0.0);
+                        let mut c02 = vdupq_n_f64(0.0);
+                        let mut c03 = vdupq_n_f64(0.0);
+                        let mut c10 = vdupq_n_f64(0.0);
+                        let mut c11 = vdupq_n_f64(0.0);
+                        let mut c12 = vdupq_n_f64(0.0);
+                        let mut c13 = vdupq_n_f64(0.0);
+                        let mut c20 = vdupq_n_f64(0.0);
+                        let mut c21 = vdupq_n_f64(0.0);
+                        let mut c22 = vdupq_n_f64(0.0);
+                        let mut c23 = vdupq_n_f64(0.0);
+                        let mut c30 = vdupq_n_f64(0.0);
+                        let mut c31 = vdupq_n_f64(0.0);
+                        let mut c32 = vdupq_n_f64(0.0);
+                        let mut c33 = vdupq_n_f64(0.0);
+
+                        let simd_len = tile_len & !1;
+                        let mut s_idx = 0usize;
+                        while s_idx < simd_len {
+                            let a0 = vld1q_f64(r_i0.as_ptr().add(s_idx));
+                            let a1 = vld1q_f64(r_i1.as_ptr().add(s_idx));
+                            let a2 = vld1q_f64(r_i2.as_ptr().add(s_idx));
+                            let a3 = vld1q_f64(r_i3.as_ptr().add(s_idx));
+                            let b0 = vld1q_f64(r_k0.as_ptr().add(s_idx));
+                            let b1 = vld1q_f64(r_k1.as_ptr().add(s_idx));
+                            let b2 = vld1q_f64(r_k2.as_ptr().add(s_idx));
+                            let b3 = vld1q_f64(r_k3.as_ptr().add(s_idx));
+
+                            c00 = vfmaq_f64(c00, a0, b0);
+                            c01 = vfmaq_f64(c01, a0, b1);
+                            c02 = vfmaq_f64(c02, a0, b2);
+                            c03 = vfmaq_f64(c03, a0, b3);
+                            c10 = vfmaq_f64(c10, a1, b0);
+                            c11 = vfmaq_f64(c11, a1, b1);
+                            c12 = vfmaq_f64(c12, a1, b2);
+                            c13 = vfmaq_f64(c13, a1, b3);
+                            c20 = vfmaq_f64(c20, a2, b0);
+                            c21 = vfmaq_f64(c21, a2, b1);
+                            c22 = vfmaq_f64(c22, a2, b2);
+                            c23 = vfmaq_f64(c23, a2, b3);
+                            c30 = vfmaq_f64(c30, a3, b0);
+                            c31 = vfmaq_f64(c31, a3, b1);
+                            c32 = vfmaq_f64(c32, a3, b2);
+                            c33 = vfmaq_f64(c33, a3, b3);
+                            s_idx += 2;
+                        }
+                        c[0][0] = vaddvq_f64(c00);
+                        c[0][1] = vaddvq_f64(c01);
+                        c[0][2] = vaddvq_f64(c02);
+                        c[0][3] = vaddvq_f64(c03);
+                        c[1][0] = vaddvq_f64(c10);
+                        c[1][1] = vaddvq_f64(c11);
+                        c[1][2] = vaddvq_f64(c12);
+                        c[1][3] = vaddvq_f64(c13);
+                        c[2][0] = vaddvq_f64(c20);
+                        c[2][1] = vaddvq_f64(c21);
+                        c[2][2] = vaddvq_f64(c22);
+                        c[2][3] = vaddvq_f64(c23);
+                        c[3][0] = vaddvq_f64(c30);
+                        c[3][1] = vaddvq_f64(c31);
+                        c[3][2] = vaddvq_f64(c32);
+                        c[3][3] = vaddvq_f64(c33);
+                        if simd_len < tile_len {
+                            let s = simd_len;
+                            let a = [r_i0[s], r_i1[s], r_i2[s], r_i3[s]];
+                            let bv = [r_k0[s], r_k1[s], r_k2[s], r_k3[s]];
+                            for r in 0..4 {
+                                for col in 0..4 {
+                                    c[r][col] += a[r] * bv[col];
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        for s in 0..tile_len {
+                            let a = [r_i0[s], r_i1[s], r_i2[s], r_i3[s]];
+                            let bv = [r_k0[s], r_k1[s], r_k2[s], r_k3[s]];
+                            for r in 0..4 {
+                                for col in 0..4 {
+                                    c[r][col] += a[r] * bv[col];
+                                }
+                            }
+                        }
+                    }
+
+                    for r in 0..4 {
+                        let base = row_offsets[i + r] + (k - (i + r) - 1);
+                        out_upper[base] += c[r][0];
+                        out_upper[base + 1] += c[r][1];
+                        out_upper[base + 2] += c[r][2];
+                        out_upper[base + 3] += c[r][3];
+                    }
+                    k += 4;
+                }
+                while k < b {
+                    let rk = &a_f64[k * tile_len..(k + 1) * tile_len];
+                    let mut s0 = 0.0_f64;
+                    let mut s1 = 0.0_f64;
+                    let mut s2 = 0.0_f64;
+                    let mut s3 = 0.0_f64;
+                    for s_idx in 0..tile_len {
+                        let bk = rk[s_idx];
+                        s0 += r_i0[s_idx] * bk;
+                        s1 += r_i1[s_idx] * bk;
+                        s2 += r_i2[s_idx] * bk;
+                        s3 += r_i3[s_idx] * bk;
+                    }
+                    out_upper[row_offsets[i] + (k - i - 1)] += s0;
+                    out_upper[row_offsets[i + 1] + (k - (i + 1) - 1)] += s1;
+                    out_upper[row_offsets[i + 2] + (k - (i + 2) - 1)] += s2;
+                    out_upper[row_offsets[i + 3] + (k - (i + 3) - 1)] += s3;
+                    k += 1;
+                }
+                i += 4;
+            }
+            while i < b {
+                let ri = &a_f64[i * tile_len..(i + 1) * tile_len];
+                let base = row_offsets[i];
+                for k in (i + 1)..b {
+                    let rk = &a_f64[k * tile_len..(k + 1) * tile_len];
+                    let mut s = 0.0_f64;
+                    for s_idx in 0..tile_len {
+                        s += ri[s_idx] * rk[s_idx];
+                    }
+                    out_upper[base + (k - i - 1)] += s;
+                }
+                i += 1;
+            }
+        }
+
+        fn gram_block_neon_f64(
+            packed: &[u8],
+            bps: usize,
+            row_start: usize,
+            sub_len: usize,
+            luts: &[[f32; 4]],
+            n: usize,
+            tile_n: usize,
+            a_buf: &mut Vec<f64>,
+            out_upper: &mut [f64],
+        ) {
+            out_upper.fill(0.0);
+            let tile_cap = n.min(tile_n);
+            a_buf.resize(sub_len * tile_cap, 0.0);
+            let mut tile_start = 0usize;
+            while tile_start < n {
+                let tile_len = (n - tile_start).min(tile_n);
+                decode_2bit_tile_f64(
+                    packed,
+                    bps,
+                    row_start,
+                    sub_len,
+                    luts,
+                    tile_start,
+                    tile_len,
+                    &mut a_buf[..sub_len * tile_len],
+                );
+                accumulate_upper_tri_f64_4x4(
+                    &a_buf[..sub_len * tile_len],
+                    sub_len,
+                    tile_len,
+                    out_upper,
+                );
+                tile_start += tile_len;
+            }
+        }
+
+        // Kernel 3 (P1b): FP64 BLAS dsyrk (caller must hold BlasThreadGuard::enter(1)).
+        fn gram_block_blas_dsyrk(
+            packed: &[u8],
+            bps: usize,
+            row_start: usize,
+            sub_len: usize,
+            luts: &[[f32; 4]],
+            n: usize,
+            tile_n: usize,
+            a_buf: &mut Vec<f64>,
+            c_buf: &mut Vec<f64>,
+            out_upper: &mut [f64],
+        ) {
+            if sub_len <= 1 {
+                return;
+            }
+            let tile_cap = n.min(tile_n);
+            a_buf.resize(sub_len * tile_cap, 0.0);
+            c_buf.resize(sub_len * sub_len, 0.0);
+            let mut tile_start = 0usize;
+            while tile_start < n {
+                let tile_len = (n - tile_start).min(tile_n);
+                decode_2bit_tile_f64(
+                    packed,
+                    bps,
+                    row_start,
+                    sub_len,
+                    luts,
+                    tile_start,
+                    tile_len,
+                    &mut a_buf[..sub_len * tile_len],
+                );
+                let beta = if tile_start == 0 { 0.0 } else { 1.0 };
+                unsafe {
+                    cblas_dsyrk_dispatch(
+                        CBLAS_COL_MAJOR,
+                        CBLAS_UPPER,
+                        CBLAS_TRANS,
+                        sub_len as CblasInt,
+                        tile_len as CblasInt,
+                        1.0,
+                        a_buf.as_ptr(),
+                        tile_len as CblasInt,
+                        beta,
+                        c_buf.as_mut_ptr(),
+                        sub_len as CblasInt,
+                    );
+                }
+                tile_start += tile_len;
+            }
+            let mut dst = 0usize;
+            for li in 0..sub_len {
+                for lk in (li + 1)..sub_len {
+                    out_upper[dst] = c_buf[lk * sub_len + li];
+                    dst += 1;
+                }
+            }
+        }
+
+        // Kernel 4 (P2): Exact LUT-preserving 2-bit bitplane popcount Gram.
+        fn build_byte_bitplane_lut() -> [(u8, u8, u8); 256] {
+            let mut tbl = [(0u8, 0u8, 0u8); 256];
+            for b in 0..256usize {
+                let mut m1 = 0u8;
+                let mut m2 = 0u8;
+                let mut mm = 0u8;
+                for lane in 0..4 {
+                    match (b >> (lane << 1)) & 3 {
+                        1 => mm |= 1u8 << lane,
+                        2 => m1 |= 1u8 << lane,
+                        3 => m2 |= 1u8 << lane,
+                        _ => {}
+                    }
+                }
+                tbl[b] = (m1, m2, mm);
+            }
+            tbl
+        }
+
+        fn gram_block_popcnt_2bit(
+            packed: &[u8],
+            bps: usize,
+            row_start: usize,
+            sub_len: usize,
+            luts: &[[f32; 4]],
+            n: usize,
+            byte_lut: &[(u8, u8, u8); 256],
+            is1_buf: &mut Vec<u64>,
+            is2_buf: &mut Vec<u64>,
+            a_fb: &mut Vec<f64>,
+            c_fb: &mut Vec<f64>,
+            out_upper: &mut [f64],
+        ) {
+            if sub_len <= 1 {
+                return;
+            }
+            let n_words = n.div_ceil(64);
+            let tail_bits = n & 63;
+            let tail_mask = if tail_bits == 0 {
+                u64::MAX
+            } else {
+                (1u64 << tail_bits) - 1
+            };
+            is1_buf.resize(sub_len * n_words, 0);
+            is2_buf.resize(sub_len * n_words, 0);
+            let mut c0 = [0.0_f64; 512];
+            let mut d1 = [0.0_f64; 512];
+            let mut d2 = [0.0_f64; 512];
+            let mut sum_d = [0.0_f64; 512];
+            assert!(sub_len <= 512);
+            let mut any_missing = false;
+
+            for li in 0..sub_len {
+                let j = row_start + li;
+                let row_bytes = &packed[j * bps..(j + 1) * bps];
+                let lut = &luts[j];
+                let v0 = lut[0] as f64;
+                let vd1 = (lut[2] as f64) - v0;
+                let vd2 = (lut[3] as f64) - v0;
+                c0[li] = v0;
+                d1[li] = vd1;
+                d2[li] = vd2;
+                let w1_slice = &mut is1_buf[li * n_words..(li + 1) * n_words];
+                let w2_slice = &mut is2_buf[li * n_words..(li + 1) * n_words];
+                let mut cnt1 = 0u32;
+                let mut cnt2 = 0u32;
+                let mut miss_acc = 0u64;
+                for w in 0..n_words {
+                    let b_start = w * 16;
+                    let b_end = (b_start + 16).min(bps);
+                    let mut w1 = 0u64;
+                    let mut w2 = 0u64;
+                    let mut wm = 0u64;
+                    for (k, &byte) in row_bytes[b_start..b_end].iter().enumerate() {
+                        let (m1, m2, mm) = byte_lut[byte as usize];
+                        let sh = k * 4;
+                        w1 |= (m1 as u64) << sh;
+                        w2 |= (m2 as u64) << sh;
+                        wm |= (mm as u64) << sh;
+                    }
+                    if w + 1 == n_words {
+                        w1 &= tail_mask;
+                        w2 &= tail_mask;
+                        wm &= tail_mask;
+                    }
+                    w1_slice[w] = w1;
+                    w2_slice[w] = w2;
+                    cnt1 += w1.count_ones();
+                    cnt2 += w2.count_ones();
+                    miss_acc |= wm;
+                }
+                if miss_acc != 0 {
+                    any_missing = true;
+                    break;
+                }
+                sum_d[li] = vd1 * (cnt1 as f64) + vd2 * (cnt2 as f64);
+            }
+
+            if any_missing {
+                gram_block_blas_dsyrk(
+                    packed, bps, row_start, sub_len, luts, n, 2048, a_fb, c_fb, out_upper,
+                );
+                return;
+            }
+
+            let nf = n as f64;
+            let mut dst = 0usize;
+            for li in 0..sub_len {
+                let a1 = &is1_buf[li * n_words..(li + 1) * n_words];
+                let a2 = &is2_buf[li * n_words..(li + 1) * n_words];
+                let c0i = c0[li];
+                let d1i = d1[li];
+                let d2i = d2[li];
+                let sdi = sum_d[li];
+                for lk in (li + 1)..sub_len {
+                    let b1 = &is1_buf[lk * n_words..(lk + 1) * n_words];
+                    let b2 = &is2_buf[lk * n_words..(lk + 1) * n_words];
+                    let mut n11 = 0u32;
+                    let mut n12 = 0u32;
+                    let mut n21 = 0u32;
+                    let mut n22 = 0u32;
+                    for w in 0..n_words {
+                        let x1 = a1[w];
+                        let x2 = a2[w];
+                        let y1 = b1[w];
+                        let y2 = b2[w];
+                        n11 += (x1 & y1).count_ones();
+                        n12 += (x1 & y2).count_ones();
+                        n21 += (x2 & y1).count_ones();
+                        n22 += (x2 & y2).count_ones();
+                    }
+                    let c0k = c0[lk];
+                    let d1k = d1[lk];
+                    let d2k = d2[lk];
+                    let sdk = sum_d[lk];
+                    out_upper[dst] = nf * c0i * c0k
+                        + c0i * sdk
+                        + c0k * sdi
+                        + (d1i * d1k) * (n11 as f64)
+                        + (d1i * d2k) * (n12 as f64)
+                        + (d2i * d1k) * (n21 as f64)
+                        + (d2i * d2k) * (n22 as f64);
+                    dst += 1;
+                }
+            }
+        }
+
+        // Generate n=10000, p=100000 fixture matching bayes.rs row_flip=false contract.
+        let (n, p, repeats) = (10_000usize, 100_000usize, 3usize);
+        let bps = n.div_ceil(4);
+        let mut packed = vec![0u8; p * bps];
+        let row_flip = vec![false; p];
+        let mut row_mean = vec![0.0_f32; p];
+        let mut row_inv_sd = vec![0.0_f32; p];
+        packed
+            .par_chunks_mut(bps)
+            .zip(row_mean.par_iter_mut().zip(row_inv_sd.par_iter_mut()))
+            .enumerate()
+            .for_each(|(j, (row_bytes, (mean_out, inv_sd_out)))| {
+                let mut s = 2026u64.wrapping_add((j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let mut sum = 0.0_f64;
+                let mut sum2 = 0.0_f64;
+                for b in 0..bps {
+                    let mut byte = 0u8;
+                    let base = b * 4;
+                    let lim = (n - base).min(4);
+                    for lane in 0..lim {
+                        s ^= s << 13;
+                        s ^= s >> 7;
+                        s ^= s << 17;
+                        let u = (s & 0xFFFF) as f64 / 65536.0;
+                        let (code, dose) = if u < 0.49 {
+                            (0u8, 0.0_f64)
+                        } else if u < 0.91 {
+                            (2u8, 1.0_f64)
+                        } else {
+                            (3u8, 2.0_f64)
+                        };
+                        byte |= code << (lane << 1);
+                        sum += dose;
+                        sum2 += dose * dose;
+                    }
+                    row_bytes[b] = byte;
+                }
+                let mean = sum / (n as f64);
+                let var = (sum2 / (n as f64) - mean * mean).max(0.0);
+                *mean_out = mean as f32;
+                *inv_sd_out = if var > 1e-12 {
+                    (1.0 / var.sqrt()) as f32
+                } else {
+                    0.0
+                };
+            });
+        let luts: Vec<[f32; 4]> = (0..p)
+            .map(|j| crate::bayes::bayes_2bit_value_lut(row_flip[j], row_mean[j], row_inv_sd[j]))
+            .collect();
+        let sample_idx: Vec<usize> = (0..n).collect();
+        let byte_lut = build_byte_bitplane_lut();
+
+        // Measure current init cost once for reference.
+        let t_init = std::time::Instant::now();
+        {
+            let mut src = BayesPackedSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp: bps,
+            };
+            let mut backend = PackedBayesBackend::new(
+                &mut src,
+                n,
+                p,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                None,
+                &sample_idx,
+                None,
+                None,
+            )
+            .expect("backend");
+            let spec = backend.fused_2bit_spec().expect("2bit spec");
+            let (_x2_tmp, _mx_tmp) =
+                compute_x2_mean_x_2bit(&mut backend, &spec, n, p).expect("init");
+        }
+        let init_ms = t_init.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "=== P1.3a-1 CPU Gram Precomputation Grid (n={n}, p={p}, repeats={repeats}, init={init_ms:.1}ms, RSS={:.1}MiB) ===",
+            peak_rss_mib()
+        );
+
+        let pools: Vec<(usize, Arc<rayon::ThreadPool>)> = [1usize, 4, 8]
+            .into_iter()
+            .map(|t| {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(t)
+                    .build()
+                    .expect("build pool");
+                (t, Arc::new(pool))
+            })
+            .collect();
+        let get_pool = |t: usize| -> &Arc<rayon::ThreadPool> {
+            &pools.iter().find(|(nt, _)| *nt == t).expect("pool").1
+        };
+
+        #[derive(Clone, Copy)]
+        enum GramKernel {
+            BaseF32,
+            NeonF64,
+            BlasDsyrk,
+            Popcnt2Bit,
+        }
+
+        let run_gram = |kernel: GramKernel,
+                        b_size: usize,
+                        tile_n: usize,
+                        threads: usize,
+                        out_upper: &mut Vec<f64>|
+         -> f64 {
+            let num_blocks = p.div_ceil(b_size);
+            let mut total_elems = 0usize;
+            let mut block_lens = Vec::with_capacity(num_blocks);
+            for blk in 0..num_blocks {
+                let start = blk * b_size;
+                let len = (p - start).min(b_size);
+                block_lens.push(len);
+                total_elems += upper_tri_len(len);
+            }
+            out_upper.resize(total_elems, 0.0);
+            let mut slices: Vec<&mut [f64]> = Vec::with_capacity(num_blocks);
+            let mut rest = out_upper.as_mut_slice();
+            for &len in &block_lens {
+                let (head, tail) = rest.split_at_mut(upper_tri_len(len));
+                slices.push(head);
+                rest = tail;
+            }
+            let pool = get_pool(threads);
+            let _openblas_guard = matches!(kernel, GramKernel::BlasDsyrk | GramKernel::Popcnt2Bit)
+                .then(|| OpenBlasThreadGuard::enter(1));
+            let t0 = std::time::Instant::now();
+            pool.install(|| match kernel {
+                GramKernel::BaseF32 => {
+                    slices.into_par_iter().enumerate().for_each_init(
+                        Vec::<f32>::new,
+                        |a_buf, (blk, dst)| {
+                            let start = blk * b_size;
+                            let len = block_lens[blk];
+                            gram_block_base_f32(
+                                &packed, bps, start, len, &luts, n, tile_n, a_buf, dst,
+                            );
+                        },
+                    );
+                }
+                GramKernel::NeonF64 => {
+                    slices.into_par_iter().enumerate().for_each_init(
+                        Vec::<f64>::new,
+                        |a_buf, (blk, dst)| {
+                            let start = blk * b_size;
+                            let len = block_lens[blk];
+                            gram_block_neon_f64(
+                                &packed, bps, start, len, &luts, n, tile_n, a_buf, dst,
+                            );
+                        },
+                    );
+                }
+                GramKernel::BlasDsyrk => {
+                    slices.into_par_iter().enumerate().for_each_init(
+                        || {
+                            (
+                                Vec::<f64>::new(),
+                                Vec::<f64>::new(),
+                                AccelerateWorkerThreadGuard::enter_single_threaded(),
+                            )
+                        },
+                        |(a_buf, c_buf, _accel_guard), (blk, dst)| {
+                            let start = blk * b_size;
+                            let len = block_lens[blk];
+                            gram_block_blas_dsyrk(
+                                &packed, bps, start, len, &luts, n, tile_n, a_buf, c_buf, dst,
+                            );
+                        },
+                    );
+                }
+                GramKernel::Popcnt2Bit => {
+                    slices.into_par_iter().enumerate().for_each_init(
+                        || {
+                            (
+                                Vec::<u64>::new(),
+                                Vec::<u64>::new(),
+                                Vec::<f64>::new(),
+                                Vec::<f64>::new(),
+                                AccelerateWorkerThreadGuard::enter_single_threaded(),
+                            )
+                        },
+                        |(is1, is2, a_fb, c_fb, _accel_guard), (blk, dst)| {
+                            let start = blk * b_size;
+                            let len = block_lens[blk];
+                            gram_block_popcnt_2bit(
+                                &packed, bps, start, len, &luts, n, &byte_lut, is1, is2, a_fb,
+                                c_fb, dst,
+                            );
+                        },
+                    );
+                }
+            });
+            t0.elapsed().as_secs_f64() * 1e3
+        };
+
+        for &b_size in &[64usize, 128, 256] {
+            let mut ref_upper = Vec::new();
+            let _ = run_gram(GramKernel::BaseF32, b_size, 2048, 8, &mut ref_upper);
+            let total_pairs = ref_upper.len() as f64;
+            let total_gflops = total_pairs * 2.0 * (n as f64) / 1e9;
+            println!(
+                "\n--- B={b_size} (upper_elems={}, work={total_gflops:.2} GFLOP) ---",
+                ref_upper.len()
+            );
+            let mut buf = Vec::new();
+            let mut bench = |label: &str, kernel: GramKernel, tile_n: usize, threads: usize| {
+                let mut times = Vec::with_capacity(repeats);
+                for _ in 0..repeats {
+                    times.push(run_gram(kernel, b_size, tile_n, threads, &mut buf));
+                }
+                times.sort_by(|a, b| a.total_cmp(b));
+                let med_ms = times[repeats / 2];
+                let min_ms = times[0];
+                let gflops = total_gflops / (med_ms / 1e3);
+                let (max_abs, max_rel) = max_abs_and_rel_err(&ref_upper, &buf);
+                let gram_buf_mib =
+                    (buf.capacity() * std::mem::size_of::<f64>()) as f64 / (1024.0 * 1024.0);
+                let per_worker_scratch_bytes = match kernel {
+                    GramKernel::BaseF32 => b_size * n.min(tile_n) * std::mem::size_of::<f32>(),
+                    GramKernel::NeonF64 => b_size * n.min(tile_n) * std::mem::size_of::<f64>(),
+                    GramKernel::BlasDsyrk => {
+                        (b_size * n.min(tile_n) + b_size * b_size) * std::mem::size_of::<f64>()
+                    }
+                    GramKernel::Popcnt2Bit => {
+                        2 * b_size * n.div_ceil(64) * std::mem::size_of::<u64>()
+                    }
+                };
+                let scratch_mib = (threads * per_worker_scratch_bytes) as f64 / (1024.0 * 1024.0);
+                let rate_unit = match kernel {
+                    GramKernel::Popcnt2Bit => "equiv_GFLOPS",
+                    _ => "GFLOPS      ",
+                };
+                println!(
+                    "{label:<22} | T={threads} tile={tile_n:5} | med={med_ms:7.1}ms min={min_ms:7.1}ms | {gflops:6.1} {rate_unit} | abs={max_abs:.2e} rel={max_rel:.2e} | gram_buf={gram_buf_mib:5.1}MiB scratch={scratch_mib:5.2}MiB proc_peak_rss={:5.1}MiB",
+                    peak_rss_mib()
+                );
+                assert!(
+                    max_abs < 1e-9 && max_rel < 1e-9,
+                    "{label} B={b_size} tile={tile_n} T={threads}: abs={max_abs:.3e} rel={max_rel:.3e}"
+                );
+            };
+
+            // P0: baseline TILE_N grid at T=8 (+ T=1,4 for primary B=128).
+            for &tile_n in &[256usize, 512, 1024, 2048] {
+                bench("P0_base_f32_1x4", GramKernel::BaseF32, tile_n, 8);
+            }
+            if b_size == 128 {
+                for &tile_n in &[256usize, 512, 1024, 2048] {
+                    bench("P0_base_f32_1x4", GramKernel::BaseF32, tile_n, 4);
+                }
+                bench("P0_base_f32_1x4", GramKernel::BaseF32, 512, 1);
+                bench("P0_base_f32_1x4", GramKernel::BaseF32, 2048, 1);
+            }
+
+            // P1a: FP64 NEON 4x4 register-blocked kernel.
+            for &tile_n in &[256usize, 512, 1024] {
+                bench("P1a_neon_f64_4x4", GramKernel::NeonF64, tile_n, 8);
+            }
+            if b_size == 128 {
+                bench("P1a_neon_f64_4x4", GramKernel::NeonF64, 512, 4);
+                bench("P1a_neon_f64_4x4", GramKernel::NeonF64, 512, 1);
+            }
+
+            // P1b: BLAS dsyrk (single-threaded BLAS inside Rayon).
+            for &tile_n in &[512usize, 1024, 2048, 10_000] {
+                bench("P1b_blas_dsyrk", GramKernel::BlasDsyrk, tile_n, 8);
+            }
+            if b_size == 128 {
+                bench("P1b_blas_dsyrk", GramKernel::BlasDsyrk, 1024, 4);
+                bench("P1b_blas_dsyrk", GramKernel::BlasDsyrk, 10_000, 4);
+                bench("P1b_blas_dsyrk", GramKernel::BlasDsyrk, 1024, 1);
+                bench("P1b_blas_dsyrk", GramKernel::BlasDsyrk, 10_000, 1);
+            }
+
+            // P2: Exact 2-bit popcount bitplane Gram.
+            for &threads in &[1usize, 4, 8] {
+                bench("P2_popcnt_2bit", GramKernel::Popcnt2Bit, n, threads);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 23 (P1.3a-1): Production Gram kernel edge-case parity against P0 ref
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_23_p13a1_gram_kernel_edge_case_parity() {
+        let _openblas_guard = OpenBlasThreadGuard::enter(1);
+        let _accel_guard = AccelerateWorkerThreadGuard::enter_single_threaded();
+
+        // Helper: compute exact reference upper-triangular Gram from decoded f32 rows.
+        fn ref_upper_gram(decoded: &[f32], n: usize, indices: &[usize]) -> Vec<f64> {
+            let b = indices.len();
+            let mut out = vec![0.0_f64; upper_tri_len(b)];
+            let rows: Vec<&[f32]> = indices
+                .iter()
+                .map(|&j| &decoded[j * n..(j + 1) * n])
+                .collect();
+            accumulate_upper_tri_gram_tile_f32(&rows, n, &mut out);
+            out
+        }
+
+        fn assert_gram_parity(label: &str, got: &[f64], expected: &[f64], tol: f64) {
+            assert_eq!(got.len(), expected.len(), "{label}: length mismatch");
+            let mut max_abs = 0.0_f64;
+            for (idx, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    g.is_finite() && e.is_finite(),
+                    "{label}: non-finite at idx {idx}: got={g}, exp={e}"
+                );
+                max_abs = max_abs.max((g - e).abs());
+            }
+            assert!(
+                max_abs < tol,
+                "{label}: max_abs={max_abs:.3e} >= tol={tol:.3e}"
+            );
+        }
+
+        // Case A: n = 131 (non-multiple of 4 & 64), n = 64 (exact 64-bit word boundary),
+        // and n = 1283 (> BLOCK_GRAM_TILE_N = 1024 to exercise multi-tile dsyrk beta=0/1).
+        for &(n_total, with_missing) in &[
+            (131usize, false),
+            (131usize, true),
+            (64usize, false),
+            (1283usize, false),
+            (1283usize, true),
+        ] {
+            let p = 19usize;
+            let bps = n_total.div_ceil(4);
+            let mut rng = StdRng::seed_from_u64(2300 + n_total as u64 + (with_missing as u64) * 97);
+            let mut packed = vec![0u8; p * bps];
+            let row_flip: Vec<bool> = (0..p).map(|j| j % 3 == 1).collect();
+            let mut row_mean = vec![0.0_f32; p];
+            let mut row_inv_sd = vec![0.0_f32; p];
+            let mut luts = Vec::with_capacity(p);
+            let mut decoded = vec![0.0_f32; p * n_total];
+
+            for j in 0..p {
+                let mut raw = Vec::with_capacity(n_total);
+                for i in 0..n_total {
+                    let code: u8 = if with_missing && (i + j) % 23 == 0 {
+                        1 // PLINK missing
+                    } else {
+                        match rng.random::<u8>() % 3 {
+                            0 => 0,
+                            1 => 2,
+                            _ => 3,
+                        }
+                    };
+                    packed[j * bps + (i >> 2)] |= code << ((i & 3) << 1);
+                    let dose = match (code, row_flip[j]) {
+                        (0, false) => Some(0.0_f64),
+                        (0, true) => Some(2.0_f64),
+                        (2, _) => Some(1.0_f64),
+                        (3, false) => Some(2.0_f64),
+                        (3, true) => Some(0.0_f64),
+                        _ => None,
+                    };
+                    if let Some(v) = dose {
+                        raw.push(v);
+                    }
+                }
+                // Deliberately inject non-zero garbage padding bits (including 0b01 missing
+                // and 0b11 hom-alt) into unused trailing 2-bit slots of the last byte.
+                let rem = n_total & 3;
+                if rem != 0 {
+                    let last_byte = &mut packed[j * bps + (bps - 1)];
+                    for pad_lane in rem..4 {
+                        let garbage: u8 = if (j + pad_lane) % 2 == 0 { 1 } else { 3 };
+                        *last_byte |= garbage << (pad_lane << 1);
+                    }
+                }
+                let mean = raw.iter().sum::<f64>() / (raw.len().max(1) as f64);
+                let var = raw.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (n_total as f64);
+                row_mean[j] = mean as f32;
+                row_inv_sd[j] = if var > 1e-12 {
+                    (1.0 / var.sqrt()) as f32
+                } else {
+                    0.0
+                };
+                let lut =
+                    crate::bayes::bayes_2bit_value_lut(row_flip[j], row_mean[j], row_inv_sd[j]);
+                luts.push(lut);
+                for i in 0..n_total {
+                    let code = ((packed[j * bps + (i >> 2)] >> ((i & 3) << 1)) & 3) as usize;
+                    decoded[j * n_total + i] = lut[code];
+                }
+            }
+
+            let spec_full = Bayes2BitDirectSpec {
+                n_samples_total: n_total,
+                padded_n: bps * 4,
+                full_sample_fast: true,
+                sample_indices: (0..n_total).collect(),
+                non_train_indices: (n_total..bps * 4).collect(),
+                train_mask: Vec::new(),
+                luts: luts.clone(),
+            };
+            let seq_idx: Vec<usize> = (0..p).collect();
+            let expected_full = ref_upper_gram(&decoded, n_total, &seq_idx);
+
+            let mut scratch = GramBlockScratch::default();
+            let mut got_packed = vec![0.0_f64; upper_tri_len(p)];
+            let used_full = compute_upper_tri_gram_from_packed_2bit(
+                &packed,
+                bps,
+                0,
+                0,
+                p,
+                &spec_full,
+                n_total,
+                &mut scratch,
+                &mut got_packed,
+            );
+            assert_eq!(
+                used_full,
+                if with_missing {
+                    PackedGramKernelUsed::DsyrkMissing
+                } else {
+                    PackedGramKernelUsed::Popcount
+                },
+                "unexpected packed kernel for n={n_total}, miss={with_missing}"
+            );
+            assert_gram_parity(
+                &format!("packed_2bit(n={n_total},miss={with_missing})"),
+                &got_packed,
+                &expected_full,
+                1e-10,
+            );
+
+            let mut got_block_f32 = vec![0.0_f64; upper_tri_len(p)];
+            compute_upper_tri_gram_from_block_f32(
+                &decoded,
+                n_total,
+                0,
+                p,
+                &mut scratch,
+                &mut got_block_f32,
+            );
+            assert_gram_parity(
+                &format!("block_f32(n={n_total},miss={with_missing})"),
+                &got_block_f32,
+                &expected_full,
+                1e-10,
+            );
+
+            // Permuted dense indices parity.
+            let perm_idx: Vec<usize> = (0..p).rev().collect();
+            let expected_perm = ref_upper_gram(&decoded, n_total, &perm_idx);
+            let mut got_dense = vec![0.0_f64; upper_tri_len(p)];
+            compute_upper_tri_gram_from_dense_rows(
+                &decoded,
+                n_total,
+                &perm_idx,
+                &mut scratch,
+                &mut got_dense,
+            );
+            assert_gram_parity(
+                &format!("dense_perm(n={n_total},miss={with_missing})"),
+                &got_dense,
+                &expected_perm,
+                1e-10,
+            );
+
+            // Sample-subsetted path (`full_sample_fast = false`, exercises dsyrk subset).
+            let sub_samples: Vec<usize> = (0..n_total).step_by(2).collect();
+            let n_sub = sub_samples.len();
+            let mut decoded_sub = vec![0.0_f32; p * n_sub];
+            for j in 0..p {
+                for (si, &orig_i) in sub_samples.iter().enumerate() {
+                    decoded_sub[j * n_sub + si] = decoded[j * n_total + orig_i];
+                }
+            }
+            let spec_sub = Bayes2BitDirectSpec {
+                n_samples_total: n_total,
+                padded_n: bps * 4,
+                full_sample_fast: false,
+                sample_indices: sub_samples,
+                non_train_indices: Vec::new(),
+                train_mask: Vec::new(),
+                luts,
+            };
+            let expected_sub = ref_upper_gram(&decoded_sub, n_sub, &seq_idx);
+            let mut got_sub = vec![0.0_f64; upper_tri_len(p)];
+            let used_sub = compute_upper_tri_gram_from_packed_2bit(
+                &packed,
+                bps,
+                0,
+                0,
+                p,
+                &spec_sub,
+                n_sub,
+                &mut scratch,
+                &mut got_sub,
+            );
+            assert_eq!(
+                used_sub,
+                PackedGramKernelUsed::DsyrkSubset,
+                "expected DsyrkSubset for subsetted packed Gram"
+            );
+            assert_gram_parity(
+                &format!("packed_subset(n={n_total}->{n_sub},miss={with_missing})"),
+                &got_sub,
+                &expected_sub,
+                1e-10,
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 24 (P1.3a-1): Rayon worker BLAS single-thread isolation & diagnostics
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_24_p13a1_blas_worker_thread_isolation_and_diagnostics() {
+        use crate::blas::accelerate_blas_raw_threading_mode;
+
+        // 1. Verify AccelerateWorkerThreadGuard sets TLS single-threaded mode (1)
+        //    inside every Rayon worker thread and restores the pre-guard mode on drop.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .expect("build 8-thread Rayon pool");
+        let observed: Vec<(Option<u32>, Option<u32>, Option<u32>)> = pool.install(|| {
+            (0..64usize)
+                .into_par_iter()
+                .map(|_| {
+                    let before = accelerate_blas_raw_threading_mode();
+                    let during = {
+                        let _guard = AccelerateWorkerThreadGuard::enter_single_threaded();
+                        accelerate_blas_raw_threading_mode()
+                    };
+                    let after = accelerate_blas_raw_threading_mode();
+                    (before, during, after)
+                })
+                .collect()
+        });
+        for (idx, (before, during, after)) in observed.iter().enumerate() {
+            if before.is_some() {
+                assert_eq!(
+                    *during,
+                    Some(1),
+                    "worker task {idx} did not enter Accelerate single-threaded mode"
+                );
+                assert_eq!(
+                    *after, *before,
+                    "worker task {idx} did not restore Accelerate threading mode after drop"
+                );
+            }
+        }
+
+        // Also verify for_each_init pattern used by build_block_gram_cache_with_limit.
+        let in_init_modes: Vec<Option<u32>> = pool.install(|| {
+            let modes = std::sync::Mutex::new(Vec::with_capacity(64));
+            (0..64usize).into_par_iter().for_each_init(
+                AccelerateWorkerThreadGuard::enter_single_threaded,
+                |_guard, _| {
+                    modes
+                        .lock()
+                        .unwrap()
+                        .push(accelerate_blas_raw_threading_mode());
+                },
+            );
+            modes.into_inner().unwrap()
+        });
+        if accelerate_blas_raw_threading_mode().is_some() {
+            assert_eq!(in_init_modes.len(), 64);
+            assert!(in_init_modes.iter().all(|m| *m == Some(1)));
+        }
+
+        // 2. Verify build_block_gram_cache_with_limit diagnostic counters for:
+        //    (a) 0% missing -> all popcount,
+        //    (b) missing in block 1 only -> split popcount + dsyrk_missing,
+        //    (c) subsetted samples -> all dsyrk_subset.
+        let n = 128usize;
+        let p = 64usize; // 4 blocks of B=16
+        let b_size = 16usize;
+        let bps = n.div_ceil(4);
+        let mut rng = StdRng::seed_from_u64(2401);
+        let mut packed_clean = vec![0u8; p * bps];
+        let mut row_mean = vec![0.0_f32; p];
+        let mut row_inv_sd = vec![0.0_f32; p];
+        let row_flip = vec![false; p];
+        let mut luts = Vec::with_capacity(p);
+        for j in 0..p {
+            let mut sum = 0.0_f64;
+            let mut sq = 0.0_f64;
+            for i in 0..n {
+                let (code, dose) = match rng.random::<u8>() % 3 {
+                    0 => (0u8, 0.0_f64),
+                    1 => (2u8, 1.0_f64),
+                    _ => (3u8, 2.0_f64),
+                };
+                packed_clean[j * bps + (i >> 2)] |= code << ((i & 3) << 1);
+                sum += dose;
+                sq += dose * dose;
+            }
+            let mean = sum / (n as f64);
+            let var = (sq / (n as f64) - mean * mean).max(0.0);
+            row_mean[j] = mean as f32;
+            row_inv_sd[j] = if var > 1e-12 {
+                (1.0 / var.sqrt()) as f32
+            } else {
+                0.0
+            };
+            luts.push(crate::bayes::bayes_2bit_value_lut(
+                false,
+                row_mean[j],
+                row_inv_sd[j],
+            ));
+        }
+
+        let spec_full = Bayes2BitDirectSpec {
+            n_samples_total: n,
+            padded_n: bps * 4,
+            full_sample_fast: true,
+            sample_indices: (0..n).collect(),
+            non_train_indices: Vec::new(),
+            train_mask: Vec::new(),
+            luts: luts.clone(),
+        };
+        let all_samples: Vec<usize> = (0..n).collect();
+        let pool_arc = Arc::new(pool);
+        let mut src_clean = BayesPackedSource::Resident {
+            packed_flat: &packed_clean,
+            bytes_per_snp: bps,
+        };
+        let mut backend_clean = PackedBayesBackend::new(
+            &mut src_clean,
+            n,
+            p,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            None,
+            &all_samples,
+            Some(p),
+            Some(&pool_arc),
+        )
+        .expect("build clean backend");
+        let cache_clean = build_block_gram_cache_with_limit(
+            &mut backend_clean,
+            None,
+            None,
+            Some(&spec_full),
+            b_size,
+            64 * 1024 * 1024,
+        )
+        .expect("clean gram")
+        .expect("clean gram cache");
+        assert_eq!(cache_clean.gram_popcount_blocks, 4);
+        assert_eq!(cache_clean.gram_dsyrk_missing_blocks, 0);
+        assert_eq!(cache_clean.gram_dsyrk_subset_blocks, 0);
+        assert_eq!(cache_clean.gram_dsyrk_large_n_blocks, 0);
+
+        // Inject a single missing genotype (0b01) into block 1 (SNP j=20, sample i=7).
+        let mut packed_miss = packed_clean.clone();
+        let byte_idx = 20 * bps + (7 >> 2);
+        let shift = (7 & 3) << 1;
+        packed_miss[byte_idx] = (packed_miss[byte_idx] & !(3u8 << shift)) | (1u8 << shift);
+        let mut src_miss = BayesPackedSource::Resident {
+            packed_flat: &packed_miss,
+            bytes_per_snp: bps,
+        };
+        let mut backend_miss = PackedBayesBackend::new(
+            &mut src_miss,
+            n,
+            p,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            None,
+            &all_samples,
+            Some(p),
+            None,
+        )
+        .expect("build miss backend");
+        let cache_miss = build_block_gram_cache_with_limit(
+            &mut backend_miss,
+            None,
+            None,
+            Some(&spec_full),
+            b_size,
+            64 * 1024 * 1024,
+        )
+        .expect("miss gram")
+        .expect("miss gram cache");
+        assert_eq!(cache_miss.gram_popcount_blocks, 3);
+        assert_eq!(cache_miss.gram_dsyrk_missing_blocks, 1);
+        assert_eq!(cache_miss.gram_dsyrk_subset_blocks, 0);
+        assert_eq!(cache_miss.gram_dsyrk_large_n_blocks, 0);
+
+        // Subsetted samples -> all blocks must count as dsyrk_subset.
+        let sub_samples: Vec<usize> = (0..n).step_by(2).collect();
+        let spec_sub = Bayes2BitDirectSpec {
+            n_samples_total: n,
+            padded_n: bps * 4,
+            full_sample_fast: false,
+            sample_indices: sub_samples.clone(),
+            non_train_indices: Vec::new(),
+            train_mask: Vec::new(),
+            luts,
+        };
+        let mut src_sub = BayesPackedSource::Resident {
+            packed_flat: &packed_clean,
+            bytes_per_snp: bps,
+        };
+        let mut backend_sub = PackedBayesBackend::new(
+            &mut src_sub,
+            n,
+            p,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            None,
+            &sub_samples,
+            Some(p),
+            None,
+        )
+        .expect("build sub backend");
+        let cache_sub = build_block_gram_cache_with_limit(
+            &mut backend_sub,
+            None,
+            None,
+            Some(&spec_sub),
+            b_size,
+            64 * 1024 * 1024,
+        )
+        .expect("sub gram")
+        .expect("sub gram cache");
+        assert_eq!(cache_sub.gram_popcount_blocks, 0);
+        assert_eq!(cache_sub.gram_dsyrk_missing_blocks, 0);
+        assert_eq!(cache_sub.gram_dsyrk_subset_blocks, 4);
+        assert_eq!(cache_sub.gram_dsyrk_large_n_blocks, 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 25 (P1.3a-1): Missingness-rate fallback benchmark (n=10000, p=100000)
+    // -------------------------------------------------------------------------
+    #[test]
+    #[ignore = "P1.3a-1 Gram missingness fallback benchmark (n=10000, p=100000, B=128, T=8); run with --release -- --ignored --nocapture"]
+    fn test_25_p13a1_gram_missingness_benchmark() {
+        let n = 10_000usize;
+        let p = 100_000usize;
+        let b_size = 128usize;
+        let threads = 8usize;
+        let repeats = 3usize;
+        let bps = n.div_ceil(4);
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("build 8-thread pool"),
+        );
+
+        // Generate base 0%-missing packed genotype matrix.
+        let mut rng = StdRng::seed_from_u64(2026_1302);
+        let mut base_packed = vec![0u8; p * bps];
+        let mut row_mean = vec![0.0_f32; p];
+        let mut row_inv_sd = vec![0.0_f32; p];
+        let row_flip = vec![false; p];
+        let mut luts = Vec::with_capacity(p);
+        for j in 0..p {
+            let maf = 0.05 + 0.40 * ((j % 97) as f64 / 96.0);
+            let p0 = (1.0 - maf) * (1.0 - maf);
+            let p1 = p0 + 2.0 * maf * (1.0 - maf);
+            let mut sum = 0.0_f64;
+            let mut sq = 0.0_f64;
+            for i in 0..n {
+                let u: f64 = rng.random();
+                let (code, dose) = if u < p0 {
+                    (0u8, 0.0_f64)
+                } else if u < p1 {
+                    (2u8, 1.0_f64)
+                } else {
+                    (3u8, 2.0_f64)
+                };
+                base_packed[j * bps + (i >> 2)] |= code << ((i & 3) << 1);
+                sum += dose;
+                sq += dose * dose;
+            }
+            let mean = sum / (n as f64);
+            let var = (sq / (n as f64) - mean * mean).max(0.0);
+            row_mean[j] = mean as f32;
+            row_inv_sd[j] = if var > 1e-12 {
+                (1.0 / var.sqrt()) as f32
+            } else {
+                0.0
+            };
+            luts.push(crate::bayes::bayes_2bit_value_lut(
+                false,
+                row_mean[j],
+                row_inv_sd[j],
+            ));
+        }
+
+        let total_blocks = p.div_ceil(b_size);
+        let mut total_pairs = 0usize;
+        for blk in 0..total_blocks {
+            let len = (p - blk * b_size).min(b_size);
+            total_pairs += upper_tri_len(len);
+        }
+        let total_gflops = (total_pairs as f64) * 2.0 * (n as f64) / 1e9;
+        println!(
+            "\n=== P1.3a-1 Gram Missingness Fallback Benchmark (n={n}, p={p}, B={b_size}, T={threads}, blocks={total_blocks}) ==="
+        );
+
+        for &(rate, label) in &[
+            (0.0_f64, "0%"),
+            (1e-6_f64, "0.0001%"),
+            (1e-5_f64, "0.001%"),
+            (1e-4_f64, "0.01%"),
+            (1e-2_f64, "1%"),
+        ] {
+            let mut packed = base_packed.clone();
+            if rate > 0.0 {
+                let mut mrng = StdRng::seed_from_u64(9001 + (rate * 1e9) as u64);
+                let n_missing = ((n as f64) * (p as f64) * rate).round() as usize;
+                for _ in 0..n_missing {
+                    let j = (mrng.random::<u64>() as usize) % p;
+                    let i = (mrng.random::<u64>() as usize) % n;
+                    let idx = j * bps + (i >> 2);
+                    let sh = (i & 3) << 1;
+                    packed[idx] = (packed[idx] & !(3u8 << sh)) | (1u8 << sh);
+                }
+            }
+            let spec = Bayes2BitDirectSpec {
+                n_samples_total: n,
+                padded_n: bps * 4,
+                full_sample_fast: true,
+                sample_indices: (0..n).collect(),
+                non_train_indices: Vec::new(),
+                train_mask: Vec::new(),
+                luts: luts.clone(),
+            };
+            let mut times = Vec::with_capacity(repeats);
+            let mut last_pop = 0usize;
+            let mut last_miss = 0usize;
+            let mut last_sub = 0usize;
+            let mut last_lgn = 0usize;
+            let mut last_mib = 0.0_f64;
+            let all_samples: Vec<usize> = (0..n).collect();
+            for _ in 0..repeats {
+                let mut src = BayesPackedSource::Resident {
+                    packed_flat: &packed,
+                    bytes_per_snp: bps,
+                };
+                let mut backend = PackedBayesBackend::new(
+                    &mut src,
+                    n,
+                    p,
+                    &row_flip,
+                    &row_mean,
+                    &row_inv_sd,
+                    None,
+                    &all_samples,
+                    Some(4096),
+                    Some(&pool),
+                )
+                .expect("build backend");
+                let t0 = std::time::Instant::now();
+                let cache = build_block_gram_cache_with_limit(
+                    &mut backend,
+                    None,
+                    None,
+                    Some(&spec),
+                    b_size,
+                    256 * 1024 * 1024,
+                )
+                .expect("build gram")
+                .expect("gram cache");
+                times.push(t0.elapsed().as_secs_f64() * 1e3);
+                last_pop = cache.gram_popcount_blocks;
+                last_miss = cache.gram_dsyrk_missing_blocks;
+                last_sub = cache.gram_dsyrk_subset_blocks;
+                last_lgn = cache.gram_dsyrk_large_n_blocks;
+                last_mib = (cache.bytes as f64) / (1024.0 * 1024.0);
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            let med_ms = times[repeats / 2];
+            let min_ms = times[0];
+            let equiv_gflops = total_gflops / (med_ms / 1e3);
+            assert_eq!(last_sub, 0);
+            assert_eq!(last_lgn, 0);
+            assert_eq!(last_pop + last_miss, total_blocks);
+            println!(
+                "miss={label:<8} | med={med_ms:6.1}ms min={min_ms:6.1}ms | {equiv_gflops:6.1} equiv_GFLOPS | popcnt={last_pop:3}/{total_blocks} ({:5.1}%) miss_dsyrk={last_miss:3} | gram_buf={last_mib:5.2}MiB",
+                100.0 * (last_pop as f64) / (total_blocks as f64),
+            );
         }
     }
 }

@@ -992,7 +992,10 @@ unsafe fn cblas_ddot_rust(
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
 #[inline]
 unsafe fn cblas_daxpy_rust(
     n: CblasInt,
@@ -1287,7 +1290,10 @@ pub(crate) unsafe fn cblas_ddot_dispatch(
     );
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
 #[inline]
 pub(crate) unsafe fn cblas_daxpy_dispatch(
     n: CblasInt,
@@ -1605,11 +1611,11 @@ fn accelerate_blas_set_threading_mode(_multithreaded: bool) -> Option<bool> {
 
 #[cfg(target_os = "macos")]
 #[inline]
-fn accelerate_blas_get_threading_mode() -> Option<isize> {
+pub(crate) fn accelerate_blas_raw_threading_mode() -> Option<u32> {
+    if selected_sgemm_backend() != SgemmBackend::Accelerate {
+        return None;
+    }
     type BlasGetThreadingFn = unsafe extern "C" fn() -> std::os::raw::c_uint;
-    // See Accelerate vecLib thread_api.h:
-    // 0 => BLAS_THREADING_MULTI_THREADED, 1 => BLAS_THREADING_SINGLE_THREADED.
-    const BLAS_THREADING_SINGLE_THREADED: std::os::raw::c_uint = 1;
     unsafe {
         let fp = libc::dlsym(
             libc::RTLD_DEFAULT,
@@ -1619,17 +1625,33 @@ fn accelerate_blas_get_threading_mode() -> Option<isize> {
             return None;
         }
         let f: BlasGetThreadingFn = std::mem::transmute(fp);
-        if f() == BLAS_THREADING_SINGLE_THREADED {
-            Some(1_isize)
-        } else {
-            // For multi-threaded mode, thread count is decided internally by
-            // Accelerate and capped by VECLIB_MAXIMUM_THREADS when set at startup.
-            std::env::var("VECLIB_MAXIMUM_THREADS")
-                .ok()
-                .and_then(|s| s.trim().parse::<isize>().ok())
-                .filter(|v| *v > 0)
-                .or(Some(-1))
-        }
+        Some(f() as u32)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[inline]
+pub(crate) fn accelerate_blas_raw_threading_mode() -> Option<u32> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn accelerate_blas_get_threading_mode() -> Option<isize> {
+    // See Accelerate vecLib thread_api.h:
+    // 0 => BLAS_THREADING_MULTI_THREADED, 1 => BLAS_THREADING_SINGLE_THREADED.
+    const BLAS_THREADING_SINGLE_THREADED: u32 = 1;
+    let mode = accelerate_blas_raw_threading_mode()?;
+    if mode == BLAS_THREADING_SINGLE_THREADED {
+        Some(1_isize)
+    } else {
+        // For multi-threaded mode, thread count is decided internally by
+        // Accelerate and capped by VECLIB_MAXIMUM_THREADS when set at startup.
+        std::env::var("VECLIB_MAXIMUM_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<isize>().ok())
+            .filter(|v| *v > 0)
+            .or(Some(-1))
     }
 }
 
@@ -2315,6 +2337,63 @@ pub(crate) struct BlasThreadGuard;
 impl BlasThreadGuard {
     #[inline]
     pub(crate) fn enter(_target_threads: usize) -> Self {
+        Self
+    }
+}
+
+/// Thread-local single-threaded guard for macOS Accelerate BLAS (`BLASSetThreading` uses TLS).
+///
+/// Must be constructed and dropped on the actual worker thread (e.g., inside Rayon's
+/// `for_each_init`). On OpenBLAS and non-macOS platforms this guard is a no-op so worker
+/// threads never race on process-global OpenBLAS thread counts; pair with an outer
+/// `OpenBlasThreadGuard::enter(1)` before entering parallel regions.
+#[cfg(target_os = "macos")]
+pub(crate) struct AccelerateWorkerThreadGuard {
+    prev_raw: Option<u32>,
+    active: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl AccelerateWorkerThreadGuard {
+    #[inline]
+    pub(crate) fn enter_single_threaded() -> Self {
+        if selected_sgemm_backend() != SgemmBackend::Accelerate {
+            return Self {
+                prev_raw: None,
+                active: false,
+            };
+        }
+        let prev_raw = accelerate_blas_raw_threading_mode();
+        let active = accelerate_blas_set_threading_mode(false).is_some();
+        Self { prev_raw, active }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for AccelerateWorkerThreadGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        match self.prev_raw {
+            Some(1) => {
+                let _ = accelerate_blas_set_threading_mode(false);
+            }
+            Some(_) => {
+                let _ = accelerate_blas_set_threading_mode(true);
+            }
+            None => {}
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) struct AccelerateWorkerThreadGuard;
+
+#[cfg(not(target_os = "macos"))]
+impl AccelerateWorkerThreadGuard {
+    #[inline]
+    pub(crate) fn enter_single_threaded() -> Self {
         Self
     }
 }

@@ -11118,13 +11118,14 @@ mod tests {
                         2 * b_size * n.div_ceil(64) * std::mem::size_of::<u64>()
                     }
                 };
-                let scratch_mib = (threads * per_worker_scratch_bytes) as f64 / (1024.0 * 1024.0);
+                let estimated_scratch_mib =
+                    (threads * per_worker_scratch_bytes) as f64 / (1024.0 * 1024.0);
                 let rate_unit = match kernel {
                     GramKernel::Popcnt2Bit => "equiv_GFLOPS",
                     _ => "GFLOPS      ",
                 };
                 println!(
-                    "{label:<22} | T={threads} tile={tile_n:5} | med={med_ms:7.1}ms min={min_ms:7.1}ms | {gflops:6.1} {rate_unit} | abs={max_abs:.2e} rel={max_rel:.2e} | gram_buf={gram_buf_mib:5.1}MiB scratch={scratch_mib:5.2}MiB proc_peak_rss={:5.1}MiB",
+                    "{label:<22} | T={threads} tile={tile_n:5} | med={med_ms:7.1}ms min={min_ms:7.1}ms | {gflops:6.1} {rate_unit} | abs={max_abs:.2e} rel={max_rel:.2e} | gram_buf={gram_buf_mib:5.1}MiB estimated_scratch_mib={estimated_scratch_mib:5.2}MiB proc_peak_rss={:5.1}MiB",
                     peak_rss_mib()
                 );
                 assert!(
@@ -11436,6 +11437,33 @@ mod tests {
                 assert_eq!(
                     *after, *before,
                     "worker task {idx} did not restore Accelerate threading mode after drop"
+                );
+            }
+        }
+
+        // Verify every single worker thread (0..8) via pool.broadcast().
+        let broadcast_results: Vec<(usize, Option<u32>, Option<u32>, Option<u32>)> = pool
+            .broadcast(|ctx| {
+                let tid = ctx.index();
+                let before = accelerate_blas_raw_threading_mode();
+                let during = {
+                    let _guard = AccelerateWorkerThreadGuard::enter_single_threaded();
+                    accelerate_blas_raw_threading_mode()
+                };
+                let after = accelerate_blas_raw_threading_mode();
+                (tid, before, during, after)
+            });
+        assert_eq!(broadcast_results.len(), 8);
+        for (tid, before, during, after) in broadcast_results {
+            if before.is_some() {
+                assert_eq!(
+                    during,
+                    Some(1),
+                    "broadcast worker {tid} did not enter Accelerate single-threaded mode"
+                );
+                assert_eq!(
+                    after, before,
+                    "broadcast worker {tid} did not restore Accelerate threading mode after drop"
                 );
             }
         }
@@ -11779,5 +11807,466 @@ mod tests {
                 100.0 * (last_pop as f64) / (total_blocks as f64),
             );
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 26 (P1.3a-2a): compute_x2_mean_x_2bit exact parity across all edge cases
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_26_p13a2a_init_2bit_edge_case_parity() {
+        use crate::bayes::{
+            compute_x2_mean_x_2bit_serial_ref, count_c023_lut256, count_c023_neon,
+            count_c023_u64_popcnt,
+        };
+
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .expect("build 4-thread pool"),
+        );
+
+        // Cover <1 byte, exact byte, <8 bytes, exact u64, <16 bytes, exact NEON vector,
+        // non-multiple boundaries, and >63*16=1008 bytes (multiple NEON u8-acc flushes).
+        for &(n_total, p) in &[
+            (1usize, 5usize),
+            (3, 7),
+            (4, 9),
+            (7, 11),
+            (15, 13),
+            (16, 15),
+            (17, 17),
+            (63, 40),
+            (64, 40),
+            (65, 40),
+            (131, 64),
+            (1025, 96),
+            (4099, 96),
+        ] {
+            let bps = n_total.div_ceil(4);
+            let mut rng = StdRng::seed_from_u64(2600 + (n_total as u64) * 31 + p as u64);
+            let mut packed = vec![0u8; p * bps];
+            let row_flip: Vec<bool> = (0..p).map(|j| j % 2 == 1).collect();
+            let mut row_mean = vec![0.0_f32; p];
+            let mut row_inv_sd = vec![0.0_f32; p];
+            let mut luts = Vec::with_capacity(p);
+
+            for j in 0..p {
+                let mut raw = Vec::with_capacity(n_total);
+                for i in 0..n_total {
+                    let code: u8 = if (i + j) % 19 == 0 {
+                        1 // PLINK missing
+                    } else {
+                        match rng.random::<u8>() % 3 {
+                            0 => 0,
+                            1 => 2,
+                            _ => 3,
+                        }
+                    };
+                    packed[j * bps + (i >> 2)] |= code << ((i & 3) << 1);
+                    let dose = match (code, row_flip[j]) {
+                        (0, false) => Some(0.0_f64),
+                        (0, true) => Some(2.0_f64),
+                        (2, _) => Some(1.0_f64),
+                        (3, false) => Some(2.0_f64),
+                        (3, true) => Some(0.0_f64),
+                        _ => None,
+                    };
+                    if let Some(v) = dose {
+                        raw.push(v);
+                    }
+                }
+                // Inject non-zero garbage padding bits into unused high lanes of last byte.
+                let rem = n_total & 3;
+                if rem != 0 {
+                    let last = &mut packed[j * bps + (bps - 1)];
+                    for pad_lane in rem..4 {
+                        let garbage: u8 = ((j + pad_lane) % 3 + 1) as u8; // 1, 2, or 3
+                        *last |= garbage << (pad_lane << 1);
+                    }
+                }
+                let mean = raw.iter().sum::<f64>() / (raw.len().max(1) as f64);
+                let var = raw.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (n_total as f64);
+                row_mean[j] = mean as f32;
+                row_inv_sd[j] = if var > 1e-12 {
+                    (1.0 / var.sqrt()) as f32
+                } else {
+                    0.0
+                };
+                luts.push(crate::bayes::bayes_2bit_value_lut(
+                    row_flip[j],
+                    row_mean[j],
+                    row_inv_sd[j],
+                ));
+
+                // Direct row-level equality across LUT256, U64Popcnt, and NEON.
+                let row = &packed[j * bps..(j + 1) * bps];
+                let full_bytes = n_total / 4;
+                let k_lut = count_c023_lut256(row, full_bytes, n_total);
+                let k_u64 = count_c023_u64_popcnt(row, full_bytes, n_total);
+                let k_neon = count_c023_neon(row, full_bytes, n_total);
+                assert_eq!(
+                    k_lut, k_u64,
+                    "lut256 vs u64_popcnt mismatch at n={n_total}, j={j}"
+                );
+                assert_eq!(
+                    k_lut, k_neon,
+                    "lut256 vs neon mismatch at n={n_total}, j={j}"
+                );
+            }
+
+            // (a) Full-sample fast path (bit-for-bit exact vs serial ref).
+            let all_samples: Vec<usize> = (0..n_total).collect();
+            let spec_full = Bayes2BitDirectSpec {
+                n_samples_total: n_total,
+                padded_n: bps * 4,
+                full_sample_fast: true,
+                sample_indices: all_samples.clone(),
+                non_train_indices: (n_total..bps * 4).collect(),
+                train_mask: Vec::new(),
+                luts: luts.clone(),
+            };
+            let mut src1 = BayesPackedSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp: bps,
+            };
+            let mut backend_ref = PackedBayesBackend::new(
+                &mut src1,
+                n_total,
+                p,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                None,
+                &all_samples,
+                Some(p),
+                Some(&pool),
+            )
+            .expect("ref backend");
+            let (ref_x2, ref_mean) =
+                compute_x2_mean_x_2bit_serial_ref(&mut backend_ref, &spec_full, n_total, p)
+                    .expect("serial ref");
+            let (got_x2, got_mean) =
+                compute_x2_mean_x_2bit(&mut backend_ref, &spec_full, n_total, p)
+                    .expect("fast full");
+            assert_eq!(got_x2, ref_x2, "full x2 mismatch at n={n_total}, p={p}");
+            assert_eq!(
+                got_mean, ref_mean,
+                "full mean_x mismatch at n={n_total}, p={p}"
+            );
+
+            // (b) Subset + reversed + duplicate sample indices (multiplicity 2x/3x).
+            let mut dup_samples: Vec<usize> = (0..n_total).step_by(2).rev().collect();
+            dup_samples.push(0);
+            dup_samples.push(0);
+            if n_total > 1 {
+                dup_samples.push(n_total - 1);
+                dup_samples.push(n_total - 1);
+            }
+            let n_sub = dup_samples.len();
+            let spec_sub = Bayes2BitDirectSpec {
+                n_samples_total: n_total,
+                padded_n: bps * 4,
+                full_sample_fast: false,
+                sample_indices: dup_samples.clone(),
+                non_train_indices: Vec::new(),
+                train_mask: Vec::new(),
+                luts,
+            };
+            let mut src2 = BayesPackedSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp: bps,
+            };
+            let mut backend_sub = PackedBayesBackend::new(
+                &mut src2,
+                n_total,
+                p,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                None,
+                &dup_samples,
+                Some(p),
+                Some(&pool),
+            )
+            .expect("sub backend");
+            let (ref_sub_x2, ref_sub_mean) =
+                compute_x2_mean_x_2bit_serial_ref(&mut backend_sub, &spec_sub, n_sub, p)
+                    .expect("serial sub ref");
+            let (got_sub_x2, got_sub_mean) =
+                compute_x2_mean_x_2bit(&mut backend_sub, &spec_sub, n_sub, p).expect("fast sub");
+            assert_eq!(
+                got_sub_x2, ref_sub_x2,
+                "subset+dup x2 mismatch at n={n_total}, n_sub={n_sub}"
+            );
+            assert_eq!(
+                got_sub_mean, ref_sub_mean,
+                "subset+dup mean_x mismatch at n={n_total}, n_sub={n_sub}"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 27 (P1.3a-2a): compute_x2_mean_x_2bit kernel benchmark (10k x 100k)
+    // -------------------------------------------------------------------------
+    #[test]
+    #[ignore = "P1.3a-2a compute_x2_mean_x_2bit kernel benchmark (n=10000, p=100000); run with --release -- --ignored --nocapture"]
+    fn test_27_p13a2a_init_2bit_benchmark() {
+        use crate::bayes::{
+            compute_x2_mean_x_2bit_serial_ref, count_c023_lut256, count_c023_neon,
+            count_c023_u64_popcnt,
+        };
+
+        let n = 10_000usize;
+        let p = 100_000usize;
+        let repeats = 3usize;
+        let bps = n.div_ceil(4);
+        let full_bytes = n / 4;
+        let inv_n = 1.0_f64 / (n as f64);
+
+        let mut rng = StdRng::seed_from_u64(2026_1320);
+        let mut packed = vec![0u8; p * bps];
+        let row_flip = vec![false; p];
+        let mut row_mean = vec![0.0_f32; p];
+        let mut row_inv_sd = vec![0.0_f32; p];
+        let mut luts = Vec::with_capacity(p);
+        for j in 0..p {
+            let maf = 0.05 + 0.40 * ((j % 97) as f64 / 96.0);
+            let p0 = (1.0 - maf) * (1.0 - maf);
+            let p1 = p0 + 2.0 * maf * (1.0 - maf);
+            let mut sum = 0.0_f64;
+            let mut sq = 0.0_f64;
+            for i in 0..n {
+                let u: f64 = rng.random();
+                let (code, dose) = if u < p0 {
+                    (0u8, 0.0_f64)
+                } else if u < p1 {
+                    (2u8, 1.0_f64)
+                } else {
+                    (3u8, 2.0_f64)
+                };
+                packed[j * bps + (i >> 2)] |= code << ((i & 3) << 1);
+                sum += dose;
+                sq += dose * dose;
+            }
+            let mean = sum / (n as f64);
+            let var = (sq / (n as f64) - mean * mean).max(0.0);
+            row_mean[j] = mean as f32;
+            row_inv_sd[j] = if var > 1e-12 {
+                (1.0 / var.sqrt()) as f32
+            } else {
+                0.0
+            };
+            luts.push(crate::bayes::bayes_2bit_value_lut(
+                false,
+                row_mean[j],
+                row_inv_sd[j],
+            ));
+        }
+
+        let all_samples: Vec<usize> = (0..n).collect();
+        let spec_full = Bayes2BitDirectSpec {
+            n_samples_total: n,
+            padded_n: bps * 4,
+            full_sample_fast: true,
+            sample_indices: all_samples.clone(),
+            non_train_indices: Vec::new(),
+            train_mask: Vec::new(),
+            luts: luts.clone(),
+        };
+        let data_gb = (packed.len() as f64) / 1e9;
+        println!(
+            "\n=== P1.3a-2a compute_x2_mean_x_2bit Benchmark (n={n}, p={p}, packed={:.1} MB) ===",
+            packed.len() as f64 / (1024.0 * 1024.0)
+        );
+
+        // Serial baseline.
+        let mut ref_x2 = Vec::new();
+        let mut ref_mean = Vec::new();
+        let mut ser_times = Vec::with_capacity(repeats);
+        for _ in 0..repeats {
+            let mut src = BayesPackedSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp: bps,
+            };
+            let mut backend = PackedBayesBackend::new(
+                &mut src,
+                n,
+                p,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                None,
+                &all_samples,
+                Some(4096),
+                None,
+            )
+            .expect("backend");
+            let t0 = std::time::Instant::now();
+            let (x2, mn) =
+                compute_x2_mean_x_2bit_serial_ref(&mut backend, &spec_full, n, p).expect("serial");
+            ser_times.push(t0.elapsed().as_secs_f64() * 1e3);
+            ref_x2 = x2;
+            ref_mean = mn;
+        }
+        ser_times.sort_by(|a, b| a.total_cmp(b));
+        let ser_med = ser_times[repeats / 2];
+        println!(
+            "{:<22} | T=1 | med={:7.1}ms min={:7.1}ms | {:6.2} GB/s | speedup=  1.00x",
+            "P0_serial_ref",
+            ser_med,
+            ser_times[0],
+            data_gb / (ser_med / 1e3)
+        );
+
+        let bench_kernel =
+            |label: &str, threads: usize, counter: fn(&[u8], usize, usize) -> (u64, u64, u64)| {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .expect("pool");
+                let mut x2 = vec![0.0_f64; p];
+                let mut mean_x = vec![0.0_f64; p];
+                let mut times = Vec::with_capacity(repeats);
+                for _ in 0..repeats {
+                    let t0 = std::time::Instant::now();
+                    pool.install(|| {
+                        x2.par_iter_mut()
+                            .zip(mean_x.par_iter_mut())
+                            .enumerate()
+                            .for_each(|(j, (x2_dst, mean_dst))| {
+                                let row = &packed[j * bps..(j + 1) * bps];
+                                let (c0, c2, c3) = counter(row, full_bytes, n);
+                                let lut = &luts[j];
+                                let v0 = lut[0] as f64;
+                                let v2 = lut[2] as f64;
+                                let v3 = lut[3] as f64;
+                                *x2_dst = (c0 as f64) * v0 * v0
+                                    + (c2 as f64) * v2 * v2
+                                    + (c3 as f64) * v3 * v3;
+                                *mean_dst =
+                                    ((c0 as f64) * v0 + (c2 as f64) * v2 + (c3 as f64) * v3)
+                                        * inv_n;
+                            });
+                    });
+                    times.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                assert_eq!(x2, ref_x2, "{label} T={threads} x2 mismatch");
+                assert_eq!(mean_x, ref_mean, "{label} T={threads} mean_x mismatch");
+                times.sort_by(|a, b| a.total_cmp(b));
+                let med = times[repeats / 2];
+                println!(
+                "{label:<22} | T={threads} | med={med:7.1}ms min={:7.1}ms | {:6.2} GB/s | speedup={:6.2}x",
+                times[0],
+                data_gb / (med / 1e3),
+                ser_med / med,
+            );
+            };
+
+        for &t in &[1usize, 4, 8] {
+            bench_kernel("P0_par_lut256", t, count_c023_lut256);
+        }
+        for &t in &[1usize, 4, 8] {
+            bench_kernel("P1_par_u64_popcnt", t, count_c023_u64_popcnt);
+        }
+        for &t in &[1usize, 4, 8] {
+            bench_kernel("P1_par_neon_vcnt", t, count_c023_neon);
+        }
+
+        // End-to-end production compute_x2_mean_x_2bit (full + 80% subset) at T=8.
+        let pool8 = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(8)
+                .build()
+                .expect("pool8"),
+        );
+        let mut prod_times = Vec::with_capacity(repeats);
+        for _ in 0..repeats {
+            let mut src = BayesPackedSource::Resident {
+                packed_flat: &packed,
+                bytes_per_snp: bps,
+            };
+            let mut backend = PackedBayesBackend::new(
+                &mut src,
+                n,
+                p,
+                &row_flip,
+                &row_mean,
+                &row_inv_sd,
+                None,
+                &all_samples,
+                Some(4096),
+                Some(&pool8),
+            )
+            .expect("backend");
+            let t0 = std::time::Instant::now();
+            let (x2, mn) =
+                compute_x2_mean_x_2bit(&mut backend, &spec_full, n, p).expect("prod full");
+            prod_times.push(t0.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(x2, ref_x2);
+            assert_eq!(mn, ref_mean);
+        }
+        prod_times.sort_by(|a, b| a.total_cmp(b));
+        let prod_med = prod_times[repeats / 2];
+        println!(
+            "{:<22} | T=8 | med={:7.1}ms min={:7.1}ms | {:6.2} GB/s | speedup={:6.2}x",
+            "PROD_full_2bit",
+            prod_med,
+            prod_times[0],
+            data_gb / (prod_med / 1e3),
+            ser_med / prod_med
+        );
+
+        let sub_samples: Vec<usize> = (0..n).filter(|i| i % 5 != 0).collect(); // 80% subset
+        let n_sub = sub_samples.len();
+        let spec_sub = Bayes2BitDirectSpec {
+            n_samples_total: n,
+            padded_n: bps * 4,
+            full_sample_fast: false,
+            sample_indices: sub_samples.clone(),
+            non_train_indices: Vec::new(),
+            train_mask: Vec::new(),
+            luts,
+        };
+        let mut src_sub_ref = BayesPackedSource::Resident {
+            packed_flat: &packed,
+            bytes_per_snp: bps,
+        };
+        let mut backend_sub_ref = PackedBayesBackend::new(
+            &mut src_sub_ref,
+            n,
+            p,
+            &row_flip,
+            &row_mean,
+            &row_inv_sd,
+            None,
+            &sub_samples,
+            Some(4096),
+            Some(&pool8),
+        )
+        .expect("sub backend");
+        let t0 = std::time::Instant::now();
+        let (ref_sub_x2, ref_sub_mean) =
+            compute_x2_mean_x_2bit_serial_ref(&mut backend_sub_ref, &spec_sub, n_sub, p)
+                .expect("serial sub");
+        let sub_ser_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let mut sub_times = Vec::with_capacity(repeats);
+        for _ in 0..repeats {
+            let t0 = std::time::Instant::now();
+            let (x2, mn) = compute_x2_mean_x_2bit(&mut backend_sub_ref, &spec_sub, n_sub, p)
+                .expect("prod sub");
+            sub_times.push(t0.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(x2, ref_sub_x2);
+            assert_eq!(mn, ref_sub_mean);
+        }
+        sub_times.sort_by(|a, b| a.total_cmp(b));
+        let sub_med = sub_times[repeats / 2];
+        println!(
+            "{:<22} | T=8 | med={:7.1}ms min={:7.1}ms | (serial_sub={sub_ser_ms:6.1}ms, speedup={:5.2}x)",
+            "PROD_subset_80pct",
+            sub_med,
+            sub_times[0],
+            sub_ser_ms / sub_med
+        );
     }
 }

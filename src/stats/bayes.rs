@@ -3010,7 +3010,221 @@ pub(crate) fn bayes_2bit_axpy_single(
     }
 }
 
-pub(crate) fn compute_x2_mean_x_2bit<B: BayesMarkerBackend>(
+const BYTE_CODE_COUNT_PACKED_LUT: [u64; 256] = {
+    let mut lut = [0u64; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let mut c0 = 0u64;
+        let mut c2 = 0u64;
+        let mut c3 = 0u64;
+        let mut lane = 0usize;
+        while lane < 4 {
+            let code = (b >> (lane * 2)) & 3;
+            if code == 0 {
+                c0 += 1;
+            } else if code == 2 {
+                c2 += 1;
+            } else if code == 3 {
+                c3 += 1;
+            }
+            lane += 1;
+        }
+        // 21 bits per counter supports up to 2^21 - 1 = 2,097,151 genotypes before flush.
+        lut[b] = c0 | (c2 << 21) | (c3 << 42);
+        b += 1;
+    }
+    lut
+};
+
+const X2_2BIT_PAR_MIN_ROWS: usize = 32;
+const X2_2BIT_PAR_WORK_THRESHOLD: usize = 65_536;
+
+#[inline]
+fn count_c023_tail(row: &[u8], full_bytes: usize, n_total: usize) -> (u64, u64, u64) {
+    let tail_start = full_bytes * 4;
+    if tail_start >= n_total {
+        return (0, 0, 0);
+    }
+    let mut counts = [0u64; 4];
+    let byte = row[full_bytes];
+    for lane in 0..(n_total - tail_start) {
+        let code = ((byte >> (lane << 1)) & 3) as usize;
+        counts[code] += 1;
+    }
+    (counts[0], counts[2], counts[3])
+}
+
+/// P0 (P1.3a-2a): 256-entry SWAR byte-count LUT over full bytes + masked tail.
+#[cfg(test)]
+#[inline]
+pub(crate) fn count_c023_lut256(row: &[u8], full_bytes: usize, n_total: usize) -> (u64, u64, u64) {
+    // 262_144 bytes * 4 genotypes/byte = 1,048,576 < 2^21 (overflow-free per chunk).
+    const CHUNK_BYTES: usize = 262_144;
+    let mut c0 = 0u64;
+    let mut c2 = 0u64;
+    let mut c3 = 0u64;
+    let bytes = &row[..full_bytes];
+    for chunk in bytes.chunks(CHUNK_BYTES) {
+        let mut acc0 = 0u64;
+        let mut acc1 = 0u64;
+        let mut acc2 = 0u64;
+        let mut acc3 = 0u64;
+        let mut i = 0usize;
+        let len4 = chunk.len() & !3;
+        while i < len4 {
+            acc0 += BYTE_CODE_COUNT_PACKED_LUT[chunk[i] as usize];
+            acc1 += BYTE_CODE_COUNT_PACKED_LUT[chunk[i + 1] as usize];
+            acc2 += BYTE_CODE_COUNT_PACKED_LUT[chunk[i + 2] as usize];
+            acc3 += BYTE_CODE_COUNT_PACKED_LUT[chunk[i + 3] as usize];
+            i += 4;
+        }
+        let mut acc = acc0 + acc1 + acc2 + acc3;
+        while i < chunk.len() {
+            acc += BYTE_CODE_COUNT_PACKED_LUT[chunk[i] as usize];
+            i += 1;
+        }
+        c0 += acc & 0x1F_FFFF;
+        c2 += (acc >> 21) & 0x1F_FFFF;
+        c3 += (acc >> 42) & 0x1F_FFFF;
+    }
+    let (t0, t2, t3) = count_c023_tail(row, full_bytes, n_total);
+    (c0 + t0, c2 + t2, c3 + t3)
+}
+
+/// P1 (P1.3a-2a): SWAR `u64::count_ones()` bitplane counter (32 genotypes / word).
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[inline]
+pub(crate) fn count_c023_u64_popcnt(
+    row: &[u8],
+    full_bytes: usize,
+    n_total: usize,
+) -> (u64, u64, u64) {
+    const EVEN_MASK: u64 = 0x5555_5555_5555_5555;
+    let mut c0 = 0u64;
+    let mut c2 = 0u64;
+    let mut c3 = 0u64;
+    let bytes = &row[..full_bytes];
+    let n_words = bytes.len() / 8;
+    for w_idx in 0..n_words {
+        let off = w_idx * 8;
+        let w = u64::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]);
+        let lo = w & EVEN_MASK;
+        let hi = (w >> 1) & EVEN_MASK;
+        c0 += ((!(hi | lo)) & EVEN_MASK).count_ones() as u64;
+        c2 += (hi & (!lo)).count_ones() as u64;
+        c3 += (hi & lo).count_ones() as u64;
+    }
+    let rem_start = n_words * 8;
+    if rem_start < bytes.len() {
+        let mut acc = 0u64;
+        for &b in &bytes[rem_start..] {
+            acc += BYTE_CODE_COUNT_PACKED_LUT[b as usize];
+        }
+        c0 += acc & 0x1F_FFFF;
+        c2 += (acc >> 21) & 0x1F_FFFF;
+        c3 += (acc >> 42) & 0x1F_FFFF;
+    }
+    let (t0, t2, t3) = count_c023_tail(row, full_bytes, n_total);
+    (c0 + t0, c2 + t2, c3 + t3)
+}
+
+/// P1 (P1.3a-2a): aarch64 NEON `vcntq_u8` bitplane counter (64 genotypes / vector),
+/// falling back to `count_c023_u64_popcnt` on non-aarch64 targets.
+#[inline]
+pub(crate) fn count_c023_neon(row: &[u8], full_bytes: usize, n_total: usize) -> (u64, u64, u64) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vaddlvq_u8, vaddq_u8, vandq_u8, vbicq_u8, vcntq_u8, vdupq_n_u8, vld1q_u8, vmvnq_u8,
+            vorrq_u8, vshrq_n_u8,
+        };
+        // 63 iterations * max 4 bits/byte = 252 <= 255 (exact u8 accumulation, zero overflow).
+        const MAX_U8_ITERS: usize = 63;
+        let bytes = &row[..full_bytes];
+        let n_vecs = bytes.len() / 16;
+        let mut c0 = 0u64;
+        let mut c2 = 0u64;
+        let mut c3 = 0u64;
+        unsafe {
+            let even_mask = vdupq_n_u8(0x55);
+            let mut v_idx = 0usize;
+            while v_idx < n_vecs {
+                let end = (v_idx + MAX_U8_ITERS).min(n_vecs);
+                let mut acc0 = vdupq_n_u8(0);
+                let mut acc2 = vdupq_n_u8(0);
+                let mut acc3 = vdupq_n_u8(0);
+                let mut ptr = bytes.as_ptr().add(v_idx * 16);
+                let mut k = v_idx;
+                while k < end {
+                    let v = vld1q_u8(ptr);
+                    ptr = ptr.add(16);
+                    let lo = vandq_u8(v, even_mask);
+                    let hi = vandq_u8(vshrq_n_u8::<1>(v), even_mask);
+                    let is0 = vandq_u8(vmvnq_u8(vorrq_u8(hi, lo)), even_mask);
+                    let is2 = vbicq_u8(hi, lo);
+                    let is3 = vandq_u8(hi, lo);
+                    acc0 = vaddq_u8(acc0, vcntq_u8(is0));
+                    acc2 = vaddq_u8(acc2, vcntq_u8(is2));
+                    acc3 = vaddq_u8(acc3, vcntq_u8(is3));
+                    k += 1;
+                }
+                c0 += vaddlvq_u8(acc0) as u64;
+                c2 += vaddlvq_u8(acc2) as u64;
+                c3 += vaddlvq_u8(acc3) as u64;
+                v_idx = end;
+            }
+        }
+        let rem_start = n_vecs * 16;
+        if rem_start < bytes.len() {
+            let mut acc = 0u64;
+            for &b in &bytes[rem_start..] {
+                acc += BYTE_CODE_COUNT_PACKED_LUT[b as usize];
+            }
+            c0 += acc & 0x1F_FFFF;
+            c2 += (acc >> 21) & 0x1F_FFFF;
+            c3 += (acc >> 42) & 0x1F_FFFF;
+        }
+        let (t0, t2, t3) = count_c023_tail(row, full_bytes, n_total);
+        (c0 + t0, c2 + t2, c3 + t3)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        count_c023_u64_popcnt(row, full_bytes, n_total)
+    }
+}
+
+#[inline]
+fn count_c023_subset(row: &[u8], sample_indices: &[usize]) -> (u64, u64, u64) {
+    let mut counts = [0u64; 4];
+    for &s in sample_indices {
+        let code = ((row[s >> 2] >> ((s & 3) << 1)) & 3) as usize;
+        counts[code] += 1;
+    }
+    (counts[0], counts[2], counts[3])
+}
+
+#[inline]
+fn finalize_x2_mean_x(c0: u64, c2: u64, c3: u64, lut: &[f32; 4], inv_n: f64) -> (f64, f64) {
+    let v0 = lut[0] as f64;
+    let v2 = lut[2] as f64;
+    let v3 = lut[3] as f64;
+    let sum = (c0 as f64) * v0 + (c2 as f64) * v2 + (c3 as f64) * v3;
+    let sum_sq = (c0 as f64) * v0 * v0 + (c2 as f64) * v2 * v2 + (c3 as f64) * v3 * v3;
+    (sum_sq, sum * inv_n)
+}
+
+/// Permanent serial reference implementation of `compute_x2_mean_x_2bit` for tests.
+#[cfg(test)]
+pub(crate) fn compute_x2_mean_x_2bit_serial_ref<B: BayesMarkerBackend>(
     backend: &mut B,
     spec: &Bayes2BitDirectSpec,
     n: usize,
@@ -3061,14 +3275,70 @@ pub(crate) fn compute_x2_mean_x_2bit<B: BayesMarkerBackend>(
                     }
                 }
             }
-            let lut = &spec.luts[j];
-            let v0 = lut[0] as f64;
-            let v2 = lut[2] as f64;
-            let v3 = lut[3] as f64;
-            let sum = (c0 as f64) * v0 + (c2 as f64) * v2 + (c3 as f64) * v3;
-            let sum_sq = (c0 as f64) * v0 * v0 + (c2 as f64) * v2 * v2 + (c3 as f64) * v3 * v3;
-            x2[j] = sum_sq;
-            mean_x[j] = sum * inv_n;
+            let (sq, mn) = finalize_x2_mean_x(c0, c2, c3, &spec.luts[j], inv_n);
+            x2[j] = sq;
+            mean_x[j] = mn;
+        }
+        Ok(())
+    })?;
+    Ok((x2, mean_x))
+}
+
+pub(crate) fn compute_x2_mean_x_2bit<B: BayesMarkerBackend>(
+    backend: &mut B,
+    spec: &Bayes2BitDirectSpec,
+    n: usize,
+    p: usize,
+) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let mut x2 = vec![0.0_f64; p];
+    let mut mean_x = vec![0.0_f64; p];
+    let inv_n = 1.0_f64 / (n as f64);
+    let n_total = spec.n_samples_total;
+    let full_bytes = n_total / 4;
+    let par_pool: Option<Arc<rayon::ThreadPool>> = backend.thread_pool().cloned();
+    backend.for_each_packed_2bit_block(|row_start, row_end, packed_block, bps| {
+        let chunk_rows = row_end - row_start;
+        let x2_chunk = &mut x2[row_start..row_end];
+        let mean_chunk = &mut mean_x[row_start..row_end];
+        let use_par = chunk_rows >= X2_2BIT_PAR_MIN_ROWS
+            && chunk_rows.saturating_mul(n) >= X2_2BIT_PAR_WORK_THRESHOLD;
+        if use_par {
+            let mut run_par = || {
+                x2_chunk
+                    .par_iter_mut()
+                    .zip(mean_chunk.par_iter_mut())
+                    .enumerate()
+                    .for_each(|(offset, (x2_dst, mean_dst))| {
+                        let j = row_start + offset;
+                        let row = &packed_block[offset * bps..(offset + 1) * bps];
+                        let (c0, c2, c3) = if spec.full_sample_fast {
+                            count_c023_neon(row, full_bytes, n_total)
+                        } else {
+                            count_c023_subset(row, &spec.sample_indices)
+                        };
+                        let (sq, mn) = finalize_x2_mean_x(c0, c2, c3, &spec.luts[j], inv_n);
+                        *x2_dst = sq;
+                        *mean_dst = mn;
+                    });
+            };
+            if let Some(pool) = par_pool.as_ref() {
+                pool.install(run_par);
+            } else {
+                run_par();
+            }
+        } else {
+            for offset in 0..chunk_rows {
+                let j = row_start + offset;
+                let row = &packed_block[offset * bps..(offset + 1) * bps];
+                let (c0, c2, c3) = if spec.full_sample_fast {
+                    count_c023_neon(row, full_bytes, n_total)
+                } else {
+                    count_c023_subset(row, &spec.sample_indices)
+                };
+                let (sq, mn) = finalize_x2_mean_x(c0, c2, c3, &spec.luts[j], inv_n);
+                x2_chunk[offset] = sq;
+                mean_chunk[offset] = mn;
+            }
         }
         Ok(())
     })?;

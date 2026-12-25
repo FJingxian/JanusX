@@ -4088,7 +4088,15 @@ __device__ __forceinline__ bool imp_cuda_read_mm(
     return ((word >> (flat_idx & 63ull)) & 1ull) != 0ull;
 }
 
+template <uint32_t BLOCK_THREADS>
 __device__ __forceinline__ float imp_cuda_block_reduce_sum_f32(float val, float4* smem4) {
+    if (BLOCK_THREADS == 32u) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            val += __shfl_xor_sync(0xffffffffu, val, offset);
+        }
+        return val;
+    }
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t wid = tid >> 5;
@@ -4100,12 +4108,26 @@ __device__ __forceinline__ float imp_cuda_block_reduce_sum_f32(float val, float4
         smem4[wid].x = val;
     }
     __syncthreads();
-    const float res = ((smem4[0].x + smem4[1].x) + smem4[2].x) + smem4[3].x;
+    float res = smem4[0].x + smem4[1].x;
+    if (BLOCK_THREADS == 128u) {
+        res = (res + smem4[2].x) + smem4[3].x;
+    }
     __syncthreads();
     return res;
 }
 
+template <uint32_t BLOCK_THREADS>
 __device__ __forceinline__ float4 imp_cuda_block_reduce_sum_f32x4(float4 val, float4* smem4) {
+    if (BLOCK_THREADS == 32u) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            val.x += __shfl_xor_sync(0xffffffffu, val.x, offset);
+            val.y += __shfl_xor_sync(0xffffffffu, val.y, offset);
+            val.z += __shfl_xor_sync(0xffffffffu, val.z, offset);
+            val.w += __shfl_xor_sync(0xffffffffu, val.w, offset);
+        }
+        return val;
+    }
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t wid = tid >> 5;
@@ -4122,19 +4144,22 @@ __device__ __forceinline__ float4 imp_cuda_block_reduce_sum_f32x4(float4 val, fl
     __syncthreads();
     const float4 w0 = smem4[0];
     const float4 w1 = smem4[1];
-    const float4 w2 = smem4[2];
-    const float4 w3 = smem4[3];
-    const float4 res = make_float4(
-        ((w0.x + w1.x) + w2.x) + w3.x,
-        ((w0.y + w1.y) + w2.y) + w3.y,
-        ((w0.z + w1.z) + w2.z) + w3.z,
-        ((w0.w + w1.w) + w2.w) + w3.w
-    );
+    float4 res = make_float4(w0.x + w1.x, w0.y + w1.y, w0.z + w1.z, w0.w + w1.w);
+    if (BLOCK_THREADS == 128u) {
+        const float4 w2 = smem4[2];
+        const float4 w3 = smem4[3];
+        res = make_float4(
+            (res.x + w2.x) + w3.x,
+            (res.y + w2.y) + w3.y,
+            (res.z + w2.z) + w3.z,
+            (res.w + w2.w) + w3.w
+        );
+    }
     __syncthreads();
     return res;
 }
 
-template <uint32_t MAX_K>
+template <uint32_t BLOCK_THREADS, uint32_t MAX_K>
 __global__ void imp_em_hmm_batch_f32_kernel(
     const uint64_t* __restrict__ packed_mismatches,
     const ImpEmTrackDesc* __restrict__ tracks,
@@ -4156,10 +4181,10 @@ __global__ void imp_em_hmm_batch_f32_kernel(
     const ImpEmTrackDesc desc = tracks[track_id];
     const uint32_t S = desc.state_count;
     const uint32_t M = marker_count;
-    if (S < 2u || S > MAX_K * 128u || M == 0u) return;
+    if (S < 2u || S > MAX_K * BLOCK_THREADS || M == 0u) return;
 
-    __shared__ float scratch_sum[128];
-    __shared__ float4 red_buf4[4];
+    __shared__ float scratch_sum[(BLOCK_THREADS == 32u) ? 1u : 128u];
+    __shared__ float4 red_buf4[(BLOCK_THREADS == 32u) ? 1u : 4u];
 
     const float inv_s = 1.0f / static_cast<float>(S);
     const float h_factor = static_cast<float>(S) / static_cast<float>(S - 1u);
@@ -4167,7 +4192,7 @@ __global__ void imp_em_hmm_batch_f32_kernel(
     float f[MAX_K];
     #pragma unroll
     for (uint32_t k = 0u; k < MAX_K; ++k) {
-        const uint32_t s = tid + k * 128u;
+        const uint32_t s = tid + k * BLOCK_THREADS;
         if (s >= S) break;
         f[k] = inv_s;
     }
@@ -4180,7 +4205,7 @@ __global__ void imp_em_hmm_batch_f32_kernel(
         const uint64_t ckpt_base = desc.ckpt_offset + static_cast<uint64_t>(b) * static_cast<uint64_t>(S);
         #pragma unroll
         for (uint32_t k = 0u; k < MAX_K; ++k) {
-            const uint32_t s = tid + k * 128u;
+            const uint32_t s = tid + k * BLOCK_THREADS;
             if (s >= S) break;
             ckpt_fwd[ckpt_base + static_cast<uint64_t>(s)] = f[k];
         }
@@ -4196,7 +4221,7 @@ __global__ void imp_em_hmm_batch_f32_kernel(
                 float f_sum = 0.0f;
                 #pragma unroll
                 for (uint32_t k = 0u; k < MAX_K; ++k) {
-                    const uint32_t s = tid + k * 128u;
+                    const uint32_t s = tid + k * BLOCK_THREADS;
                     if (s >= S) break;
                     const bool mm = imp_cuda_read_mm(packed_mismatches, desc, m, s, M);
                     const float em = mm ? error_prob : match_prob;
@@ -4204,24 +4229,30 @@ __global__ void imp_em_hmm_batch_f32_kernel(
                     f[k] = nf;
                     f_sum += nf;
                 }
-                prev_sum = imp_cuda_block_reduce_sum_f32(f_sum, red_buf4);
+                prev_sum = imp_cuda_block_reduce_sum_f32<BLOCK_THREADS>(f_sum, red_buf4);
             }
         }
     }
-    // Ensure final checkpoint writes (ckpt_fwd / ckpt_sum) are visible before Pass 2 reads them.
-    __syncthreads();
+    // For BLOCK_THREADS == 32, only lane 0 writes/reads ckpt_sum and each lane reads its own ckpt_fwd.
+    if (BLOCK_THREADS > 32u) {
+        __syncthreads();
+    }
 
     // Pass 2: Reverse blockwise forward-to-scratch + fused backward & statistics.
     float bwd[MAX_K];
     #pragma unroll
     for (uint32_t k = 0u; k < MAX_K; ++k) {
-        const uint32_t s = tid + k * 128u;
+        const uint32_t s = tid + k * BLOCK_THREADS;
         if (s >= S) break;
         bwd[k] = 1.0f;
     }
     double mismatch_acc = 0.0;
     double switch_dist_acc = 0.0;
     double switch_prob_acc = 0.0;
+    float s_sum0 = 0.0f;
+    float s_sum1 = 0.0f;
+    float s_sum2 = 0.0f;
+    float s_sum3 = 0.0f;
 
     for (int b = static_cast<int>(n_blocks) - 1; b >= 0; --b) {
         const uint32_t ub = static_cast<uint32_t>(b);
@@ -4230,22 +4261,37 @@ __global__ void imp_em_hmm_batch_f32_kernel(
         const uint64_t ckpt_base = desc.ckpt_offset + static_cast<uint64_t>(ub) * static_cast<uint64_t>(S);
         #pragma unroll
         for (uint32_t k = 0u; k < MAX_K; ++k) {
-            const uint32_t s = tid + k * 128u;
+            const uint32_t s = tid + k * BLOCK_THREADS;
             if (s >= S) break;
             f[k] = ckpt_fwd[ckpt_base + static_cast<uint64_t>(s)];
         }
-        prev_sum = ckpt_sum[static_cast<uint64_t>(track_id) * static_cast<uint64_t>(n_blocks) + static_cast<uint64_t>(ub)];
+        if (BLOCK_THREADS == 32u) {
+            const float v = (tid == 0u)
+                ? ckpt_sum[static_cast<uint64_t>(track_id) * static_cast<uint64_t>(n_blocks) + static_cast<uint64_t>(ub)]
+                : 0.0f;
+            prev_sum = __shfl_sync(0xffffffffu, v, 0);
+        } else {
+            prev_sum = ckpt_sum[static_cast<uint64_t>(track_id) * static_cast<uint64_t>(n_blocks) + static_cast<uint64_t>(ub)];
+        }
 
         // 2a: Recompute block forward states into scratch_fwd / scratch_sum.
         for (uint32_t local = 0u; local < len; ++local) {
             const uint64_t sc_base = desc.scratch_offset + static_cast<uint64_t>(local) * static_cast<uint64_t>(S);
             #pragma unroll
             for (uint32_t k = 0u; k < MAX_K; ++k) {
-                const uint32_t s = tid + k * 128u;
+                const uint32_t s = tid + k * BLOCK_THREADS;
                 if (s >= S) break;
                 scratch_fwd[sc_base + static_cast<uint64_t>(s)] = f[k];
             }
-            if (tid == 0u) {
+            if (BLOCK_THREADS == 32u) {
+                if ((local & 31u) == tid) {
+                    const uint32_t q = local >> 5;
+                    if (q == 0u) s_sum0 = prev_sum;
+                    else if (q == 1u) s_sum1 = prev_sum;
+                    else if (q == 2u) s_sum2 = prev_sum;
+                    else s_sum3 = prev_sum;
+                }
+            } else if (tid == 0u) {
                 scratch_sum[local] = prev_sum;
             }
             if (local + 1u < len) {
@@ -4256,7 +4302,7 @@ __global__ void imp_em_hmm_batch_f32_kernel(
                 float f_sum = 0.0f;
                 #pragma unroll
                 for (uint32_t k = 0u; k < MAX_K; ++k) {
-                    const uint32_t s = tid + k * 128u;
+                    const uint32_t s = tid + k * BLOCK_THREADS;
                     if (s >= S) break;
                     const bool mm = imp_cuda_read_mm(packed_mismatches, desc, m, s, M);
                     const float em = mm ? error_prob : match_prob;
@@ -4264,10 +4310,12 @@ __global__ void imp_em_hmm_batch_f32_kernel(
                     f[k] = nf;
                     f_sum += nf;
                 }
-                prev_sum = imp_cuda_block_reduce_sum_f32(f_sum, red_buf4);
+                prev_sum = imp_cuda_block_reduce_sum_f32<BLOCK_THREADS>(f_sum, red_buf4);
             }
         }
-        __syncthreads();
+        if (BLOCK_THREADS > 32u) {
+            __syncthreads();
+        }
 
         // 2b: Backward sweep + fused EM moment statistics.
         for (int l = static_cast<int>(len) - 1; l >= 0; --l) {
@@ -4275,7 +4323,14 @@ __global__ void imp_em_hmm_batch_f32_kernel(
             const uint32_t m = start + ul;
             const float ps = recomb_prob[m];
             const float shift = ps * inv_s;
-            const float old_sum = scratch_sum[ul];
+            float old_sum;
+            if (BLOCK_THREADS == 32u) {
+                const uint32_t q = ul >> 5;
+                const float lane_val = (q == 0u) ? s_sum0 : (q == 1u) ? s_sum1 : (q == 2u) ? s_sum2 : s_sum3;
+                old_sum = __shfl_sync(0xffffffffu, lane_val, static_cast<int>(ul & 31u));
+            } else {
+                old_sum = scratch_sum[ul];
+            }
             const float inv_old_sum = 1.0f / old_sum;
             const float scale = (1.0f - ps) * inv_old_sum;
             const uint64_t sc_base = desc.scratch_offset + static_cast<uint64_t>(ul) * static_cast<uint64_t>(S);
@@ -4286,7 +4341,7 @@ __global__ void imp_em_hmm_batch_f32_kernel(
             float b_sum = 0.0f;
             #pragma unroll
             for (uint32_t k = 0u; k < MAX_K; ++k) {
-                const uint32_t s = tid + k * 128u;
+                const uint32_t s = tid + k * BLOCK_THREADS;
                 if (s >= S) break;
                 const float old_f = scratch_fwd[sc_base + static_cast<uint64_t>(s)];
                 const bool mm = imp_cuda_read_mm(packed_mismatches, desc, m, s, M);
@@ -4304,7 +4359,7 @@ __global__ void imp_em_hmm_batch_f32_kernel(
                 if (mm) d_sum += prob;
                 b_sum += bwd_em;
             }
-            const float4 totals = imp_cuda_block_reduce_sum_f32x4(
+            const float4 totals = imp_cuda_block_reduce_sum_f32x4<BLOCK_THREADS>(
                 make_float4(sw_sum, s_sum, d_sum, b_sum),
                 red_buf4
             );
@@ -4321,14 +4376,16 @@ __global__ void imp_em_hmm_batch_f32_kernel(
                 const float b_scale = (1.0f - ps) / totals.w;
                 #pragma unroll
                 for (uint32_t k = 0u; k < MAX_K; ++k) {
-                    const uint32_t s = tid + k * 128u;
+                    const uint32_t s = tid + k * BLOCK_THREADS;
                     if (s >= S) break;
                     bwd[k] = b_scale * bwd[k] + shift;
                 }
             }
         }
         // Ensure all threads finish reading scratch_sum before next block overwrites it.
-        __syncthreads();
+        if (BLOCK_THREADS > 32u) {
+            __syncthreads();
+        }
     }
 
     if (tid == 0u) {
@@ -4340,7 +4397,7 @@ __global__ void imp_em_hmm_batch_f32_kernel(
 
 // Overlap-Tile parallel EM-HMM kernel (TILE_CORE=256, dynamic TILE_HALO, SUB_LEN=32)
 // with non-negative switch numerator (Option C: eliminates 1 - J/P cancellation).
-template <uint32_t MAX_K>
+template <uint32_t BLOCK_THREADS, uint32_t MAX_K>
 __global__ void imp_em_hmm_tiled_batch_f32_kernel(
     const uint64_t* __restrict__ packed_mismatches,
     const ImpEmTrackDesc* __restrict__ tracks,
@@ -4364,7 +4421,7 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
     const ImpEmTrackDesc desc = tracks[track_id];
     const uint32_t S = desc.state_count;
     const uint32_t M = marker_count;
-    if (S < 2u || S > MAX_K * 128u || M == 0u) return;
+    if (S < 2u || S > MAX_K * BLOCK_THREADS || M == 0u) return;
 
     const uint32_t core_start = tile_id * 256u;
     if (core_start >= M) return;
@@ -4378,8 +4435,8 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
     const uint64_t tile_scratch_base = desc.scratch_offset + static_cast<uint64_t>(tile_id) * 32ull * static_cast<uint64_t>(S);
     const uint64_t tile_sum_base = (static_cast<uint64_t>(track_id) * static_cast<uint64_t>(n_tiles) + static_cast<uint64_t>(tile_id)) * 8ull;
 
-    __shared__ float scratch_sum[32];
-    __shared__ float4 red_buf4[4];
+    __shared__ float scratch_sum[(BLOCK_THREADS == 32u) ? 1u : 32u];
+    __shared__ float4 red_buf4[(BLOCK_THREADS == 32u) ? 1u : 4u];
 
     const float inv_s = 1.0f / static_cast<float>(S);
     const float h_factor = static_cast<float>(S) / static_cast<float>(S - 1u);
@@ -4387,7 +4444,7 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
     float f[MAX_K];
     #pragma unroll
     for (uint32_t k = 0u; k < MAX_K; ++k) {
-        const uint32_t s = tid + k * 128u;
+        const uint32_t s = tid + k * BLOCK_THREADS;
         if (s >= S) break;
         f[k] = inv_s;
     }
@@ -4401,7 +4458,7 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
         float f_sum = 0.0f;
         #pragma unroll
         for (uint32_t k = 0u; k < MAX_K; ++k) {
-            const uint32_t s = tid + k * 128u;
+            const uint32_t s = tid + k * BLOCK_THREADS;
             if (s >= S) break;
             const bool mm = imp_cuda_read_mm(packed_mismatches, desc, m, s, M);
             const float em = mm ? error_prob : match_prob;
@@ -4409,7 +4466,7 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
             f[k] = nf;
             f_sum += nf;
         }
-        prev_sum = imp_cuda_block_reduce_sum_f32(f_sum, red_buf4);
+        prev_sum = imp_cuda_block_reduce_sum_f32<BLOCK_THREADS>(f_sum, red_buf4);
     }
 
     // 2. Core forward sweep saving <= 8 sub-block checkpoints (SUB_LEN = 32).
@@ -4419,7 +4476,7 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
         const uint64_t ckpt_base = tile_ckpt_base + static_cast<uint64_t>(sub) * static_cast<uint64_t>(S);
         #pragma unroll
         for (uint32_t k = 0u; k < MAX_K; ++k) {
-            const uint32_t s = tid + k * 128u;
+            const uint32_t s = tid + k * BLOCK_THREADS;
             if (s >= S) break;
             ckpt_fwd[ckpt_base + static_cast<uint64_t>(s)] = f[k];
         }
@@ -4435,7 +4492,7 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
                 float f_sum = 0.0f;
                 #pragma unroll
                 for (uint32_t k = 0u; k < MAX_K; ++k) {
-                    const uint32_t s = tid + k * 128u;
+                    const uint32_t s = tid + k * BLOCK_THREADS;
                     if (s >= S) break;
                     const bool mm = imp_cuda_read_mm(packed_mismatches, desc, m, s, M);
                     const float em = mm ? error_prob : match_prob;
@@ -4443,17 +4500,19 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
                     f[k] = nf;
                     f_sum += nf;
                 }
-                prev_sum = imp_cuda_block_reduce_sum_f32(f_sum, red_buf4);
+                prev_sum = imp_cuda_block_reduce_sum_f32<BLOCK_THREADS>(f_sum, red_buf4);
             }
         }
     }
-    __syncthreads();
+    if (BLOCK_THREADS > 32u) {
+        __syncthreads();
+    }
 
     // 3. Right halo backward warmup.
     float bwd[MAX_K];
     #pragma unroll
     for (uint32_t k = 0u; k < MAX_K; ++k) {
-        const uint32_t s = tid + k * 128u;
+        const uint32_t s = tid + k * BLOCK_THREADS;
         if (s >= S) break;
         bwd[k] = 1.0f;
     }
@@ -4465,7 +4524,7 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
             float b_sum = 0.0f;
             #pragma unroll
             for (uint32_t k = 0u; k < MAX_K; ++k) {
-                const uint32_t s = tid + k * 128u;
+                const uint32_t s = tid + k * BLOCK_THREADS;
                 if (s >= S) break;
                 const bool mm = imp_cuda_read_mm(packed_mismatches, desc, m, s, M);
                 const float em = mm ? error_prob : match_prob;
@@ -4473,11 +4532,11 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
                 bwd[k] = bwd_em;
                 b_sum += bwd_em;
             }
-            const float total_bwd = imp_cuda_block_reduce_sum_f32(b_sum, red_buf4);
+            const float total_bwd = imp_cuda_block_reduce_sum_f32<BLOCK_THREADS>(b_sum, red_buf4);
             const float b_scale = (1.0f - ps) / total_bwd;
             #pragma unroll
             for (uint32_t k = 0u; k < MAX_K; ++k) {
-                const uint32_t s = tid + k * 128u;
+                const uint32_t s = tid + k * BLOCK_THREADS;
                 if (s >= S) break;
                 bwd[k] = b_scale * bwd[k] + shift;
             }
@@ -4488,6 +4547,7 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
     double mismatch_acc = 0.0;
     double switch_dist_acc = 0.0;
     double switch_prob_acc = 0.0;
+    float s_sum0 = 0.0f;
 
     for (int sub_i = static_cast<int>(n_sub) - 1; sub_i >= 0; --sub_i) {
         const uint32_t sub = static_cast<uint32_t>(sub_i);
@@ -4496,21 +4556,32 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
         const uint64_t ckpt_base = tile_ckpt_base + static_cast<uint64_t>(sub) * static_cast<uint64_t>(S);
         #pragma unroll
         for (uint32_t k = 0u; k < MAX_K; ++k) {
-            const uint32_t s = tid + k * 128u;
+            const uint32_t s = tid + k * BLOCK_THREADS;
             if (s >= S) break;
             f[k] = ckpt_fwd[ckpt_base + static_cast<uint64_t>(s)];
         }
-        prev_sum = ckpt_sum[tile_sum_base + static_cast<uint64_t>(sub)];
+        if (BLOCK_THREADS == 32u) {
+            const float v = (tid == 0u)
+                ? ckpt_sum[tile_sum_base + static_cast<uint64_t>(sub)]
+                : 0.0f;
+            prev_sum = __shfl_sync(0xffffffffu, v, 0);
+        } else {
+            prev_sum = ckpt_sum[tile_sum_base + static_cast<uint64_t>(sub)];
+        }
 
         for (uint32_t local = 0u; local < sub_len; ++local) {
             const uint64_t sc_base = tile_scratch_base + static_cast<uint64_t>(local) * static_cast<uint64_t>(S);
             #pragma unroll
             for (uint32_t k = 0u; k < MAX_K; ++k) {
-                const uint32_t s = tid + k * 128u;
+                const uint32_t s = tid + k * BLOCK_THREADS;
                 if (s >= S) break;
                 scratch_fwd[sc_base + static_cast<uint64_t>(s)] = f[k];
             }
-            if (tid == 0u) {
+            if (BLOCK_THREADS == 32u) {
+                if (local == tid) {
+                    s_sum0 = prev_sum;
+                }
+            } else if (tid == 0u) {
                 scratch_sum[local] = prev_sum;
             }
             if (local + 1u < sub_len) {
@@ -4521,7 +4592,7 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
                 float f_sum = 0.0f;
                 #pragma unroll
                 for (uint32_t k = 0u; k < MAX_K; ++k) {
-                    const uint32_t s = tid + k * 128u;
+                    const uint32_t s = tid + k * BLOCK_THREADS;
                     if (s >= S) break;
                     const bool mm = imp_cuda_read_mm(packed_mismatches, desc, m, s, M);
                     const float em = mm ? error_prob : match_prob;
@@ -4529,17 +4600,21 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
                     f[k] = nf;
                     f_sum += nf;
                 }
-                prev_sum = imp_cuda_block_reduce_sum_f32(f_sum, red_buf4);
+                prev_sum = imp_cuda_block_reduce_sum_f32<BLOCK_THREADS>(f_sum, red_buf4);
             }
         }
-        __syncthreads();
+        if (BLOCK_THREADS > 32u) {
+            __syncthreads();
+        }
 
         for (int l = static_cast<int>(sub_len) - 1; l >= 0; --l) {
             const uint32_t ul = static_cast<uint32_t>(l);
             const uint32_t m = sub_start + ul;
             const float ps = recomb_prob[m];
             const float shift = ps * inv_s;
-            const float old_sum = scratch_sum[ul];
+            const float old_sum = (BLOCK_THREADS == 32u)
+                ? __shfl_sync(0xffffffffu, s_sum0, static_cast<int>(ul))
+                : scratch_sum[ul];
             const float inv_old_sum = 1.0f / old_sum;
             const float scale = (1.0f - ps) * inv_old_sum;
             const uint64_t sc_base = tile_scratch_base + static_cast<uint64_t>(ul) * static_cast<uint64_t>(S);
@@ -4550,7 +4625,7 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
             float b_sum = 0.0f;
             #pragma unroll
             for (uint32_t k = 0u; k < MAX_K; ++k) {
-                const uint32_t s = tid + k * 128u;
+                const uint32_t s = tid + k * BLOCK_THREADS;
                 if (s >= S) break;
                 const float old_f = scratch_fwd[sc_base + static_cast<uint64_t>(s)];
                 const bool mm = imp_cuda_read_mm(packed_mismatches, desc, m, s, M);
@@ -4568,7 +4643,7 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
                 if (mm) d_sum += prob;
                 b_sum += bwd_em;
             }
-            const float4 totals = imp_cuda_block_reduce_sum_f32x4(
+            const float4 totals = imp_cuda_block_reduce_sum_f32x4<BLOCK_THREADS>(
                 make_float4(sw_sum, s_sum, d_sum, b_sum),
                 red_buf4
             );
@@ -4585,13 +4660,15 @@ __global__ void imp_em_hmm_tiled_batch_f32_kernel(
                 const float b_scale = (1.0f - ps) / totals.w;
                 #pragma unroll
                 for (uint32_t k = 0u; k < MAX_K; ++k) {
-                    const uint32_t s = tid + k * 128u;
+                    const uint32_t s = tid + k * BLOCK_THREADS;
                     if (s >= S) break;
                     bwd[k] = b_scale * bwd[k] + shift;
                 }
             }
         }
-        __syncthreads();
+        if (BLOCK_THREADS > 32u) {
+            __syncthreads();
+        }
     }
 
     if (tid == 0u) {
@@ -12258,18 +12335,45 @@ int jx_cuda_bed2bit_imp_em_hmm_batch(
     auto* d_ckpt_sum = static_cast<float*>(ctx->buf_imp_em_ckpt_sum);
     auto* d_scratch_fwd = static_cast<float*>(ctx->buf_imp_em_scratch_fwd);
     auto* d_out = static_cast<double*>(ctx->buf_imp_em_out);
-    if (max_states <= 384u) {
-        imp_em_hmm_batch_f32_kernel<3u><<<track_count, 128, 0, ctx->stream>>>(
+    uint32_t override_threads = 0u;
+    if (const char* env_t = std::getenv("JANUSX_IMP_EM_THREADS")) {
+        const int parsed = std::atoi(env_t);
+        if (parsed == 32 || parsed == 64 || parsed == 128) {
+            override_threads = static_cast<uint32_t>(parsed);
+        }
+    }
+    const uint64_t sm_count = static_cast<uint64_t>((ctx->sm_count > 0u) ? ctx->sm_count : 1u);
+    const uint64_t total_blocks = static_cast<uint64_t>(track_count);
+    bool use_32 = false;
+    bool use_64 = false;
+    if (override_threads == 0u) {
+        use_64 = (total_blocks >= 4ull * sm_count && max_states <= 320u);
+    } else {
+        use_32 = (override_threads == 32u && max_states <= 288u);
+        use_64 = (override_threads == 64u && max_states <= 320u);
+    }
+    if (use_32) {
+        imp_em_hmm_batch_f32_kernel<32u, 9u><<<track_count, 32, 0, ctx->stream>>>(
+            d_packed, d_tracks, d_recomb, d_dist, d_ckpt_fwd, d_ckpt_sum, d_scratch_fwd, d_out,
+            track_count, marker_count, n_blocks, error_prob, match_prob
+        );
+    } else if (use_64) {
+        imp_em_hmm_batch_f32_kernel<64u, 5u><<<track_count, 64, 0, ctx->stream>>>(
+            d_packed, d_tracks, d_recomb, d_dist, d_ckpt_fwd, d_ckpt_sum, d_scratch_fwd, d_out,
+            track_count, marker_count, n_blocks, error_prob, match_prob
+        );
+    } else if (max_states <= 384u) {
+        imp_em_hmm_batch_f32_kernel<128u, 3u><<<track_count, 128, 0, ctx->stream>>>(
             d_packed, d_tracks, d_recomb, d_dist, d_ckpt_fwd, d_ckpt_sum, d_scratch_fwd, d_out,
             track_count, marker_count, n_blocks, error_prob, match_prob
         );
     } else if (max_states <= 512u) {
-        imp_em_hmm_batch_f32_kernel<4u><<<track_count, 128, 0, ctx->stream>>>(
+        imp_em_hmm_batch_f32_kernel<128u, 4u><<<track_count, 128, 0, ctx->stream>>>(
             d_packed, d_tracks, d_recomb, d_dist, d_ckpt_fwd, d_ckpt_sum, d_scratch_fwd, d_out,
             track_count, marker_count, n_blocks, error_prob, match_prob
         );
     } else {
-        imp_em_hmm_batch_f32_kernel<8u><<<track_count, 128, 0, ctx->stream>>>(
+        imp_em_hmm_batch_f32_kernel<128u, 8u><<<track_count, 128, 0, ctx->stream>>>(
             d_packed, d_tracks, d_recomb, d_dist, d_ckpt_fwd, d_ckpt_sum, d_scratch_fwd, d_out,
             track_count, marker_count, n_blocks, error_prob, match_prob
         );
@@ -12404,18 +12508,45 @@ int jx_cuda_bed2bit_imp_em_hmm_tiled_batch(
     auto* d_ckpt_sum = static_cast<float*>(ctx->buf_imp_em_ckpt_sum);
     auto* d_scratch_fwd = static_cast<float*>(ctx->buf_imp_em_scratch_fwd);
     auto* d_out = static_cast<double*>(ctx->buf_imp_em_out);
-    if (max_states <= 384u) {
-        imp_em_hmm_tiled_batch_f32_kernel<3u><<<grid, 128, 0, ctx->stream>>>(
+    uint32_t override_threads = 0u;
+    if (const char* env_t = std::getenv("JANUSX_IMP_EM_THREADS")) {
+        const int parsed = std::atoi(env_t);
+        if (parsed == 32 || parsed == 64 || parsed == 128) {
+            override_threads = static_cast<uint32_t>(parsed);
+        }
+    }
+    const uint64_t sm_count = static_cast<uint64_t>((ctx->sm_count > 0u) ? ctx->sm_count : 1u);
+    const uint64_t total_blocks = static_cast<uint64_t>(track_count) * static_cast<uint64_t>(n_tiles);
+    bool use_32 = false;
+    bool use_64 = false;
+    if (override_threads == 0u) {
+        use_64 = (total_blocks >= 4ull * sm_count && max_states <= 320u);
+    } else {
+        use_32 = (override_threads == 32u && max_states <= 288u);
+        use_64 = (override_threads == 64u && max_states <= 320u);
+    }
+    if (use_32) {
+        imp_em_hmm_tiled_batch_f32_kernel<32u, 9u><<<grid, 32, 0, ctx->stream>>>(
+            d_packed, d_tracks, d_recomb, d_dist, d_ckpt_fwd, d_ckpt_sum, d_scratch_fwd, d_out,
+            track_count, marker_count, n_tiles, tile_halo, error_prob, match_prob
+        );
+    } else if (use_64) {
+        imp_em_hmm_tiled_batch_f32_kernel<64u, 5u><<<grid, 64, 0, ctx->stream>>>(
+            d_packed, d_tracks, d_recomb, d_dist, d_ckpt_fwd, d_ckpt_sum, d_scratch_fwd, d_out,
+            track_count, marker_count, n_tiles, tile_halo, error_prob, match_prob
+        );
+    } else if (max_states <= 384u) {
+        imp_em_hmm_tiled_batch_f32_kernel<128u, 3u><<<grid, 128, 0, ctx->stream>>>(
             d_packed, d_tracks, d_recomb, d_dist, d_ckpt_fwd, d_ckpt_sum, d_scratch_fwd, d_out,
             track_count, marker_count, n_tiles, tile_halo, error_prob, match_prob
         );
     } else if (max_states <= 512u) {
-        imp_em_hmm_tiled_batch_f32_kernel<4u><<<grid, 128, 0, ctx->stream>>>(
+        imp_em_hmm_tiled_batch_f32_kernel<128u, 4u><<<grid, 128, 0, ctx->stream>>>(
             d_packed, d_tracks, d_recomb, d_dist, d_ckpt_fwd, d_ckpt_sum, d_scratch_fwd, d_out,
             track_count, marker_count, n_tiles, tile_halo, error_prob, match_prob
         );
     } else {
-        imp_em_hmm_tiled_batch_f32_kernel<8u><<<grid, 128, 0, ctx->stream>>>(
+        imp_em_hmm_tiled_batch_f32_kernel<128u, 8u><<<grid, 128, 0, ctx->stream>>>(
             d_packed, d_tracks, d_recomb, d_dist, d_ckpt_fwd, d_ckpt_sum, d_scratch_fwd, d_out,
             track_count, marker_count, n_tiles, tile_halo, error_prob, match_prob
         );

@@ -336,17 +336,21 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Set up Rust
+        id: rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          # rustc 1.101.0 ICEs compiling numpy 0.27.1 on Windows MSVC
+          # ("place local already assigned to", run 51802630672).
+          toolchain: ${{ matrix.platform == 'windows' && '1.100.1' || 'stable' }}
           targets: ${{ matrix.target }}
 
       - name: Restore Cargo build cache
         uses: actions/cache@v4
         with:
           path: target
-          key: cargo-target-${{ matrix.label }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'build.rs', 'src/**/*', 'scripts/build_backend.py') }}
+          key: cargo-target-${{ matrix.label }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'build.rs', 'src/**/*', 'scripts/build_backend.py') }}
           restore-keys: |
-            cargo-target-${{ matrix.label }}-
+            cargo-target-${{ matrix.label }}-${{ steps.rust.outputs.cachekey }}-
 
       - name: Install build tools
         if: ${{ matrix.platform != 'linux' }}
@@ -564,6 +568,8 @@ jobs:
       - name: Build wheels (macOS/Windows)
         if: ${{ matrix.platform != 'linux' }}
         shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.rust.outputs.name }}
         run: |
           if [[ "${{ matrix.platform }}" == "macos" ]]; then
             export MACOSX_DEPLOYMENT_TARGET=11.0
